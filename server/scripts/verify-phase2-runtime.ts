@@ -30,7 +30,10 @@ const rows: Array<[string, boolean, string]> = [];
 
   // Record the events under test as they arrive.
   const seen: Record<string, any[]> = {};
-  for (const ev of ["rewards:xp_granted","rewards:credits_granted","system:broadcast","server:discovered"]) {
+  // `rewards:*` are still recorded, as a guard: the socket bridge for them was
+  // DELETED 2026-12-22 (each payout also raised a persisted "Rewards"
+  // notification, so the client showed it three times) and must not return.
+  for (const ev of ["rewards:xp_granted","rewards:credits_granted","system:broadcast","server:discovered","notification"]) {
     seen[ev] = []; s.on(ev, (d:any) => seen[ev]!.push(d));
   }
   const out:string[] = [];
@@ -52,8 +55,9 @@ const rows: Array<[string, boolean, string]> = [];
   container.setupContainer(new SocketIOServer(), prisma as any, pino({level:"silent"}) as any);
 
   // Positive control: no reward events before we trigger one.
-  const before = seen["rewards:xp_granted"]!.length + seen["rewards:credits_granted"]!.length;
-  rows.push(["control: no reward events yet", before === 0, `${before} seen`]);
+  const isReward = (n: any) => n?.type === "reward";
+  const before = seen["notification"]!.filter(isReward).length;
+  rows.push(["control: no reward notification yet", before === 0, `${before} seen`]);
 
   // ── 5.1 reward bridge, driven through the SERVER's missionService ──
   //
@@ -79,11 +83,13 @@ const rows: Array<[string, boolean, string]> = [];
   await run("buy",["basic_scanner"],6000);
 
   // grantRewards runs inside mission completion; poll rather than sample once.
-  for (let i=0;i<20 && seen["rewards:xp_granted"]!.length + seen["rewards:credits_granted"]!.length === 0;i++) await wait(1000);
-  const xp = seen["rewards:xp_granted"]!, cr = seen["rewards:credits_granted"]!;
-  rows.push(["5.1 reward bridge delivers to socket",
-    xp.length + cr.length > 0,
-    xp.length||cr.length ? `xp=${xp.length} credits=${cr.length} ${JSON.stringify(xp[0]??cr[0]).slice(0,60)}` : "NO reward events received"]);
+  for (let i=0;i<20 && seen["notification"]!.filter(isReward).length === 0;i++) await wait(1000);
+  const rewards = seen["notification"]!.filter(isReward);
+  rows.push(["5.1 a payout reaches the player as ONE persisted reward notification",
+    rewards.length > 0 && typeof rewards[0]?.id === "string" && rewards[0]?.category === "mission",
+    rewards.length ? `${rewards.length} × ${JSON.stringify({ id: rewards[0].id ? "<row>" : null, category: rewards[0].category, message: rewards[0].message }).slice(0,90)}` : "NO reward notification received"]);
+  const bridged = seen["rewards:xp_granted"]!.length + seen["rewards:credits_granted"]!.length;
+  rows.push(["5.1 …and not ALSO as rewards:* socket events (the duplicate)", bridged === 0, `${bridged} received`]);
 
   // ── 5.2 admin broadcast reaches a normal player ──
   const adminOut = await run("admin",["broadcast","VERIFY-PHASE2-PROBE"],8000);

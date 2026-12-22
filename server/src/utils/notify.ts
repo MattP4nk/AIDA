@@ -31,15 +31,18 @@ import { NOTIFICATION_RETENTION_DAYS } from "../config/gameBalance";
 const NOTIFICATION_ACK_TIMEOUT_MS = 10_000;
 
 /** Priorities the client actually understands (R13 aligned these). */
-export type NotifyPriority = "low" | "normal" | "high" | "critical";
+import type { NotificationCategory, NotificationPriority } from "../../../shared/types/notification";
+
+/** The shared vocabulary (shared/types/notification.ts). */
+export type NotifyPriority = NotificationPriority;
 
 export interface NotifyInput {
   /** Short machine-ish kind: "levelup", "security_alert", "bounty", … */
   type: string;
   title?: string;
   message: string;
-  /** Grouping for later filtering: game | social | security | mission | faction */
-  category?: string;
+  /** The client files it under this tab/icon. Defaults to "game". */
+  category?: NotificationCategory;
   priority?: NotifyPriority;
   /** Legacy field several call sites already send; mapped onto priority. */
   severity?: string;

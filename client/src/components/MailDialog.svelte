@@ -282,7 +282,7 @@
                 // SUCCESS path) and, even once declared, was never rendered
                 // anywhere — the player would still have been told nothing.
                 notificationService.add({
-                    type: "system",
+                    category: "system",
                     title: "Report submitted",
                     message: "Thank you — the report has been sent.",
                     priority: "normal",

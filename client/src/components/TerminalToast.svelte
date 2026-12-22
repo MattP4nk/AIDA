@@ -3,6 +3,7 @@
     import {
         notifications,
         notificationService,
+        getNotificationIcon,
         type Notification,
     } from "../services/notifications";
     import { createEventDispatcher } from "svelte";
@@ -103,22 +104,13 @@
 
         dispatch("toastClick", {
             notification: toast.notification,
-            type: toast.notification.type,
+            category: toast.notification.category,
             data: toast.notification.data,
             command: toast.notification.action?.command,
         });
     }
 
-    function getIcon(type: string): string {
-        switch (type) {
-            case "chat": return "💬";
-            case "mail": case "message": return "📧";
-            case "forum": return "📋";
-            case "game": return "🎯";
-            case "system": return "⚙";
-            default: return "🔔";
-        }
-    }
+    // getIcon DELETED 2026-12-22: a second, divergent copy of getNotificationIcon.
 
     function getAccentColor(priority: string): string {
         switch (priority) {
@@ -153,7 +145,7 @@
                 on:click={() => handleClick(toast)}
             >
                 <div class="toast-header">
-                    <span class="toast-icon">{getIcon(toast.notification.type)}</span>
+                    <span class="toast-icon">{getNotificationIcon(toast.notification.category)}</span>
                     <span class="toast-title">{toast.notification.title}</span>
                     <span class="toast-time">{timeAgo(toast.notification.timestamp)}</span>
                     <!-- svelte-ignore a11y_click_events_have_key_events -->

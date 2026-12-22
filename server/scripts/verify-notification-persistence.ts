@@ -379,7 +379,8 @@ async function main() {
       );
       check(
         "and carries the persisted category",
-        /category: n\.category,/.test(h),
+        // Narrowed to the shared vocabulary since 2026-12-22 (the column is a free string).
+        /category: toNotificationCategory\(n\.category\),/.test(h),
         "it was written to the row and dropped from every payload, so the client's " +
         "`data.category === \"security\"` branch was unreachable and alerts were filed as game messages",
       );

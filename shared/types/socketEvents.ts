@@ -21,6 +21,7 @@
 import type { AvatarInfo } from "./auth";
 import type { CommandReply, CommandResult, GameState, TerminalTab } from "./game";
 import type { StateDelta } from "./socket";
+import type { NotificationCategory, NotificationPriority } from "./notification";
 
 /** A Date on the server, an ISO string by the time the client sees it. */
 export type Stamp = Date | string;
@@ -62,8 +63,8 @@ export interface NotificationPayload {
   type: string;
   title: string;
   message: string;
-  category?: string | undefined;
-  priority?: string | undefined;
+  category?: NotificationCategory | undefined;
+  priority?: NotificationPriority | undefined;
   severity?: string | undefined;
   timestamp?: Stamp | undefined;
   replayed?: boolean | undefined;
@@ -214,9 +215,9 @@ export interface ServerToClientEvents {
   }) => void;
   "mission:completed": (data: { missionId: string; title: string; rewards: unknown }) => void;
   "mission:expired": (data: { missionId: string }) => void;
-  "player:levelup": (data: { newLevel: number; experience: number; userId: string }) => void;
-  "rewards:xp_granted": (data: { userId: string; skillName: string; newLevel: number; xpGained: number }) => void;
-  "rewards:credits_granted": (data: { userId: string; amount: number; type: "earned" }) => void;
+  // `player:levelup`, `rewards:xp_granted`, `rewards:credits_granted` DELETED
+  // 2026-12-22: each occurrence also produced a persisted notification, so the
+  // client showed it twice (three times for a payout). See index.ts.
   "achievement:unlocked": (data: { id: string; name: string; description: string; category: string }) => void;
   "reputation:changed": (data: {
     factionId: string;

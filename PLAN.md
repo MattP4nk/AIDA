@@ -3902,8 +3902,44 @@ Write them per-refactor, immediately before touching the code:
         **Still open:** `CommandResult.data` (reply and push) is `any` — typing the challenge/
         session payloads is its own wire-format job. `forum:new-post`/`-reply` are still
         ORPHANED BY ROOM (sent to `forum:<id>`, which nothing joins) — needs a decision on who
-        may join a forum's room. Inherited from A2: the `Notification` taxonomy and
-        `MissionObjective`'s `progress`/`required` vs `current`.
+        may join a forum's room. Inherited from A2: `MissionObjective`'s `progress`/`required`
+        vs `current`.
+      - [x] **Notification taxonomy CONVERGED (2026-12-22).** There were THREE vocabularies, not
+        two: shared `NotificationType` (severity), the server's persisted `category` (untyped
+        strings), the client's `type` (source). Findings:
+        - shared `Notification`/`NotificationType`/`NotificationPriority` fed only
+          `GameState.notifications`, built from GameEvent rows (not notifications) through
+          `as unknown as NotificationType` on every state build, read by NOTHING. Deleted with
+          the field, `eventService.getUserEvents` (its one caller) and gameStateManager's
+          `eventService` injection.
+        - One vocabulary now: `shared/types/notification.ts` — `NotificationCategory`
+          (chat|mail|forum|social|security|mission|faction|game|system) and `NotificationPriority`,
+          with `toNotificationCategory`/`toNotificationPriority` narrowing persisted strings
+          (the column default "general" is not a category; unknown → "game"). Typed through
+          `notifyUser`, the replay, the wire payload and the client. The client's field is now
+          `category` (it was `type`, colliding with the server's `type` = KIND, e.g. "levelup").
+          The client used to file security → "system" and everything else → "game" (a contact
+          request was a "game" notification); 20 client-raised notifications now carry real
+          categories, panel and toast share one icon function (the toast had a divergent copy).
+        - `getNotifService()` returned `any`, hiding all 24 `ns.add({...})` calls in socket.ts
+          from the compiler (shape #1) — the rename broke none of them visibly until it was typed.
+        - **Duplicates:** every level-up showed TWICE (`player:levelup` socket event + the
+          persisted `notifyUser` "Level Up!", on both the mission and hack paths) and every
+          payout THREE times (`rewards:xp_granted` + `rewards:credits_granted` bridged to the
+          socket beside `grantRewards`' own "Rewards" notification — their only producer). The
+          socket events, bridge and listeners are deleted; the level-up jingle plays off the
+          notification's kind. Pinned in verify-phase2-runtime 5.1 (negative-controlled: bridge
+          restored → "2 received", red).
+        - `hack:successful` goes to the VICTIM and played `sound.hackSuccess()` — the attacker's
+          victory jingle — to the player just breached. Now a critical security alert.
+        - Dead: notifyMessage/Chat/Mail/Forum/System/Game, `notificationsByType`,
+          `unreadCounts.messages`, the desktop-permission pair; the "message" source type had no
+          producer.
+        **Open question (gameplay):** a detected hack can still alert the victim twice — the
+        transient `hack:attempted` toast (every detected hack, NAMES the attacker even at
+        evidence ≤30) and countermeasures' persisted "Security Alert" (evidence >30 only). Which
+        survives, and should a low-evidence hack reveal the attacker's name? Also seen, not
+        fixed: `hackService.ts:428` swallows `sendSecurityAlert` failures with `.catch(() => {})`.
 
 - [~] **A2 — PARTLY DONE 2026-09-24, and the premise was wrong.**
       **5 of the 8 "duplicated definitions" are NAME COLLISIONS between different concepts.**

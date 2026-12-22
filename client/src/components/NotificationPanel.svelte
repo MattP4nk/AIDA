@@ -9,6 +9,7 @@
         formatNotificationTime,
         type Notification,
     } from "../services/notifications";
+    import type { NotificationCategory } from "../../../shared/types/notification";
     import { createEventDispatcher } from "svelte";
 
     const dispatch = createEventDispatcher();
@@ -20,12 +21,12 @@
 
     // ==================== STATE ====================
 
-    let filterType: "all" | "message" | "chat" | "mail" | "forum" | "system" | "game" = "all";
+    let filterType: "all" | NotificationCategory = "all";
     let showReadNotifications = false;
     let selectedNotification: Notification | null = null;
 
     $: filteredNotifications = $notifications.filter((n) => {
-        if (filterType !== "all" && n.type !== filterType) return false;
+        if (filterType !== "all" && n.category !== filterType) return false;
         if (!showReadNotifications && n.read) return false;
         return true;
     });
@@ -51,7 +52,7 @@
         // Dispatch event for parent to handle
         dispatch("notificationClick", {
             notification,
-            type: notification.type,
+            category: notification.category,
             data: notification.data,
         });
 
@@ -219,7 +220,7 @@
                                     class="notif-icon"
                                     style="color: {getNotificationColor(notification.priority)}"
                                 >
-                                    {getNotificationIcon(notification.type)}
+                                    {getNotificationIcon(notification.category)}
                                 </span>
                                 <span class="notif-title">{notification.title}</span>
                                 <span class="notif-time">

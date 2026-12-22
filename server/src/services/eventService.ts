@@ -720,23 +720,8 @@ export class EventService {
 
   // ==================== EVENT QUERIES ====================
 
-  /**
-   * Get recent events for a user
-   */
-  async getUserEvents(
-    userId: string,
-    limit: number = 50,
-  ): Promise<GameEvent[]> {
-    const events = await prisma.gameEvent.findMany({
-      where: {
-        OR: [{ affectedUsers: { has: userId } }, { isGlobal: true }],
-      },
-      orderBy: { timestamp: "desc" },
-      take: limit,
-    });
-
-    return events as GameEvent[];
-  }
+  // `getUserEvents` DELETED 2026-12-22: its one caller built
+  // `GameState.notifications`, which nothing read.
 
   /**
    * Get events by type

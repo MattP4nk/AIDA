@@ -78,7 +78,9 @@ export interface GameState {
   currentServer?: CurrentServerInfo;
   inventory: InventoryItem[];
   missions: MissionInfo[];
-  notifications: Notification[];
+  // `notifications` DELETED 2026-12-22: filled from GameEvent rows (not
+  // notifications) through a cast, on every state build, and read by nothing.
+  // Notifications arrive on the `notification` event and replay on connect.
   stats: PlayerStats;
 }
 
@@ -111,34 +113,8 @@ export interface InventoryItem {
   metadata?: any; // any: required for downstream compatibility
 }
 
-export interface Notification {
-  id: string;
-  type: NotificationType;
-  title: string;
-  message: string;
-  timestamp: Date;
-  read: boolean;
-  priority: NotificationPriority;
-  data?: Record<string, unknown>;
-}
-
-export enum NotificationType {
-  INFO = "info",
-  SUCCESS = "success",
-  WARNING = "warning",
-  ERROR = "error",
-  HACK_ALERT = "hack_alert",
-  MISSION = "mission",
-  MESSAGE = "message",
-  SYSTEM = "system",
-}
-
-export enum NotificationPriority {
-  LOW = "low",
-  NORMAL = "normal",
-  HIGH = "high",
-  CRITICAL = "critical",
-}
+// `Notification`, `NotificationType` and `NotificationPriority` DELETED
+// 2026-12-22 — see ./notification.ts for the one vocabulary that replaced them.
 
 export interface PlayerStats {
   totalPlayTime: number;

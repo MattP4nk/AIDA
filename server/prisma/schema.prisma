@@ -1342,13 +1342,15 @@ model InventoryItem {
 model Notification {
   id      String @id @default(cuid())
   userId  String @map("user_id")
-  type    String // "info", "warning", "success", "error", "mission", "hack", "message", "faction"
+  type    String // a free-form KIND: "levelup", "security_alert", "reward", "item", "contact_request", …
   title   String
   message String @db.Text
 
   // Notification data
-  category String @default("general") // "game", "social", "security", "mission", "faction"
-  priority String @default("normal") // "low", "normal", "high", "urgent"
+  // shared/types/notification.ts NOTIFICATION_CATEGORIES. "general" is not one of them; nothing
+  // relies on the default (notifyUser always sets it) and reads narrow unknowns to "game".
+  category String @default("general")
+  priority String @default("normal") // shared NOTIFICATION_PRIORITIES: low | normal | high | critical ("urgent" never existed)
   data     Json   @default("{}") // Additional data (link, action, etc.)
 
   // Status

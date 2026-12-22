@@ -8,8 +8,6 @@ import {
   PlayerInfo,
   ValidationResult,
   StateDelta,
-  NotificationType,
-  NotificationPriority,
   TerminalTab,
 } from "../types/game";
 import { SESSION_TIMEOUT_MS } from "../config/constants";
@@ -23,11 +21,10 @@ import {
 import { injectable, inject } from "tsyringe";
 import { safeExecute } from "../utils/safeExecute";
 import { Logger } from "pino";
-import { COMMAND_PROCESSOR, EVENT_SERVICE, FACTION_SERVICE, FILE_SERVICE, LOGGER, MEMORY_SERVICE, MISSION_SERVICE, NETWORK_TOPOLOGY_SERVICE, PLAYER_MISSION_REPOSITORY, PLAYER_PRESENCE_SERVICE, PLAYER_PROGRESS_REPOSITORY, SERVER_SERVICE, SHOP_SERVICE, SOCKET_IO } from "../di/tokens";
+import { COMMAND_PROCESSOR, FACTION_SERVICE, FILE_SERVICE, LOGGER, MEMORY_SERVICE, MISSION_SERVICE, NETWORK_TOPOLOGY_SERVICE, PLAYER_MISSION_REPOSITORY, PLAYER_PRESENCE_SERVICE, PLAYER_PROGRESS_REPOSITORY, SERVER_SERVICE, SHOP_SERVICE, SOCKET_IO } from "../di/tokens";
 import type PlayerProgressRepository from "../repositories/playerProgressRepository";
 import type { PlayerMissionRepository } from "../repositories/playerMissionRepository";
 import { getService } from "../di/resolve";
-import type EventService from "./eventService";
 import type CommandProcessor from "./commandProcessor";
 import type ShopService from "./shopService";
 import type MissionService from "./missionService";
@@ -113,7 +110,6 @@ class GameStateManager {
   private activeConnections: Map<string, string>; // socketId -> userId
   private serverStates: Map<string, ServerState>;
   private io: GameIO;
-  private eventService: EventService;
   private _commandProcessor: CommandProcessor | null = null;
   private shopService: ShopService;
   private missionService: MissionService;
@@ -148,7 +144,6 @@ class GameStateManager {
   constructor(
     @inject(LOGGER) private logger: Logger,
     @inject(SOCKET_IO) io: GameIO,
-    @inject(EVENT_SERVICE) eventService: EventService,
     @inject(SHOP_SERVICE) shopService: ShopService,
     @inject(MISSION_SERVICE) missionService: MissionService,
     @inject(FACTION_SERVICE) factionService: FactionService,
@@ -158,7 +153,6 @@ class GameStateManager {
     private missionRepo: PlayerMissionRepository,
   ) {
     this.io = io;
-    this.eventService = eventService;
     this.shopService = shopService;
     this.missionService = missionService;
     this.factionService = factionService;
@@ -736,13 +730,12 @@ class GameStateManager {
 
         const session = this.playerSessions.get(userId);
 
-        // Batch parallel queries — reputation, inventory, missions, events, server info
-        const [reputationMap, inventoryItems, playerMissions, userEvents, currentServer] =
+        // Batch parallel queries — reputation, inventory, missions, server info
+        const [reputationMap, inventoryItems, playerMissions, currentServer] =
           await Promise.all([
             this.factionService.getReputationMap(userId),
             this.shopService.getPlayerInventory(userId),
             this.missionService.getPlayerMissions(userId),
-            this.eventService.getUserEvents(userId, 10),
             session?.currentServerId
               ? this.getServerInfo(session.currentServerId, userId)
               : Promise.resolve(undefined),
@@ -772,19 +765,6 @@ class GameStateManager {
           currentServer,
           inventory: toStateInventory(inventoryItems),
           missions: toStateMissions(playerMissions),
-          notifications: userEvents.map((e) => ({
-            id: e.id,
-            type: e.type as unknown as NotificationType,
-            title: e.title,
-            message: e.description,
-            timestamp: e.timestamp,
-            read: false,
-            priority:
-              e.severity === "critical"
-                ? NotificationPriority.CRITICAL
-                : NotificationPriority.NORMAL,
-            data: e.metadata,
-          })),
           stats: {
             totalPlayTime: 0,
             commandsExecuted: user.progress?.commandsExecuted ?? 0,

@@ -1,5 +1,10 @@
 import { io, type Socket } from "socket.io-client";
 import type { ClientToServerEvents, ServerToClientEvents } from "../../../shared/types/socketEvents";
+import {
+  toNotificationCategory,
+  type NotificationCategory,
+  type NotificationPriority,
+} from "../../../shared/types/notification";
 import { writable, derived, get, type Writable } from "svelte/store";
 import { applyStateDelta } from "../../../shared/utils/stateDelta";
 import { apiClient } from "./api";
@@ -119,7 +124,9 @@ const _notifServicePromise = import("./notifications")
   .then((mod) => mod.notificationService)
   .catch(() => null);
 
-let _notifServiceCache: any = null;
+// Typed, not `any`: as `any` it hid every `ns.add({...})` in this file from
+// the compiler, so renaming a Notification field broke none of them visibly.
+let _notifServiceCache: Awaited<typeof _notifServicePromise> = null;
 async function getNotifService() {
   if (!_notifServiceCache) {
     _notifServiceCache = await _notifServicePromise;
@@ -510,6 +517,8 @@ class SocketService {
         // Read `authorHandle` and `forumName`, which the payload has never
         // carried — the typed map caught it (2026-12-22).
         `${data.author || "Someone"} posted: ${data.title || ""}`,
+        "low",
+        "forum",
       );
     });
 
@@ -517,6 +526,8 @@ class SocketService {
       this.showNotification(
         "Forum Reply",
         `${data.author || "Someone"} replied to a post`,
+        "low",
+        "forum",
       );
     });
 
@@ -528,17 +539,23 @@ class SocketService {
         this.showNotification(
           "Security Alert",
           `Hack attempt detected from ${data.attackerName || "unknown"}`,
+          "high",
+          "security",
         );
       }
     });
 
+    // This event goes to the VICTIM (index.ts bridges it to the target's
+    // room). It played `sound.hackSuccess()` — the attacker's victory jingle —
+    // to the player who had just been breached, before even checking who they
+    // were. Now the breach is a critical security alert, which sounds the alarm.
     this.on("hack:successful", (data) => {
-      sound.hackSuccess();
-
       if (data.targetUserId === this.getCurrentUserId()) {
         this.showNotification(
           "Security Breach",
           "Your system has been compromised!",
+          "critical",
+          "security",
         );
       }
     });
@@ -599,7 +616,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "game",
           title: "AIDA Fragment Claimed",
           message: `You claimed ${data.name} — ${data.description || data.keyType + " fragment"}`,
           priority: "high",
@@ -611,7 +628,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "game",
           title: "Fragment Stolen",
           message: data.message || `Your fragment "${data.name}" has been stolen!`,
           priority: "critical",
@@ -623,7 +640,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "game",
           title: "Fragment Transferred",
           message: data.message || `You transferred "${data.name}".`,
           priority: "normal",
@@ -635,7 +652,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "game",
           title: "Endgame Unlocked",
           message: data.message || "All 9 AIDA fragments collected. Use 'endgame' to choose.",
           priority: "critical",
@@ -647,7 +664,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "game",
           title: "Endgame Completed",
           message: "A player has made their final choice about AIDA. The net will never be the same.",
           priority: "critical",
@@ -669,7 +686,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "mission",
           title: "New Mission",
           message: `Mission assigned: ${data.title}`,
           priority: "high",
@@ -700,7 +717,7 @@ class SocketService {
           ? data.servers.map((x: any) => x?.ipAddress ?? x?.name).filter(Boolean)
           : [];
         ns.add({
-          type: "game",
+          category: "game",
           title: "Discovery",
           message: names.length ? `${summary}: ${names.join(", ")}` : summary,
           priority: "normal",
@@ -728,7 +745,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "game",
           title: "Process Complete",
           message: `${data.targetLabel || data.type || "Process"} finished (PID ${data.pid})`,
           priority: "high",
@@ -764,7 +781,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "mission",
           title: "Objective Progress",
           message: `${data.completed ? "Objective completed!" : "Objective progress updated"}`,
           priority: data.completed ? "high" : "normal",
@@ -777,7 +794,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "mission",
           title: "Mission Complete!",
           message: data.title || "Mission completed successfully",
           priority: "high",
@@ -790,7 +807,7 @@ class SocketService {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "mission",
           title: "Mission Expired",
           // Read `data.title`, which this payload never carried.
           message: "A mission has expired.",
@@ -803,65 +820,17 @@ class SocketService {
 
     // ==================== PLAYER PROGRESSION EVENTS ====================
 
-    this.on("player:levelup", async (data) => {
-      sound.levelUp();
-      const ns = await getNotifService();
-      if (ns) {
-        ns.add({
-          type: "game",
-          title: "Level Up!",
-          message: `You reached level ${data.newLevel}!`,
-          priority: "critical",
-          data,
-        });
-      }
-    });
-
-    // These were empty, on the reasoning that rewards are "shown in command
-    // output". That held when rewards only came from a command the player had
-    // just typed. It stopped holding once they started arriving asynchronously —
-    // a background process completing, a mission credited by a hook, a dungeon
-    // payout — where there is no command output to show them in, and the player
-    // got XP and credits with no feedback at all.
-    //
-    // Low priority on purpose: this is a confirmation, not an interruption. The
-    // level-up handler above stays "critical" because that one IS an event.
-    this.on("rewards:xp_granted", async (data) => {
-      const amount = data?.xpGained ?? 0;
-      if (amount <= 0) return;
-      const ns = await getNotifService();
-      if (ns) {
-        const skill = data?.skillName && data.skillName !== "general" ? ` (${data.skillName})` : "";
-        ns.add({
-          type: "game",
-          title: "Experience gained",
-          message: `+${amount} XP${skill}`,
-          priority: "low",
-          data,
-        });
-      }
-    });
-
-    this.on("rewards:credits_granted", async (data) => {
-      const amount = data?.amount ?? 0;
-      if (amount <= 0) return;
-      const ns = await getNotifService();
-      if (ns) {
-        ns.add({
-          type: "game",
-          title: "Credits received",
-          message: `+${amount} credits`,
-          priority: "low",
-          data,
-        });
-      }
-    });
+    // `player:levelup`, `rewards:xp_granted` and `rewards:credits_granted`
+    // listeners DELETED 2026-12-22 with their server emits. Each occurrence
+    // also arrives as a persisted `notification` ("Level Up!" / "Rewards"), so
+    // a level-up showed twice and a payout three times. The level-up jingle is
+    // played off the notification's kind (see the `notification` listener).
 
     this.on("achievement:unlocked", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
-          type: "game",
+          category: "game",
           title: "Achievement Unlocked!",
           message: `${data.name}: ${data.description}`,
           priority: "critical",
@@ -962,7 +931,7 @@ class SocketService {
     this.on("security:warning", async (data) => {
       const ns = await getNotifService();
       ns?.add({
-        type: "game",
+        category: "security",
         title: "⚠ SECURITY ALERT",
         message: data.message || "Your activity has been logged.",
         priority: data.severity === "critical" ? "critical" : "high",
@@ -980,7 +949,7 @@ class SocketService {
       const amount = Number(data.amount) || 0;
       if (amount === 0) return;
       ns?.add({
-        type: "game",
+        category: "faction",
         title: `${data.factionName ?? "Faction"} ${amount > 0 ? "+" : ""}${amount} rep`,
         message: data.reason || "Your standing has changed.",
         priority: "normal",
@@ -996,7 +965,7 @@ class SocketService {
     this.on("moderation:flagged", async (data) => {
       const ns = await getNotifService();
       ns?.add({
-        type: "system",
+        category: "system",
         title: "Content hidden by moderation",
         message: data.reason || "Your content was flagged by content policy.",
         priority: "high",
@@ -1033,7 +1002,7 @@ class SocketService {
     this.on("terminal:error", async (data) => {
       const ns = await getNotifService();
       ns?.add({
-        type: "system",
+        category: "system",
         title: "Terminal operation failed",
         message: data?.error || "The terminal action could not be completed.",
         priority: "high",
@@ -1061,17 +1030,23 @@ class SocketService {
         // and played a sound. Prefer the server's value; keep the severity
         // mapping only as the fallback for any emitter still bypassing
         // notifyUser.
-        const priority =
-          data.priority ??
-          (data.severity === "critical" ? "critical" : "high");
+        // Always set by notifyUser and by the replay (both narrow it to the
+        // shared vocabulary). The severity fallback served the epoch world
+        // event, which sent a bare `notification` and now uses the world feed.
+        const priority = data.priority ?? "normal";
+        // A level-up has its own jingle; the generic tone would play on top.
+        const levelUp = data.type === "levelup" && data.replayed !== true;
+        if (levelUp) sound.levelUp();
 
         ns.add(
           {
-            // The client `type` is a SOURCE taxonomy, so a security alert
-            // belongs under "system", not "game".
-            type: data.category === "security" ? "system" : "game",
+            // The SAME vocabulary the server persisted it with. This mapped
+            // security -> "system" and every other category -> "game".
+            category: toNotificationCategory(data.category),
             title: data.title || "Alert",
-            message: data.message || data.description || "Server notification",
+            // `message` is required on the payload (every producer sets it);
+            // the `description` fallback read a field nothing sends.
+            message: data.message || "Server notification",
             priority,
             data,
           },
@@ -1080,7 +1055,7 @@ class SocketService {
             // fire a sound.
             id: typeof data.id === "string" ? data.id : undefined,
             timestamp: data.timestamp ? new Date(data.timestamp) : undefined,
-            silent: data.replayed === true,
+            silent: data.replayed === true || levelUp,
           },
         );
         ack(true);
@@ -1098,7 +1073,7 @@ class SocketService {
     this.on("faction:contest_started", async (data) => {
       const ns = await getNotifService();
       ns?.add({
-        type: "game",
+        category: "faction",
         title: "Territory Contested",
         message:
           `${data?.attackingFaction ?? "A faction"} is contesting ` +
@@ -1112,7 +1087,7 @@ class SocketService {
     this.on("faction:contest_resolved", async (data) => {
       const ns = await getNotifService();
       ns?.add({
-        type: "game",
+        category: "faction",
         title: "Territory Resolved",
         message: `${data?.winnerName ?? "Someone"} now holds ${data?.serverName ?? "a server"}`,
         priority: "high",
@@ -1126,7 +1101,7 @@ class SocketService {
     this.on("server:alert", async (data) => {
       const ns = await getNotifService();
       ns?.add({
-        type: "system",
+        category: "security",
         title: "Security Alert",
         message: data?.message || `Alert on ${data?.serverName ?? "a server"}`,
         priority: data?.severity === "HIGH" || data?.severity === "critical" ? "critical" : "high",
@@ -1139,7 +1114,7 @@ class SocketService {
     this.on("story:fragment-intel", async (data) => {
       const ns = await getNotifService();
       ns?.add({
-        type: "game",
+        category: "game",
         title: "Fragment Traced",
         message: data?.message || "Intel recovered on a fragment's holder.",
         priority: "high",
@@ -1398,10 +1373,11 @@ class SocketService {
   private async showNotification(
     title: string,
     message: string,
-    priority: "low" | "normal" | "high" | "critical" = "normal",
+    priority: NotificationPriority = "normal",
+    category: NotificationCategory = "system",
   ): Promise<void> {
     const ns = await getNotifService();
-    ns?.add({ type: "system", title, message, priority });
+    ns?.add({ category, title, message, priority });
   }
 
   /**
@@ -1418,6 +1394,7 @@ class SocketService {
       data.title || "World Event",
       message,
       data.severity === "critical" ? "critical" : data.severity === "warning" ? "high" : "normal",
+      "game",
     );
   }
 

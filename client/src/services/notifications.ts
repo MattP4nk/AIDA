@@ -1,29 +1,26 @@
 import { writable, derived, get } from "svelte/store";
 import { socketService, liveMessages } from "./socket";
 import { sound } from "./sound";
+import type { NotificationCategory, NotificationPriority } from "../../../shared/types/notification";
 
 // ==================== TYPES ====================
 
-// A2 — NAME COLLISION, NOT A DUPLICATE. `shared/types/game.ts` also declares
-// `Notification`, but its `NotificationType` is a SEVERITY taxonomy
-// (info|success|warning|error|hack_alert|mission|message|system) while this
-// one is a SOURCE taxonomy (message|chat|mail|forum|system|game) — only
-// `message` and `system` overlap. The client also adds `action?`. Importing
-// the shared type here would reject every chat/mail/forum/game notification.
-// The two need reconciling in A3 as part of the socket contract, not by
-// deleting one.
+// The category and priority vocabularies are SHARED with the server
+// (shared/types/notification.ts). This field was `type`, holding a client-only
+// source list that collapsed every server category to "system" or "game";
+// renamed so it no longer collides with the server's `type` (a free-form kind
+// such as "levelup"), which arrives in `data`.
 export interface Notification {
   id: string;
-  type: "message" | "chat" | "mail" | "forum" | "system" | "game";
+  category: NotificationCategory;
   title: string;
   message: string;
   timestamp: Date;
   read: boolean;
-  // R13: matches shared/types NotificationPriority (LOW|NORMAL|HIGH|CRITICAL).
-  // The client used "urgent", which the server never sends — so every
+  // R13: the client used "urgent", which the server never sends — so every
   // server-emitted CRITICAL notification failed each priority comparison and
-  // rendered as an ordinary one.
-  priority: "low" | "normal" | "high" | "critical";
+  // rendered as an ordinary one. Now the shared type, so it cannot drift.
+  priority: NotificationPriority;
   data?: any;
   action?: {
     label: string;
@@ -33,7 +30,6 @@ export interface Notification {
 }
 
 export interface UnreadCounts {
-  messages: number;
   chat: number;
   mail: number;
   forum: number;
@@ -44,7 +40,6 @@ export interface UnreadCounts {
 
 export const notifications = writable<Notification[]>([]);
 export const unreadCounts = writable<UnreadCounts>({
-  messages: 0,
   chat: 0,
   mail: 0,
   forum: 0,
@@ -57,29 +52,9 @@ export const unreadNotifications = derived(
   ($notifications) => $notifications.filter((n) => !n.read)
 );
 
-// Derived store for notification count by type
-export const notificationsByType = derived(notifications, ($notifications) => {
-  return {
-    message: $notifications.filter((n) => n.type === "message" && !n.read),
-    chat: $notifications.filter((n) => n.type === "chat" && !n.read),
-    mail: $notifications.filter((n) => n.type === "mail" && !n.read),
-    forum: $notifications.filter((n) => n.type === "forum" && !n.read),
-    system: $notifications.filter((n) => n.type === "system" && !n.read),
-    game: $notifications.filter((n) => n.type === "game" && !n.read),
-  };
-});
-
 // ==================== NOTIFICATION SERVICE ====================
 
 class NotificationService {
-  /**
-   * R13: declared. `requestDesktopPermission` assigned `this.desktopEnabled`
-   * on a field that did not exist, so the permission result was written to an
-   * implicit property nothing ever read — desktop notifications could never be
-   * gated on it.
-   */
-  private desktopEnabled = false;
-
   private maxNotifications = 50;
 
   constructor() {
@@ -98,21 +73,13 @@ class NotificationService {
     });
   }
 
-  private async requestDesktopPermission(): Promise<void> {
-    if ("Notification" in window) {
-      const permission = await Notification.requestPermission();
-      this.desktopEnabled = permission === "granted";
-    }
-  }
-
   // ==================== MESSAGE HANDLERS ====================
 
   private handleIncomingMessage(message: any): void {
     const isChat = message.messageType === "chat" || message.isChat;
-    const type = isChat ? "chat" : "mail";
 
     this.add({
-      type,
+      category: isChat ? "chat" : "mail",
       title: isChat ? "New Chat Message" : "New Mail",
       message: `From ${message.senderUsername || message.from}: ${message.subject || message.preview || "New message"}`,
       priority: "normal",
@@ -174,10 +141,10 @@ class NotificationService {
     this.updateUnreadCounts();
   }
 
-  public markAllAsRead(type?: Notification["type"]): void {
+  public markAllAsRead(category?: NotificationCategory): void {
     notifications.update((current) =>
       current.map((n) =>
-        !type || n.type === type ? { ...n, read: true } : n
+        !category || n.category === category ? { ...n, read: true } : n
       )
     );
     this.updateUnreadCounts();
@@ -190,10 +157,10 @@ class NotificationService {
     this.updateUnreadCounts();
   }
 
-  public clearAll(type?: Notification["type"]): void {
-    if (type) {
+  public clearAll(category?: NotificationCategory): void {
+    if (category) {
       notifications.update((current) =>
-        current.filter((n) => n.type !== type)
+        current.filter((n) => n.category !== category)
       );
     } else {
       notifications.set([]);
@@ -206,81 +173,18 @@ class NotificationService {
   private updateUnreadCounts(): void {
     const current = get(notifications);
     const counts: UnreadCounts = {
-      messages: current.filter(
-        (n) => !n.read && (n.type === "message" || n.type === "chat" || n.type === "mail")
-      ).length,
-      chat: current.filter((n) => !n.read && n.type === "chat").length,
-      mail: current.filter((n) => !n.read && n.type === "mail").length,
-      forum: current.filter((n) => !n.read && n.type === "forum").length,
+      chat: current.filter((n) => !n.read && n.category === "chat").length,
+      mail: current.filter((n) => !n.read && n.category === "mail").length,
+      forum: current.filter((n) => !n.read && n.category === "forum").length,
       total: current.filter((n) => !n.read).length,
     };
     unreadCounts.set(counts);
   }
 
-  // ==================== SPECIFIC NOTIFICATION TYPES ====================
-
-  public notifyMessage(
-    from: string,
-    subject: string,
-    preview: string,
-    data?: any
-  ): void {
-    this.add({
-      type: "message",
-      title: `Message from ${from}`,
-      message: `${subject}: ${preview}`,
-      priority: "normal",
-      data,
-    });
-  }
-
-  public notifyChat(from: string, message: string, data?: any): void {
-    this.add({
-      type: "chat",
-      title: `Chat from ${from}`,
-      message,
-      priority: "normal",
-      data,
-    });
-  }
-
-  public notifyMail(from: string, subject: string, data?: any): void {
-    this.add({
-      type: "mail",
-      title: "New Mail",
-      message: `From ${from}: ${subject}`,
-      priority: "normal",
-      data,
-    });
-  }
-
-  public notifyForum(title: string, message: string, data?: any): void {
-    this.add({
-      type: "forum",
-      title,
-      message,
-      priority: "low",
-      data,
-    });
-  }
-
-  public notifySystem(title: string, message: string, priority: Notification["priority"] = "normal"): void {
-    this.add({
-      type: "system",
-      title,
-      message,
-      priority,
-    });
-  }
-
-  public notifyGame(title: string, message: string, priority: Notification["priority"] = "low"): void {
-    this.add({
-      type: "game",
-      title,
-      message,
-      priority,
-    });
-  }
+  // notifyMessage / notifyChat / notifyMail / notifyForum / notifySystem /
+  // notifyGame, `notificationsByType`, `unreadCounts.messages` and the desktop
+  // permission pair DELETED 2026-12-22 — zero callers or readers each. The
+  // "message" type they produced was produced by nothing else.
 
   // ==================== UTILITIES ====================
 
@@ -299,25 +203,31 @@ export const notificationService = new NotificationService();
 
 // ==================== HELPER FUNCTIONS ====================
 
-export function getNotificationIcon(type: Notification["type"]): string {
-  switch (type) {
-    case "message":
+/** One icon per category, for the panel AND the toast (which kept its own copy). */
+export function getNotificationIcon(category: NotificationCategory): string {
+  switch (category) {
     case "chat":
       return "💬";
     case "mail":
       return "📧";
     case "forum":
       return "📋";
+    case "social":
+      return "👥";
+    case "security":
+      return "⚠";
+    case "mission":
+      return "🎯";
+    case "faction":
+      return "⚑";
     case "system":
-      return "⚙️";
+      return "⚙";
     case "game":
       return "🎮";
-    default:
-      return "🔔";
   }
 }
 
-export function getNotificationColor(priority: Notification["priority"]): string {
+export function getNotificationColor(priority: NotificationPriority): string {
   switch (priority) {
     case "critical":
       return "#ff0000";

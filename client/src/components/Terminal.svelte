@@ -1001,15 +1001,15 @@
     // ==================== NOTIFICATION HANDLERS ====================
 
     function handleNotificationPanelClick(event: CustomEvent): void {
-        const { type, data } = event.detail;
+        const { category, data } = event.detail;
         showNotifications = false;
-        if (type === "chat") openDialog("chat", data);
-        else if (type === "mail" || type === "message") openDialog("mail", data);
-        else if (type === "forum") openDialog("forum", data);
+        if (category === "chat") openDialog("chat", data);
+        else if (category === "mail") openDialog("mail", data);
+        else if (category === "forum") openDialog("forum", data);
     }
 
     function handleToastClick(event: CustomEvent): void {
-        const { type, data, command } = event.detail;
+        const { category, data, command } = event.detail;
 
         // If toast has an action command, fill input
         if (command) {
@@ -1019,9 +1019,9 @@
         }
 
         // Otherwise open appropriate dialog
-        if (type === "chat") openDialog("chat", data);
-        else if (type === "mail" || type === "message") openDialog("mail", data);
-        else if (type === "forum") openDialog("forum", data);
+        if (category === "chat") openDialog("chat", data);
+        else if (category === "mail") openDialog("mail", data);
+        else if (category === "forum") openDialog("forum", data);
     }
 
     // ==================== NOTIFICATION SYSTEM ====================

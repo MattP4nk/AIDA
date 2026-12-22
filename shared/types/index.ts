@@ -10,3 +10,4 @@ export * from "./mission";
 export * from "./game";
 export * from "./auth";
 export * from "./socket";
+export * from "./notification";

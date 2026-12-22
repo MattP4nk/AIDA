@@ -52,8 +52,6 @@ import type {
   MissionFailedEvent,
   MissionFeedbackEvent,
   PlayerLevelUpEvent,
-  RewardsCreditsGrantedEvent,
-  RewardsXpGrantedEvent,
   TraceCompletedEvent,
   TraceInitiatedEvent,
   StoryPostReadEvent,
@@ -294,26 +292,15 @@ function wireServiceEvents(storyProgression: StoryProgressionService): void {
   });
 
 
-  // ── Reward notifications: bridge service events to the player's socket ──
+  // ── Reward feedback ───────────────────────────────────────────────────
   //
-  // `missionService` has always raised these with full payloads, and the client
-  // has always had handlers for them — but nothing forwarded the EventEmitter
-  // event onto the socket, so they fired into the void. The player earned XP and
-  // credits from background paths (a process completing, a mission credited by a
-  // hook, a dungeon payout) with NO feedback at all.
-  //
-  // The old client comment "silent — shown in command output" was true when
-  // rewards only came from synchronous commands. It stopped being true once they
-  // started arriving asynchronously.
-  missionService.on("rewards:xp_granted", (data: RewardsXpGrantedEvent) => {
-    if (!data?.userId) return;
-    io.to(`player:${data.userId}`).emit("rewards:xp_granted", data);
-  });
-
-  missionService.on("rewards:credits_granted", (data: RewardsCreditsGrantedEvent) => {
-    if (!data?.userId) return;
-    io.to(`player:${data.userId}`).emit("rewards:credits_granted", data);
-  });
+  // `rewards:xp_granted` / `rewards:credits_granted` were bridged onto the
+  // socket here (2026-09) so background payouts gave feedback. But their ONE
+  // producer, `missionService.grantRewards`, also calls `notifyUser` with the
+  // same amounts ("Rewards: +X XP, +Y Credits"), so every payout raised three
+  // notifications. The persisted one is kept — it survives a reload; the
+  // bridge and its two client listeners were deleted 2026-12-22. The bus
+  // events still feed mission integration.
 
   hackService.on("hack:detected", (data: HackDetectedEvent) => {
     defer(() => dynamicContent.processEvent("hack:detected", data), "Dynamic content error on hack:detected");
@@ -668,10 +655,11 @@ function wireServiceEvents(storyProgression: StoryProgressionService): void {
   //
   // `missionService` and `hackService` each emit `player:levelup` with the same
   // shape, and this was registered on missionService only — so XP earned by
-  // HACKING levelled you up in silence. missionService socket-emits and calls
-  // notifyUser inline at its own emit site; hackService does neither, and has
-  // no `io` to do it with. The asymmetry is why the hack path needs the socket
-  // emit added here while the mission path must NOT get a second one.
+  // HACKING levelled you up in silence. missionService calls notifyUser inline
+  // at its own emit site; hackService has no `io` to do it with. The asymmetry
+  // is why the hack path gets its notification here while the mission path
+  // must NOT get a second one. (Neither sends a `player:levelup` socket event
+  // any more — the persisted notification is the signal, 2026-12-22.)
   //
   // `serviceEvents.ts` has carried a comment warning that these are separate
   // emitters since the day the types were written. A comment is not a fix.
@@ -679,11 +667,9 @@ function wireServiceEvents(storyProgression: StoryProgressionService): void {
     defer(() => dynamicContent.processEvent("player:levelup", data), "Dynamic content error on player:levelup");
     if (!fromHack) return;
     defer(async () => {
-      io.to(`player:${data.userId}`).emit("player:levelup", {
-        newLevel: data.newLevel,
-        experience: data.experience,
-        userId: data.userId,
-      });
+      // No `player:levelup` socket event any more (2026-12-22): the client
+      // turned it into a second "Level Up!" beside this persisted one. The
+      // client plays the level-up jingle off this notification's `type`.
       const { notifyUser } = await import("./utils/notify");
       await notifyUser(io, data.userId, {
         type: "levelup",

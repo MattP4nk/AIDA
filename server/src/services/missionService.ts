@@ -1530,11 +1530,9 @@ class MissionService extends EventEmitter {
 
         if (xp.leveledUp) {
           if (this.io) {
-            this.io.to(`player:${userId}`).emit("player:levelup", {
-              newLevel: xp.level,
-              experience: xp.experience,
-              userId,
-            });
+            // The persisted notification IS the level-up signal; the
+            // `player:levelup` socket event that sat beside it was rendered by
+            // the client as a duplicate "Level Up!" (deleted 2026-12-22).
             await notifyUser(this.io, userId, {
               type: "levelup",
               category: "game",

@@ -23,8 +23,6 @@
     "missionService.on(mission:failed)",
     "missionService.on(mission:feedback)",
     "missionService.on(player:levelup)",
-    "missionService.on(rewards:credits_granted)",
-    "missionService.on(rewards:xp_granted)",
     "traceService.on(trace:completed)",
     "traceService.on(trace:initiated)"
   ],

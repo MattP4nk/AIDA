@@ -1,5 +1,6 @@
 import type { GameIO, GameSocket } from "./types";
 import type { AuthAck } from "../../../shared/types/socketEvents";
+import { toNotificationCategory, toNotificationPriority } from "../../../shared/types/notification";
 import logger from "../logger";
 import { verifySocketToken } from "../middleware/auth";
 import { getService } from "../di/container";
@@ -729,8 +730,8 @@ async function handleAuthentication(
                     type: n.type,
                     title: n.title,
                     message: n.message,
-                    priority: n.priority,
-                    category: n.category,
+                    priority: toNotificationPriority(n.priority),
+                    category: toNotificationCategory(n.category),
                     timestamp: n.createdAt,
                     replayed: true,
                   },
