@@ -15,7 +15,7 @@ import type PlayerProgressRepository from "../repositories/playerProgressReposit
 import type PlayerMissionRepository from "../repositories/playerMissionRepository";
 import { NO_CHANGE } from "../repositories/playerMissionRepository";
 import type { CacheService } from "./cacheService";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { notifyUser } from "../utils/notify";
 
 /**
@@ -118,7 +118,7 @@ interface PlayerMission {
 @injectable()
 class MissionService extends EventEmitter {
   private prisma = db.client;
-  private io: SocketIOServer | null = null; // Initialize as null
+  private io: GameIO | null = null; // Initialize as null
   private expirationInterval: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -135,7 +135,7 @@ class MissionService extends EventEmitter {
     // rewards:xp_granted, rewards:credits_granted, and player:levelup — the last
     // of which the client answers with a sound and an urgent notification that
     // has therefore never fired.
-    @inject(SOCKET_IO) io?: SocketIOServer,
+    @inject(SOCKET_IO) io?: GameIO,
   ) {
     super();
     this.io = io || null;

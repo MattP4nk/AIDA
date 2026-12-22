@@ -57,12 +57,12 @@ function fakeIo() {
   return {
     direct,
     broadcast,
-    // `notifyUser` reads this to decide whether a delivery counts as seen.
-    // Empty here: no probe socket is connected, so nothing is marked read and
-    // the rows stay replayable, which is what this harness asserts on.
-    sockets: { adapter: { rooms: new Map<string, Set<string>>() } },
+    // `notifyUser` always emits with an ack timeout and marks a row read only
+    // when a client answers. This stub never answers, so the rows stay
+    // replayable, which is what this harness asserts on.
     to(room: string) {
-      return { emit: (event: string, payload: any) => direct.push({ room, event, payload }) };
+      const record = (event: string, payload: any) => direct.push({ room, event, payload });
+      return { emit: record, timeout: (_ms: number) => ({ emit: record }) };
     },
     emit(event: string, payload: any) { broadcast.push({ event, payload }); },
   };

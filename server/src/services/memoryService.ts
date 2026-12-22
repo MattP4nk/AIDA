@@ -1,7 +1,7 @@
 import { EventEmitter } from "events";
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { LOGGER, SOCKET_IO } from "../di/tokens";
 import { DETECTION_AGGRESSIVE_BONUS, DETECTION_STEALTH_REDUCTION, resolveInstalledHardware } from "../config/gameBalance";
 
@@ -174,11 +174,11 @@ class MemoryService extends EventEmitter {
   private baseSpecs: Map<string, { cpuTotal: number; ramTotal: number; bwTotal: number }> = new Map(); // userId → base totals
   private nextPid: Map<string, number> = new Map(); // userId → next PID
   private ticker: NodeJS.Timeout | null = null;
-  private io: SocketIOServer | null = null;
+  private io: GameIO | null = null;
 
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) io?: SocketIOServer,
+    @inject(SOCKET_IO) io?: GameIO,
   ) {
     super();
     this.io = io || null;

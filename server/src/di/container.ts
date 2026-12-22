@@ -8,7 +8,7 @@
 import "reflect-metadata";
 import { container } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { Logger } from "pino";
 
 // Repositories
@@ -85,7 +85,7 @@ import * as TOKENS from "./tokens";
  * Initialize and configure the DI container
  */
 export function setupContainer(
-  io: SocketIOServer,
+  io: GameIO,
   prismaClient: PrismaClient,
   logger: Logger,
 ): void {

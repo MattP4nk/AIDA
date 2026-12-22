@@ -4,7 +4,7 @@
 // declaration file imported by 20 others. PLAN pointed at line 21 — which was
 // already `import type` — and missed these three.
 import type { Command, CommandResult } from "../../../../shared/types";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../../sockets/types";
 
 // Use type-only imports to avoid circular dependency issues
 import type PlayerProgressRepository from "../../repositories/playerProgressRepository";
@@ -16,7 +16,7 @@ export interface CommandContext {
   role: string;
   terminalWidth: number;
   fileService: FileService;
-  io?: SocketIOServer;
+  io?: GameIO;
   commandHistory: Map<string, Command[]>;
   gameStateManager: GameStateManager;
   modules: CommandModule[];

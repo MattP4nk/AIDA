@@ -18,6 +18,7 @@
  *   SC-3  refusals come back through the same ack: bad characters, a bad
  *         server id, an over-budget burst — every command answered once
  *   SC-4  the REST route is gone
+ *   SC-5  the audit log row carries the caller's IP (it held the server id)
  *
  * Commands run with no arguments: the transport is what is under test, and
  * a command's usage text is still its module answering. A reply that blames
@@ -212,6 +213,20 @@ async function main() {
     const afterControl = await prisma.auditLog.count({ where: { userId: reg.user.id, action: "command:pwd" } }).catch(() => -1);
     check("POSITIVE CONTROL: the same command WITH an ack is executed and logged",
       control.success === true && afterControl > after, `${after} → ${afterControl} logged`);
+
+    console.log("\nSC-5 — the audit log records the caller's address");
+    // It recorded `command.serverId` in ipAddress: the processor was never
+    // given the caller's IP. The socket knows it (handlers.ts clientIp).
+    const row = await prisma.auditLog.findFirst({
+      where: { userId: reg.user.id, action: "command:pwd" },
+      orderBy: { timestamp: "desc" },
+      select: { ipAddress: true, resource: true },
+    });
+    check("PRECONDITION: the command was logged", !!row);
+    const IP = /^(::ffff:)?\d{1,3}(\.\d{1,3}){3}$|^[0-9a-f:]+$/i;
+    check("ipAddress is an IP address, not a server id",
+      !!row?.ipAddress && IP.test(row.ipAddress) && row.ipAddress !== row.resource,
+      `ipAddress=${row?.ipAddress} resource=${row?.resource}`);
 
     console.log("\nSC-4 — the REST command route is gone");
     // With a CSRF token, or the CSRF guard answers 403 before routing and

@@ -1,7 +1,7 @@
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
 import { Logger } from "pino";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { ServerContestInfo, FactionResources } from "../../../shared/types";
 import { getService } from "../di/resolve";
 import { LOGGER, PERSONA_SERVICE, DYNAMIC_CONTENT_SERVICE } from "../di/tokens";
@@ -21,12 +21,12 @@ const REQUIRED_RANK = "council_member";
 export default class ContestService {
   private prisma: PrismaClient;
   private logger: Logger;
-  private io: SocketIOServer;
+  private io: GameIO;
 
   constructor(
     @inject("PrismaClient") prisma: PrismaClient,
     @inject(LOGGER) logger: Logger,
-    @inject("SocketIO") io: SocketIOServer,
+    @inject("SocketIO") io: GameIO,
   ) {
     this.prisma = prisma;
     this.logger = logger;

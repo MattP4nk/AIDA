@@ -2,6 +2,8 @@ import "reflect-metadata";
 import dotenv from "dotenv";
 import pino from "pino";
 import { Server as SocketIOServer } from "socket.io";
+import type { ClientToServerEvents, InterServerEvents, ServerToClientEvents } from "../../shared/types/socketEvents";
+import type { SocketData } from "../src/sockets/types";
 import { createServer } from "http";
 
 // Load environment variables
@@ -27,7 +29,7 @@ async function runTest() {
   try {
     // 1. Setup minimal infrastructure for DI
     const httpServer = createServer();
-    const io = new SocketIOServer(httpServer);
+    const io = new SocketIOServer<ClientToServerEvents, ServerToClientEvents, InterServerEvents, SocketData>(httpServer);
 
     // Ensure DB is connected
     await db.connect();

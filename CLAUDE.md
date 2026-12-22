@@ -260,6 +260,12 @@ Each was re-verified against source on 2026-09-24; the verdict is marked.
 
 ## 4. Gotchas that have cost real time
 
+- **A bare `svelte-check` checks NOTHING and says so cheerfully.** `client/tsconfig.json` is
+  `"files": []` plus references, so without `--tsconfig ./tsconfig.app.json` it reports
+  "0 errors and 0 warnings" over zero files (2026-12-22: two vacuous greens before a planted
+  error proved it). Run `VITE_API_URL=http://localhost:3001/api npx svelte-check --tsconfig
+  ./tsconfig.app.json` — the env var because vite.config's production guard throws without it.
+  The real baseline is 0 errors / 25 warnings.
 - **`prisma generate` rewrites `node_modules/@prisma/client`, which `tsx watch` does not
   watch.** After a schema change, restart the dev server or you get `Unknown argument`
   errors that look exactly like code regressions.

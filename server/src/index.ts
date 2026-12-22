@@ -2,6 +2,8 @@ import "reflect-metadata";
 import express from "express";
 import { createServer } from "http";
 import { Server as SocketIOServer } from "socket.io";
+import type { SocketData } from "./sockets/types";
+import type { ClientToServerEvents, InterServerEvents, ServerToClientEvents } from "../../shared/types/socketEvents";
 import logger from "./logger";
 
 import { config, validateConfig, CORS_ORIGINS } from "./config/environment";
@@ -96,7 +98,12 @@ function defer(fn: () => Promise<unknown>, label: string): void {
   });
 }
 
-const io = new SocketIOServer(server, {
+const io = new SocketIOServer<
+  ClientToServerEvents,
+  ServerToClientEvents,
+  InterServerEvents,
+  SocketData
+>(server, {
   cors: {
     origin: CORS_ORIGINS,
     methods: ["GET", "POST"],

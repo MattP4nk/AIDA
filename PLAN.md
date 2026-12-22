@@ -3855,14 +3855,55 @@ Write them per-refactor, immediately before touching the code:
         have caught the field. (2) The new-message beep never played: Terminal.svelte built a
         `data:audio/wav` `<Audio>`, which the page's own CSP blocks (no `media-src`), and an empty
         `.catch` hid it. Now `sound.notification()` (Web Audio).
-        **Noticed, not fixed:** `commandProcessor.logCommandExecution` writes `command.serverId`
-        into `AuditLog.ipAddress` — the processor never receives the caller's IP. The socket has it
-        (`socket.handshake.address`), so the fix is threading it through `executeCommand`.
-      - [ ] **Still open:** applying the maps as `Socket<…>` generics on both sides
-        (`ClientToServerEvents` is also incomplete — no `terminal:list`/`terminal:close`/
-        `message:send`/`hack:attempt`). The orphaned names are all resolved (the checker is 4×PASS).
-        Inherited from A2: the `Notification` severity-vs-source taxonomy and `MissionObjective`'s
-        `progress`/`required` vs `current` (a wire-format change).
+        **Audit-log IP — FIXED same day.** `logCommandExecution` wrote `command.serverId` into
+        `AuditLog.ipAddress`; the processor never received the caller's IP. `executeCommand` now
+        takes ONE options object (`{serverId, terminalId, terminalCols, userRole, clientIp}`)
+        instead of four more positional params — three were strings, the exact shape of the
+        `initiateTrace` bug — and the socket passes `clientIp(socket)` (TRUST_PROXY-aware).
+        Pinned by verify-socket-commands SC-5 (negative-controlled: the old expression restored
+        verbatim → `ipAddress=local`, red). **Historical rows are NOT corrected:** 11,429 of the
+        11,723 `command:*` audit rows hold the server id (or `local`) in `ip_address`, and all
+        11,723 have `user_id` NULL (their users are gone). Open question for the maintainer: null
+        those values (they are known-false) or leave the audit log untouched as written.
+      - [x] **Typed sockets APPLIED (2026-12-22).** `shared/types/socketEvents.ts` is now the
+        generics of both sockets: server `GameIO`/`GameSocket` (`server/src/sockets/types.ts`;
+        `GameIO`, not `GameServer` — that is the Prisma model), constructed typed in index.ts and
+        taken by every file that held `io` (28); client `GameClientSocket` plus a typed `on` wrapper,
+        with every `(data: any)` listener annotation (45) removed so payloads are inferred.
+        Measured: all 117 server socket-emit sites are type-checked, none through `any`.
+        Negative controls: a wrong field on a server emit → TS2353; a listener reading
+        `data.sender` → svelte-check error.
+        **What typing found** (each was invisible to name matching):
+        - five client listeners reading fields their payload never carried: `forum:new-post`/
+          `-reply` (`authorHandle`, `forumName`, `postTitle`), `process:completed` (`output`,
+          `success` — a whole dead render branch), `mission:expired` (`title`), `player:levelup`
+          (`level`);
+        - `server:state:changed` — emitted with no listener; its only producer
+          `updateServerState` had zero callers. Both deleted. The CONTRACT CHECKER had passed it:
+          its name pattern allowed exactly one colon, so every three-part name was invisible in
+          every direction. Fixed (any number of colons); it also now reads multi-line emit chains
+          (it reported `notification` as never emitted once the one single-line emitter moved)
+          and FAILS on any disagreement between the typed map and the code, both ways (62 events,
+          negative-controlled with a fake declared event).
+        - the epoch world-event broadcast sent `notification` (the acknowledged per-user channel)
+          with no ack and no id; it is now `game:event:public`, and its `catch {}` logs. notify.ts
+          lost its unacked fallback branch: one path, always with the ack timeout.
+        - the tab that created/closed a terminal got the reply twice (`socket.emit` AND the
+          `user:` room it is in) — now `socket.to(room)` for the other tabs. Terminal and typing
+          payloads are validated at runtime (`data.terminalId!` was trusted).
+        - the `command:result` push listener carried its own drifted copy of
+          `applyChallengeState`; it now calls it (only the copy set the file challenge's ETA).
+        **Dead paths deleted on the way**, all zero-caller and all aimed at routes that do not
+        exist (only `/api/auth`, `/api/admin`, `/api/csrf-token`, `/api/commands` are mounted):
+        `message:send` (its only sender, `gameState.sendMessage`, would have delivered every
+        message TWICE — REST and socket), `hack:attempt`/`hack:result` (`gameState.attemptHack`
+        POSTed to `/hack/attempt`), 27 `apiClient` methods, gameState's whole file-system section,
+        five unused types in `shared/types/socket.ts`, `validateMessageInput`, the message limiter.
+        **Still open:** `CommandResult.data` (reply and push) is `any` — typing the challenge/
+        session payloads is its own wire-format job. `forum:new-post`/`-reply` are still
+        ORPHANED BY ROOM (sent to `forum:<id>`, which nothing joins) — needs a decision on who
+        may join a forum's room. Inherited from A2: the `Notification` taxonomy and
+        `MissionObjective`'s `progress`/`required` vs `current`.
 
 - [~] **A2 — PARTLY DONE 2026-09-24, and the premise was wrong.**
       **5 of the 8 "duplicated definitions" are NAME COLLISIONS between different concepts.**

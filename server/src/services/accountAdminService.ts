@@ -24,7 +24,7 @@ import bcrypt from "bcryptjs";
 import { randomInt } from "node:crypto";
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../database/client";
 import { config } from "../config/environment";
@@ -37,7 +37,7 @@ import type GameStateManager from "./gameStateManager";
 export class AccountAdminService {
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
   ) {}
 
   /** Lazily: gameStateManager is heavy and resolves half the container. */

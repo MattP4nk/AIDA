@@ -9,6 +9,8 @@ import MissionService from "../services/missionService";
 import PlayerProgressRepository from "../repositories/playerProgressRepository";
 import PlayerMissionRepository from "../repositories/playerMissionRepository";
 import { Server as SocketIOServer } from "socket.io";
+import type { SocketData } from "../sockets/types";
+import type { ClientToServerEvents, InterServerEvents, ServerToClientEvents } from "../../../shared/types/socketEvents";
 import http from "http";
 
 const prisma = new PrismaClient();
@@ -59,7 +61,12 @@ async function testAIIntegration() {
 
   // Create minimal SocketIO instance for MessageService and ForumService
   const httpServer = http.createServer();
-  const io = new SocketIOServer(httpServer);
+  const io = new SocketIOServer<
+  ClientToServerEvents,
+  ServerToClientEvents,
+  InterServerEvents,
+  SocketData
+>(httpServer);
   const messageService = new MessageService(
     logger,
     io,

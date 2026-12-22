@@ -15,7 +15,7 @@ import "reflect-metadata";
 import { injectable, inject } from "tsyringe";
 import type { PrismaClient } from "@prisma/client";
 import type { Logger } from "pino";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { PRISMA_CLIENT, LOGGER, SOCKET_IO } from "../di/tokens";
 import type { ServerContentService } from "./serverContentService";
 
@@ -78,7 +78,7 @@ export class ContentQueueService {
   constructor(
     @inject(PRISMA_CLIENT) private prisma: PrismaClient,
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
   ) {}
 
   /** Late-bind ServerContentService (called from index.ts after DI setup). */

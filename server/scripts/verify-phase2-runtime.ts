@@ -30,7 +30,7 @@ const rows: Array<[string, boolean, string]> = [];
 
   // Record the events under test as they arrive.
   const seen: Record<string, any[]> = {};
-  for (const ev of ["rewards:xp_granted","rewards:credits_granted","system:broadcast","server:discovered","message:result"]) {
+  for (const ev of ["rewards:xp_granted","rewards:credits_granted","system:broadcast","server:discovered"]) {
     seen[ev] = []; s.on(ev, (d:any) => seen[ev]!.push(d));
   }
   const out:string[] = [];

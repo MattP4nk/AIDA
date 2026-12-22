@@ -1,225 +1,331 @@
 /**
- * A3 — the socket event contract.
+ * A3 — the socket event contract, APPLIED (2026-12-22).
  *
- * Until now there was no event map anywhere: `Socket` was ungenericized on
- * both sides, so every event name was a free-form string checked by nobody.
- * An audit of the real code found **50 orphaned event names**:
+ * Both maps are the generics of the real sockets: `GameServer`/`GameSocket` in
+ * `server/src/sockets/types.ts` and the client's `Socket<…>` in
+ * `client/src/services/socket.ts`. So an emit with a misspelt name, a missing
+ * field or an extra one, and a listener reading a field the payload does not
+ * have, are COMPILE errors on both sides. Before this the maps were prose: a
+ * listener read `data.sender` from a payload that has `senderUsername` and
+ * showed "From undefined" on every message for as long as it existed.
  *
- *   - 10 client listeners waiting on events no server emits
- *     (`authenticated`, `hack:attempted`, `hack:successful`, `hack:blocked`,
- *     `hack:error`, `mission:updated`, `faction:event`, `process:failed`,
- *     `server:file_modified`, `error`) — several are near-misses for the real
- *     names (`hack:attempt`, `hack:detected`, `hack:result`), which is exactly
- *     the failure a typed map prevents
- *   - 37 server emits with no client listener
- *   - 2 client emits with no server listener (`join:room`, `leave:room`)
- *   - 1 server listener with no client emitter (`command:execute` — commands
- *     went over REST then; since 2026-12-22 they go over this event)
+ * The history (2026-09-24 audit): there was no map anywhere and 50 event names
+ * were orphaned — listeners for events never emitted, emits nobody heard.
+ * `scripts/check-socket-contract.ts` fails any NAME that loses its other end;
+ * these types fail any PAYLOAD that does.
  *
- * WHAT THIS FILE IS FOR. It is deliberately a *description of what exists*,
- * not an aspiration. Adding an event here does not create it; the value is
- * that the names and payloads are written down once, so a rename in one file
- * cannot silently orphan a listener in another (CLAUDE.md bug shape #7).
- *
- * The maps are intentionally NOT applied as `Socket<…>` generics yet — doing
- * that in the same change would mix a mechanical retype with the two real bug
- * fixes it accompanies, and the orphan cleanup is a behaviour decision per
- * event (wire it up, or delete it). Applying them is the next step, and
- * `scripts/verify-phase7-a3-socket-contract.ts` guards the contract meanwhile.
+ * Payloads are what the emitter sends. A `Date` arrives at the client as an
+ * ISO string, hence `Stamp`.
  */
 
-import type { CommandReply } from "./game";
+import type { AvatarInfo } from "./auth";
+import type { CommandReply, CommandResult, GameState, TerminalTab } from "./game";
+import type { StateDelta } from "./socket";
+
+/** A Date on the server, an ISO string by the time the client sees it. */
+export type Stamp = Date | string;
+
+/**
+ * An asynchronous push into the terminal: a hack session starting, a scan or
+ * download finishing. A command's OWN reply is the `command:execute` ack.
+ *
+ * `output` is a STRING. It was `string | string[]` and the client's
+ * `addOutputLine` takes a string, so an emitter sending an array (hackCommands
+ * did) put an array into a string field. The type now refuses that.
+ */
+export interface CommandPush {
+  success: boolean;
+  output: string;
+  timestamp: Stamp;
+  terminalId?: string | undefined;
+  soundEvent?: CommandResult["soundEvent"] | undefined;
+  suggestedCommand?: string | undefined;
+  /** As untyped as a reply's `data` (CommandResult.data is `any`): typing the
+   *  challenge/session data carried here is its own wire-format job. */
+  data?: CommandResult["data"];
+}
+
+/** A hack the victim's defences noticed (index.ts bridges `hack:detected`). */
+export interface VictimHackAlert {
+  targetUserId: string;
+  attackerName: string;
+  serverName?: string | undefined;
+  serverId?: string | undefined;
+  method?: string | undefined;
+}
+
+/** A persisted notification (utils/notify.ts) or its replay (handlers.ts).
+ *  Producer data is spread underneath the envelope, hence the index signature. */
+export interface NotificationPayload {
+  [extra: string]: unknown;
+  id?: string | undefined;
+  type: string;
+  title: string;
+  message: string;
+  category?: string | undefined;
+  priority?: string | undefined;
+  severity?: string | undefined;
+  timestamp?: Stamp | undefined;
+  replayed?: boolean | undefined;
+}
+
+export interface FragmentEventBase {
+  fragmentId: string;
+  name: string;
+  keyType: string;
+  fragmentNum: number;
+  message: string;
+}
+
+export interface PresencePayload {
+  userId: string;
+  username: string;
+  serverId: string;
+  timestamp: Stamp;
+}
 
 /** Sent by the server, listened for by the client. */
 export interface ServerToClientEvents {
-  // ── command ────────────────────────────────────────────────────────────
+  // ── terminal ───────────────────────────────────────────────────────────
+  "command:result": (data: CommandPush) => void;
+  "terminal:created": (data: { success: true } & TerminalTab) => void;
+  "terminal:closed": (data: { success: true; terminalId: string }) => void;
+  "terminal:switched": (data: { success: true; terminalId: string }) => void;
+  "terminal:list": (data: { success: true; terminals: TerminalTab[]; activeTerminalId: string }) => void;
+  "terminal:error": (data: { success: false; error: string }) => void;
+
+  // ── state ──────────────────────────────────────────────────────────────
   /**
-   * NOTE the payload type: `output` is `string | string[]`.
-   *
-   * That union is the U5 hazard. The client's `addOutputLine(id, text: string)`
-   * takes a string. A command's own reply (the `command:execute` ack) is
-   * normalised to `string[]` by the server, but this event is now only for
-   * PUSHES, which have no such layer — so an emitter sending an array put one
-   * straight into a string field.
-   * `hackCommands.ts` did exactly that. Emitters must join before sending.
+   * The authoritative player state, and the incremental updates to it.
+   * `state:delta` paths are dotted and must match what
+   * `shared/utils/stateDelta.ts` walks — a renamed path does not throw, it
+   * silently stops updating the UI.
    */
-  "command:result": (data: {
-    success: boolean;
-    output: string | string[];
-    error?: string;
-    timestamp: Date | string;
-    terminalId?: string;
-    soundEvent?: string;
+  "state:update": (data: { fullState: GameState; timestamp: Stamp }) => void;
+  "state:delta": (data: { delta: StateDelta; timestamp: Stamp }) => void;
+  "resources:update": (data: {
+    cpuUsed: number; cpuTotal: number;
+    ramUsed: number; ramTotal: number;
+    bwUsed: number; bwTotal: number;
   }) => void;
 
-  // ── authentication ─────────────────────────────────────────────────────
-  // `authentication:complete` DELETED 2026-10-07. It was the else-branch of
-  // handleAuthentication's ack check — a reply sent when no acknowledgement was
-  // passed, to an event nothing has ever listened for on the client or in any
-  // harness. So a caller without an ack got nothing either way; the branch only
-  // made it look handled. The handler now logs that case instead, which is the
-  // behaviour the fallback was pretending to have.
-
+  // ── connection ─────────────────────────────────────────────────────────
+  "force:disconnect": (data: { reason?: string | undefined }) => void;
+  "connection:refused": (data: { reason: string }) => void;
+  "user:status_change": (data: { userId: string; isOnline: boolean; timestamp: Stamp }) => void;
+  "server:user_connected": (data: PresencePayload) => void;
+  "server:user_disconnected": (data: PresencePayload) => void;
 
   // ── notifications & messaging ──────────────────────────────────────────
-  notification: (data: {
-    type: string;
-    title: string;
-    message: string;
-    severity?: string;
-    priority?: string;
-  }) => void;
-  "message:new_mail": (data: Record<string, unknown>) => void;
   /**
-   * The recipient opened a message you sent.
-   *
-   * Emitted and listened for as of 2026-10-07. It previously existed as a
-   * server emit with NO listener, so the Sent list only learned read state by
-   * refetching on open — the emit was deleted as dead, then restored properly
-   * with the client half that makes it mean something.
+   * ACKNOWLEDGED: the ack is what marks the row read (see utils/notify.ts).
+   * The client answers `ack(true)`. The argument carries nothing; it exists
+   * because Socket.IO's types only give the server's broadcast-with-timeout
+   * callback its `responses` array when the ack has a required parameter.
    */
-  "message:read_receipt": (data: {
+  notification: (data: NotificationPayload, ack: (received: true) => void) => void;
+  "system:broadcast": (data: { message: string; from: string; timestamp: Stamp }) => void;
+  "message:received": (data: {
+    id: string;
     messageId: string;
-    readBy: string;
-    readAt: string;
+    senderId: string;
+    senderUsername: string;
+    recipientId: string;
+    recipientUsername: null;
+    subject: string | null;
+    content: string;
+    timestamp: Stamp;
+    isEncrypted: boolean;
+    messageType: string;
+    isRead: boolean;
+    from: string;
+    preview: string;
+    avatar: AvatarInfo;
   }) => void;
-  "moderation:flagged": (data: { type: string; id: string; reason: string }) => void;
-
-  // ── wired 2026-09-24 (orphan audit group B) ────────────────────────────
-  // Each of these was emitted by the server with no client listener. They
-  // carried the only signal the player had for a honeypot, a rep change, a
-  // kick, a refused connection, or a failed tab operation.
+  "message:new_mail": (data: {
+    id: string;
+    senderId: string;
+    senderUsername: string;
+    subject?: string | undefined;
+    timestamp: Stamp;
+    isEncrypted: boolean;
+    messageType: string;
+    avatar: AvatarInfo;
+  }) => void;
+  /** The recipient opened a message you sent. */
+  "message:read_receipt": (data: { messageId: string; readBy: string; readAt: string }) => void;
+  "typing:start": (data: { userId: string; username: string }) => void;
+  "typing:stop": (data: { userId: string }) => void;
+  "moderation:flagged": (data: { type: "post" | "reply" | "message"; id: string; reason: string }) => void;
   "security:warning": (data: {
-    type?: string;
+    type?: string | undefined;
     message: string;
-    forumName?: string;
-    severity?: string;
+    forumName?: string | undefined;
+    severity?: string | undefined;
   }) => void;
+
+  // ── hacking & servers ──────────────────────────────────────────────────
+  "hack:attempted": (data: VictimHackAlert) => void;
+  "hack:successful": (data: VictimHackAlert) => void;
+  "hack:blocked": (data: VictimHackAlert) => void;
+  "server:alert": (data: {
+    serverId: string;
+    serverName: string;
+    severity: string;
+    message: string;
+    intruderId?: string | undefined;
+  }) => void;
+  "server:discovered": (data: {
+    count: number;
+    subnet: string;
+    servers: { id: string; name: string; ipAddress: string }[];
+  }) => void;
+
+  // ── processes ──────────────────────────────────────────────────────────
+  "process:started": (data: {
+    pid: number;
+    type: string;
+    targetLabel: string;
+    description: string;
+    eta: number;
+    cpuCost: number;
+    ramCost: number;
+    bwCost: number;
+    priority: number;
+  }) => void;
+  "process:progress": (data: { pid: number; progress: number; eta: number }) => void;
+  "process:completed": (data: { pid: number; type: string; targetLabel: string }) => void;
+  "process:cancelled": (data: { pid: number }) => void;
+
+  // ── missions & progression ─────────────────────────────────────────────
+  "mission:assigned": (data: {
+    missionId: string;
+    title: string;
+    description: string;
+    difficulty: string | number;
+    rewards: unknown;
+  }) => void;
+  "mission:objective:updated": (data: {
+    missionId: string;
+    objectiveId: string;
+    /** A count, a flag or a text answer, by objective kind. */
+    progress: number | boolean | string;
+    completed: boolean;
+  }) => void;
+  "mission:completed": (data: { missionId: string; title: string; rewards: unknown }) => void;
+  "mission:expired": (data: { missionId: string }) => void;
+  "player:levelup": (data: { newLevel: number; experience: number; userId: string }) => void;
+  "rewards:xp_granted": (data: { userId: string; skillName: string; newLevel: number; xpGained: number }) => void;
+  "rewards:credits_granted": (data: { userId: string; amount: number; type: "earned" }) => void;
+  "achievement:unlocked": (data: { id: string; name: string; description: string; category: string }) => void;
   "reputation:changed": (data: {
     factionId: string;
     factionName: string;
     amount: number;
-    reason?: string;
-    source?: string;
+    newReputation?: number | undefined;
+    reason?: string | undefined;
   }) => void;
-  "force:disconnect": (data: { reason?: string }) => void;
-  "connection:refused": (data: { reason: string }) => void;
-  "terminal:error": (data: { success: false; error: string }) => void;
 
-  // ── hacking ────────────────────────────────────────────────────────────
-  "hack:attempt": (data: Record<string, unknown>) => void;
-  "hack:detected": (data: Record<string, unknown>) => void;
-  "hack:result": (data: Record<string, unknown>) => void;
+  // ── factions ───────────────────────────────────────────────────────────
+  "faction:contest_started": (data: {
+    contestId: string;
+    serverName: string;
+    serverIp: string;
+    attackingFaction: string;
+    defendingFaction?: string | undefined;
+  }) => void;
+  "faction:contest_resolved": (data: {
+    contestId: string;
+    serverName: string;
+    winnerId: string | null;
+    winnerName?: string | undefined;
+  }) => void;
 
-  // ── missions ───────────────────────────────────────────────────────────
-  "mission:completed": (data: Record<string, unknown>) => void;
-  "mission:failed": (data: { missionId: string; userId: string; reason: string }) => void;
+  // ── story / AIDA fragments ─────────────────────────────────────────────
+  "story:key-fragment": (data: {
+    name: string;
+    keyType: string;
+    fragmentNum: number;
+    description: string;
+    method: string;
+  }) => void;
+  "story:fragment-stolen": (data: FragmentEventBase) => void;
+  "story:fragment-transferred": (data: FragmentEventBase) => void;
+  "story:fragment-intel": (data: { fragmentId: string; currentHolder: string; message: string }) => void;
+  "story:endgame-unlocked": (data: { userId: string; message: string }) => void;
+  "story:endgame-completed": (data: { userId: string; choice: string; narrative: string; completedAt: Stamp }) => void;
 
   // ── world / forum ──────────────────────────────────────────────────────
   /**
-   * ORPHANED BY ROOM, not by name. The server emits these and the client
-   * listens for them, so a name-comparison audit — including the first
-   * version of this file — scores them healthy. But both are addressed to
-   * room `forum:<forumId>`, and **nothing ever joins that room**: the only
-   * rooms joined anywhere are `user:<id>`, `player:<id>` and `server:<id>`.
-   * No live forum update has ever reached a player.
-   *
-   * The lesson for this contract: matching event NAMES is not enough. An
-   * event is only wired if the listener is in the room it is sent to.
+   * ORPHANED BY ROOM, not by name: both go to room `forum:<forumId>`, and
+   * nothing ever joins that room. No live forum update has ever reached a
+   * player. Matching names (or types) is not enough; the listener must also be
+   * in the room the event is sent to.
    */
-  "forum:new-post": (data: { postId: string; title: string; author: string }) => void;
-  "forum:new-reply": (data: { postId: string; replyId: string; author: string }) => void;
-  "server:discovered": (data: { count: number; subnet: string; servers: unknown[] }) => void;
-
-  /**
-   * The world feed — and the ONLY event channel eventService still has.
-   *
-   * `game:event` used to sit beside this and is now gone entirely (2026-09-24,
-   * orphan audit). It had two client listeners on one name with incompatible
-   * payloads, feeding a store no component reads and an empty
-   * `showNotification`. Targeted events moved to `notification` via notifyUser
-   * so they persist and replay; keyFragmentService's endgame announcement
-   * moved here, where a global broadcast belongs.
-   *
-   * This one is now GATED ON `isGlobal`. It previously fired for every event
-   * including targeted ones, so a breach or a tripped honeypot announced
-   * itself to every connected player — and it dropped `description` and
-   * `metadata`, so the one channel that did reach people carried the least.
-   */
-  /**
-   * The authoritative player state, and the incremental updates to it.
-   *
-   * Both had ZERO listeners until 2026-09-25, and `broadcastStateDelta` had
-   * zero CALLERS, so the channel was dead at both ends: the server computed a
-   * five-query full state on every authenticate and discarded it, while the
-   * client fell back to `/api/users/stats` and `/api/servers` — neither of
-   * which is a mounted route (both 404).
-   *
-   * `state:delta` paths are dotted and must match what
-   * `shared/utils/stateDelta.ts` walks. That agreement is the fragile part:
-   * a renamed path does not throw, it just silently stops updating the UI.
-   */
-  "state:update": (data: { fullState: unknown; timestamp: Date | string }) => void;
-  "state:delta": (data: {
-    delta: { path: string; value: unknown; operation: "set" | "push" | "remove" | "update" };
-    timestamp: Date | string;
+  "forum:new-post": (data: { postId: string; title: string; author: string; isAI?: boolean | undefined }) => void;
+  "forum:new-reply": (data: {
+    postId: string;
+    replyId?: string | undefined;
+    author: string;
+    isAI?: boolean | undefined;
+    isNPC?: boolean | undefined;
   }) => void;
-
+  /** The world feed. Gated on `isGlobal` (eventService). */
   "game:event:public": (data: {
-    id?: string;
+    id?: string | undefined;
     type: string;
     title: string;
-    description?: string;
-    severity?: string;
-    metadata?: Record<string, unknown>;
-    timestamp: Date | string;
+    description?: string | undefined;
+    severity?: string | undefined;
+    metadata?: Record<string, unknown> | undefined;
+    timestamp: Stamp;
   }) => void;
+}
+
+/** The reply to `authenticated` / `authenticate:request`. */
+export interface AuthAck {
+  success: boolean;
+  userId?: string | undefined;
+  username?: string | undefined;
+  error?: string | undefined;
 }
 
 /** Sent by the client, listened for by the server. */
 export interface ClientToServerEvents {
   /**
-   * The acknowledgement is what makes this work.
-   *
-   * `handleAuthentication` branches on `typeof callback === "function"`. The
-   * client used to emit this with NO callback, taking the else branch, whose
-   * `authentication:complete` reply nothing listened for. Declaring the ack in
-   * the signature is precisely the kind of mistake this map exists to prevent.
+   * The acknowledgement is what makes this work: `handleAuthentication`
+   * answers only through it.
    */
-  authenticated: (
-    ack?: (response: { success: boolean; userId?: string; username?: string; error?: string }) => void,
-  ) => void;
-  "authenticate:request": (
-    ack?: (response: { success: boolean; userId?: string; username?: string; error?: string }) => void,
-  ) => void;
-
-  /**
-   * Ask for a full `state:update`.
-   *
-   * Sent when a `state:delta` cannot be applied, which means the two sides
-   * disagree about a path. Throttled on the client (one per 5s) AND rate
-   * limited on the server, because the trigger condition repeats for every
-   * subsequent delta — unthrottled it is a self-inflicted request storm.
-   */
-  "state:request": () => void;
+  authenticated: (ack?: (response: AuthAck) => void) => void;
+  "authenticate:request": (ack?: (response: AuthAck) => void) => void;
 
   /**
    * Run a command — the ONLY command path (POST /api/command/execute was
    * deleted 2026-12-22). The reply, refusals included, is the acknowledgement;
    * without one the server drops the command, since it has nowhere to answer.
-   * `args` is optional and pre-split; the client sends the whole line as
-   * `command`.
+   * The payload is validated at runtime too: a type is not a trust boundary.
    */
   "command:execute": (
     data: { command: string; args?: string[]; serverId?: string; terminalId?: string; terminalCols?: number },
     ack: (reply: CommandReply) => void,
   ) => void;
 
-  "terminal:create": (data: { terminalId?: string; label?: string }) => void;
-  "terminal:switch": (data: { terminalId?: string }) => void;
-  "typing:start": (data: Record<string, unknown>) => void;
-  "typing:stop": (data: Record<string, unknown>) => void;
+  /**
+   * Ask for a full `state:update` — sent when a `state:delta` cannot be
+   * applied. Throttled on the client AND rate limited on the server.
+   */
+  "state:request": () => void;
+
+  "terminal:create": (data: { label?: string }) => void;
+  "terminal:close": (data: { terminalId: string }) => void;
+  "terminal:switch": (data: { terminalId: string }) => void;
+  "terminal:list": () => void;
+  "typing:start": (data: { recipientId: string }) => void;
+  "typing:stop": (data: { recipientId: string }) => void;
 }
+
+/** Server-to-server events (none: there is one process). */
+export type InterServerEvents = Record<string, never>;
 
 /** Event names that exist in code but have no counterpart. Kept as data so a
  *  harness can assert the list does not grow silently. */

@@ -36,7 +36,7 @@ import type FileService from "./fileService";
 import type IPService from "./ipService";
 import type { ReferenceValidationService } from "./referenceValidationService";
 import type ServerService from "./serverService";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { IPZone } from "../../../shared/types/network";
 import {
   type PlannedFile,
@@ -357,7 +357,7 @@ export class ServerContentService {
     // Notify connected players that new files appeared
     try {
       const { getService } = await import("../di/container");
-      const io = getService<SocketIOServer>(SOCKET_IO);
+      const io = getService<GameIO>(SOCKET_IO);
       io.to(`server:${serverId}`).emit("command:result", {
         success: true,
         output: `[${server.name}] New files detected.`,

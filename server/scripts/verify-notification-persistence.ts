@@ -387,11 +387,13 @@ async function main() {
       const sock = read("../../client/src/services/socket.ts");
       check(
         "the client sends the ack",
-        /ack\?: \(\) => void/.test(sock) && /ack\?\.\(\);/.test(sock),
+        // `ack(true)`: the typed map gives the ack a (meaningless) required
+        // argument, so the server's broadcast callback receives `responses`.
+        /this\.on\("notification", async \(data, ack\) =>/.test(sock) && /\back\(true\);/.test(sock),
       );
       check(
         "AFTER storing it, not on arrival",
-        sock.indexOf("ns.add(") < sock.indexOf("ack?.();"),
+        sock.indexOf("ack(true);") > 0 && sock.indexOf("ns.add(") < sock.indexOf("ack(true);"),
         "acking on receipt would confirm a frame, not a notification the player can see",
       );
     }
@@ -574,8 +576,10 @@ async function main() {
       // Honest about the exception rather than silently excluding it.
       const epoch = read("../src/services/epochSchedulerService.ts");
       check(
-        "KNOWN EXCEPTION: the world-event broadcast stays transient",
-        /io\.emit\(\s*"notification"/.test(epoch),
+        "KNOWN EXCEPTION: the world-event broadcast stays transient — on the world feed",
+        // Moved 2026-12-22 from a bare `notification` (the acknowledged,
+        // per-user channel, sent with no ack and no id) to `game:event:public`.
+        /io\.emit\(\s*"game:event:public"/.test(epoch) && !/emit\(\s*"notification"/.test(stripComments(epoch, "epoch.ts")),
         "a global io.emit would need one row per user for a transient announcement",
       );
     }

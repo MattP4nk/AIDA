@@ -1,7 +1,7 @@
 import { EventEmitter } from "events";
 import { prisma } from "../database/client";
 import type { Post, ForumMember, PostReply } from "@prisma/client";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
 import { safeExecute } from "../utils/safeExecute";
@@ -35,14 +35,14 @@ import type { ForumContentService } from "./forumContentService";
 
 @injectable()
 export class ForumService extends EventEmitter {
-  private io: SocketIOServer;
+  private io: GameIO;
 
 
   private missionIntegration: MissionIntegrationService | null = null;
   private factionKnowledge: FactionKnowledgeService | null = null;
 
   constructor(
-    @inject(SOCKET_IO) io: SocketIOServer,
+    @inject(SOCKET_IO) io: GameIO,
     @inject(LOGGER) private logger: Logger,
     // A8: the forum's three sub-domains, each its own singleton. Exposed so
     // callers name the domain: forumService.moderation.banMember(...).

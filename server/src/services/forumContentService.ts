@@ -8,7 +8,7 @@ import { prisma } from "../database/client";
 import { resolveAiPersonaUserId, resolveNpcHandleUserId } from "../utils/aiUserIdentity";
 import type { Post, PostReply } from "@prisma/client";
 import { injectable, inject } from "tsyringe";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import type { Logger } from "pino";
 import { safeExecute, safeAI } from "../utils/safeExecute";
 import { AI_SERVICE, LOGGER, SOCKET_IO } from "../di/tokens";
@@ -17,10 +17,10 @@ import { fallbackForumPost } from "../utils/aiFallbacks";
 
 @injectable()
 export class ForumContentService {
-  private io: SocketIOServer;
+  private io: GameIO;
 
   constructor(
-    @inject(SOCKET_IO) io: SocketIOServer,
+    @inject(SOCKET_IO) io: GameIO,
     @inject(LOGGER) private logger: Logger,
   ) {
     this.io = io;

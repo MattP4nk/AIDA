@@ -1,4 +1,5 @@
-import { io, Socket } from "socket.io-client";
+import { io, type Socket } from "socket.io-client";
+import type { ClientToServerEvents, ServerToClientEvents } from "../../../shared/types/socketEvents";
 import { writable, derived, get, type Writable } from "svelte/store";
 import { applyStateDelta } from "../../../shared/utils/stateDelta";
 import { apiClient } from "./api";
@@ -7,6 +8,7 @@ import { sound } from "./sound";
 import { ReservedPID } from "../../../shared/types";
 import type { CommandReply } from "../../../shared/types";
 import { addReceipt } from "./readReceipts";
+import { applyChallengeState } from "./commandResult";
 
 // Socket connection configuration — override via VITE_SOCKET_URL env var
 const SOCKET_URL =
@@ -143,8 +145,24 @@ async function getAddOutput() {
   return _addOutputCache;
 }
 
+/**
+ * The typed socket. The event maps are shared with the server, so a listener
+ * reading a field its payload does not have is a compile error — the
+ * "From undefined" message toast (`data.sender`, a field that never existed)
+ * shipped because every listener here took `data: any`.
+ */
+export type GameClientSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+/** Socket.IO's own events, which the wrapper below also registers. */
+interface ReservedEvents {
+  connect: () => void;
+  disconnect: (reason: Socket.DisconnectReason) => void;
+  connect_error: (err: Error) => void;
+}
+type ListenedEvents = ServerToClientEvents & ReservedEvents;
+
 class SocketService {
-  private socket: Socket | null = null;
+  private socket: GameClientSocket | null = null;
   private reconnectAttempts = 0;
   /**
    * R13 REVIEW: retry indefinitely, with a CAPPED DELAY — not a capped
@@ -163,7 +181,7 @@ class SocketService {
   private maxReconnectDelay = 30_000; // ...and never wait longer than this
   /** Attempts after which the UI says "please refresh" — retries continue. */
   private warnAfterAttempts = 5;
-  private registeredEvents: string[] = []; // Track registered events for clean removal
+  private registeredEvents: (keyof ListenedEvents)[] = []; // Track registered events for clean removal
   private userId: string | null = null; // Set during authentication
   /** Pending authentication retry, so a disconnect can cancel it. */
   private authRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -264,9 +282,11 @@ class SocketService {
   // ==================== CLEANUP ====================
 
   /** Register an event handler and track it for automatic cleanup. */
-  private on(event: string, handler: (...args: any[]) => void): void {
+  private on<Ev extends keyof ListenedEvents>(event: Ev, handler: ListenedEvents[Ev]): void {
     if (!this.socket) return;
-    this.socket.on(event, handler);
+    // Socket.IO's `on` overloads cannot resolve a still-generic event name, so
+    // the call is widened HERE, once; every caller is checked by the signature.
+    (this.socket.on as (e: string, h: ListenedEvents[Ev]) => void).call(this.socket, event, handler);
     this.registeredEvents.push(event);
   }
 
@@ -408,7 +428,7 @@ class SocketService {
 
     this.on(
       "user:status_change",
-      (data: { userId: string; isOnline: boolean; timestamp: Date }) => {
+      (data) => {
         onlineUsers.update((users) => {
           if (data.isOnline) {
             return users.includes(data.userId)
@@ -440,13 +460,13 @@ class SocketService {
       if (tab) terminalTabsStore.addOutputLine(tab.id, text, "output");
     };
 
-    this.on("server:user_connected", (data: any) => {
+    this.on("server:user_connected", (data) => {
       // The room includes the joiner, so skip your own arrival.
       if (data.userId === this.getCurrentUserId()) return;
       serverPresenceLine(`[+] ${data.username ?? "A user"} connected to this server.`);
     });
 
-    this.on("server:user_disconnected", (data: any) => {
+    this.on("server:user_disconnected", (data) => {
       if (data.userId === this.getCurrentUserId()) return;
       serverPresenceLine(`[-] ${data.username ?? "A user"} disconnected from this server.`);
     });
@@ -454,7 +474,7 @@ class SocketService {
 
     // ==================== MESSAGING EVENTS ====================
 
-    this.on("message:received", (data: any) => {
+    this.on("message:received", (data) => {
       console.log("💬 New message received:", data);
       // The notification comes from notificationService, which subscribes to
       // `liveMessages` ("New Mail" / "New Chat Message", sender read from
@@ -465,7 +485,7 @@ class SocketService {
       liveMessages.update((messages) => [data, ...messages.slice(0, 19)]); // Keep last 20 messages
     });
 
-    this.on("message:new_mail", (data: any) => {
+    this.on("message:new_mail", (data) => {
       // R13: bounded. This grew without limit for the life of the session —
       // every mail ever received stayed in memory, and the MailDialog
       // subscriber re-rendered the whole list each time. `gameEvents` a few
@@ -476,41 +496,33 @@ class SocketService {
     // The recipient opened something you sent. MailDialog renders read state in
     // the Sent list (`{message.isRead ? " " : "►"}`) and previously only
     // refreshed it by refetching, so a sender watching the folder saw nothing.
-    this.on("message:read_receipt", (data: any) => {
+    this.on("message:read_receipt", (data) => {
       if (data?.messageId) {
         readReceipts.update((ids) => addReceipt(ids, data.messageId));
       }
     });
 
-    // Was listening for "message:error", which the server never emits. The real
-    // event is "message:result" — but it is an ACK, not an error channel: it
-    // carries { success, error } and fires on success too. A straight rename
-    // would have shown "Message error: undefined" on every message successfully
-    // sent, so the body is reconciled to the actual payload rather than renamed.
-    this.on("message:result", (data: any) => {
-      if (data?.success !== false) return;
-      socketError.set(`Message error: ${data.error ?? "unknown error"}`);
-    });
-
     // ==================== FORUM EVENTS ====================
 
-    this.on("forum:new-post", (data: any) => {
+    this.on("forum:new-post", (data) => {
       this.showNotification(
         "New Forum Post",
-        `${data.authorHandle || "Someone"} posted in ${data.forumName || "a forum"}: ${data.title || ""}`,
+        // Read `authorHandle` and `forumName`, which the payload has never
+        // carried — the typed map caught it (2026-12-22).
+        `${data.author || "Someone"} posted: ${data.title || ""}`,
       );
     });
 
-    this.on("forum:new-reply", (data: any) => {
+    this.on("forum:new-reply", (data) => {
       this.showNotification(
         "Forum Reply",
-        `${data.authorHandle || "Someone"} replied to "${data.postTitle || "your post"}"`,
+        `${data.author || "Someone"} replied to a post`,
       );
     });
 
     // ==================== HACKING EVENTS ====================
 
-    this.on("hack:attempted", (data: any) => {
+    this.on("hack:attempted", (data) => {
 
       if (data.targetUserId === this.getCurrentUserId()) {
         this.showNotification(
@@ -520,7 +532,7 @@ class SocketService {
       }
     });
 
-    this.on("hack:successful", (data: any) => {
+    this.on("hack:successful", (data) => {
       sound.hackSuccess();
 
       if (data.targetUserId === this.getCurrentUserId()) {
@@ -531,20 +543,19 @@ class SocketService {
       }
     });
 
-    this.on("hack:blocked", (data: any) => {
+    this.on("hack:blocked", (data) => {
       console.log("🛡️ Hack blocked:", data);
     });
 
-    this.on("hack:result", (data: any) => {
-      console.log("🔓 Hack result:", data);
-      // Handle hack result in the UI
-      this.handleHackResult(data);
-    });
-
+    // REMOVED 2026-12-22: the `hack:result` listener and `emitHackAttempt`.
+    // Its only sender was `gameState.attemptHack`, which had zero callers and
+    // also POSTed to `/hack/attempt` — a route that does not exist — and the
+    // server's only answer to `hack:attempt` was a refusal. Hacks are commands.
+    //
     // REMOVED 2026-10-06: the `hack:error` listener. Unlike its three
     // siblings above it had no producer of ANY kind — not a socket emit, not
     // an internal bus event — and an error on the attacker's own hack command
-    // already reaches them through `command:error`. It was a second, unwired
+    // already reaches them in that command's reply. It was a second, unwired
     // path for something already handled.
 
     // A3: four listeners were removed here — `faction:event`,
@@ -577,14 +588,14 @@ class SocketService {
     // targeted ones, so a breach or a tripped honeypot announced itself to
     // every connected player; it is now gated on `isGlobal` and carries
     // `description` and `metadata`, which the old 4-field payload dropped.
-    this.on("game:event:public", (data: any) => {
+    this.on("game:event:public", (data) => {
       gameEvents.update((events) => [data, ...events.slice(0, 49)]); // Keep last 50
       this.surfaceWorldEvent(data);
     });
 
     // ==================== FRAGMENT / ENDGAME EVENTS ====================
 
-    this.on("story:key-fragment", async (data: any) => {
+    this.on("story:key-fragment", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -596,7 +607,7 @@ class SocketService {
       }
     });
 
-    this.on("story:fragment-stolen", async (data: any) => {
+    this.on("story:fragment-stolen", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -608,7 +619,7 @@ class SocketService {
       }
     });
 
-    this.on("story:fragment-transferred", async (data: any) => {
+    this.on("story:fragment-transferred", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -620,7 +631,7 @@ class SocketService {
       }
     });
 
-    this.on("story:endgame-unlocked", async (data: any) => {
+    this.on("story:endgame-unlocked", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -632,7 +643,7 @@ class SocketService {
       }
     });
 
-    this.on("story:endgame-completed", async (data: any) => {
+    this.on("story:endgame-completed", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -649,11 +660,11 @@ class SocketService {
     // Renamed from "system:announcement". The admin `broadcast` command has always
     // emitted "system:broadcast" ({ message, from, timestamp }); this handler was
     // listening for a name nothing sent, so admin broadcasts never reached anyone.
-    this.on("system:broadcast", (data: any) => {
+    this.on("system:broadcast", (data) => {
       this.showNotification("System Announcement", data.message);
     });
 
-    this.on("mission:assigned", async (data: any) => {
+    this.on("mission:assigned", async (data) => {
       sound.notification();
       const ns = await getNotifService();
       if (ns) {
@@ -672,7 +683,7 @@ class SocketService {
     // Was listening for "discovery:made" and reading `data.title`. The server
     // emits "server:discovered" with { count, subnet, servers[] } and no title at
     // all — a straight rename would have rendered "New discovery: undefined".
-    this.on("server:discovered", async (data: any) => {
+    this.on("server:discovered", async (data) => {
       const count: number = data?.count ?? 0;
       if (count <= 0) return;
       const subnet: string = data?.subnet && data.subnet !== "global" ? ` on ${data.subnet}` : "";
@@ -700,32 +711,19 @@ class SocketService {
 
     // ==================== PROCESS EVENTS ====================
 
-    this.on("process:started", (data: any) => {
+    this.on("process:started", (data) => {
       activeProcesses.update((procs) => [...procs, data]);
     });
 
-    this.on("process:completed", async (data: any) => {
+    this.on("process:completed", async (data) => {
       sound.processComplete();
       activeProcesses.update((procs) =>
         procs.filter((p) => p.pid !== data.pid),
       );
 
-      // If the process completion includes output, render it to the terminal
-      if (data.output) {
-        const activeTab = terminalTabsStore.getActiveTerminal();
-        if (activeTab) {
-          terminalTabsStore.addOutputLine(
-            activeTab.id,
-            data.output,
-            data.success === false ? "error" : "output",
-          );
-        } else {
-          const addOutput = await getAddOutput();
-          if (addOutput) {
-            addOutput(data.output, data.success === false ? "error" : "info");
-          }
-        }
-      }
+      // A branch here rendered `data.output` / `data.success`, which
+      // `process:completed` has never carried ({pid, type, targetLabel}); a
+      // process's result reaches the terminal as a `command:result` push.
 
       const ns = await getNotifService();
       if (ns) {
@@ -739,13 +737,13 @@ class SocketService {
       }
     });
 
-    this.on("process:cancelled", (data: any) => {
+    this.on("process:cancelled", (data) => {
       activeProcesses.update((procs) =>
         procs.filter((p) => p.pid !== data.pid),
       );
     });
 
-    this.on("process:progress", (data: any) => {
+    this.on("process:progress", (data) => {
       activeProcesses.update((procs) =>
         procs.map((p) =>
           p.pid === data.pid ? { ...p, progress: data.progress } : p,
@@ -762,7 +760,7 @@ class SocketService {
 
     // ==================== MISSION EVENTS ====================
 
-    this.on("mission:objective:updated", async (data: any) => {
+    this.on("mission:objective:updated", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -775,7 +773,7 @@ class SocketService {
       }
     });
 
-    this.on("mission:completed", async (data: any) => {
+    this.on("mission:completed", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -788,13 +786,14 @@ class SocketService {
       }
     });
 
-    this.on("mission:expired", async (data: any) => {
+    this.on("mission:expired", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
           type: "game",
           title: "Mission Expired",
-          message: data.title || "A mission has expired",
+          // Read `data.title`, which this payload never carried.
+          message: "A mission has expired.",
           priority: "normal",
           data,
         });
@@ -804,14 +803,14 @@ class SocketService {
 
     // ==================== PLAYER PROGRESSION EVENTS ====================
 
-    this.on("player:levelup", async (data: any) => {
+    this.on("player:levelup", async (data) => {
       sound.levelUp();
       const ns = await getNotifService();
       if (ns) {
         ns.add({
           type: "game",
           title: "Level Up!",
-          message: `You reached level ${data.newLevel || data.level}!`,
+          message: `You reached level ${data.newLevel}!`,
           priority: "critical",
           data,
         });
@@ -827,7 +826,7 @@ class SocketService {
     //
     // Low priority on purpose: this is a confirmation, not an interruption. The
     // level-up handler above stays "critical" because that one IS an event.
-    this.on("rewards:xp_granted", async (data: any) => {
+    this.on("rewards:xp_granted", async (data) => {
       const amount = data?.xpGained ?? 0;
       if (amount <= 0) return;
       const ns = await getNotifService();
@@ -843,7 +842,7 @@ class SocketService {
       }
     });
 
-    this.on("rewards:credits_granted", async (data: any) => {
+    this.on("rewards:credits_granted", async (data) => {
       const amount = data?.amount ?? 0;
       if (amount <= 0) return;
       const ns = await getNotifService();
@@ -858,7 +857,7 @@ class SocketService {
       }
     });
 
-    this.on("achievement:unlocked", async (data: any) => {
+    this.on("achievement:unlocked", async (data) => {
       const ns = await getNotifService();
       if (ns) {
         ns.add({
@@ -873,7 +872,7 @@ class SocketService {
 
     // ==================== SECURITY EVENTS ====================
 
-    this.on("command:result", async (data: any) => {
+    this.on("command:result", async (data) => {
       console.log("[command:result] Received:", {
         hasOutput: !!data.output,
         outputLength: data.output?.length,
@@ -900,52 +899,16 @@ class SocketService {
         ]);
       }
 
-      // Check if this is a connection challenge start
-      if (data.data?.connectionSessionId && data.data?.connectionChallenge) {
-        activeConnectionSession.set({
-          active: true,
-          targetIp: data.data.targetIp,
-          challenge: data.data.connectionChallenge,
-          sessionId: data.data.connectionSessionId,
-        });
+      // Connection / file-access starts and every resolution: the SAME code
+      // that handles a command's own reply. This listener carried its own
+      // copy, which had drifted (only it set the file challenge's ETA).
+      applyChallengeState(data.data, {
+        activeProcesses,
+        activeConnectionSession,
+        activeHackSession,
+        activeFileChallenge,
+      });
 
-        // Register as process in ProcessBar for live countdown
-        const connTimeLimit = data.data.connectionChallenge?.timeLimit || 45;
-        activeProcesses.update(procs => [
-          ...procs.filter((p: any) => p.pid !== ReservedPID.CONNECTION_CHALLENGE),
-          { pid: ReservedPID.CONNECTION_CHALLENGE, type: "connection_challenge", description: `Connection challenge — ${data.data.targetIp}`, progress: 0, eta: connTimeLimit },
-        ]);
-      }
-
-      // Check if this is a file access challenge (sweep/crack/storm/breach)
-      if (data.data?.fileAccessSessionId && data.data?.fileAccessType) {
-        activeFileChallenge.set({
-          active: true,
-          type: data.data.fileAccessType,
-          targetFile: data.data.targetFile,
-          targetDir: data.data.targetDir,
-          challenge: data.data.challenge,
-          sessionId: data.data.fileAccessSessionId,
-        });
-
-        const timeLimit = data.data.challenge?.timeLimit || 60;
-        activeProcesses.update(procs => [
-          ...procs.filter((p: any) => p.pid !== ReservedPID.FILE_CHALLENGE),
-          { pid: ReservedPID.FILE_CHALLENGE, type: "file_challenge", description: `${data.data.fileAccessType} challenge`, progress: 0, eta: timeLimit },
-        ]);
-      }
-
-      // Clear file access challenge on resolution
-      if (data.data?.fileAccessResolved) {
-        activeFileChallenge.set(null);
-        activeProcesses.update(procs => procs.filter((p: any) => p.pid !== ReservedPID.FILE_CHALLENGE));
-      }
-
-      // Clear challenge panels + remove from ProcessBar on resolution
-      if (data.data?.connectionResolved) {
-        activeConnectionSession.set(null);
-        activeProcesses.update(procs => procs.filter((p: any) => p.pid !== ReservedPID.CONNECTION_CHALLENGE));
-      }
       // Play sound event from server if provided
       if (data.soundEvent) {
         const sfn = sound[data.soundEvent as keyof typeof sound];
@@ -996,7 +959,7 @@ class SocketService {
      * registered" — while the player's IP is logged and faction rep drops.
      * This was the only signal, and it was dropped.
      */
-    this.on("security:warning", async (data: any) => {
+    this.on("security:warning", async (data) => {
       const ns = await getNotifService();
       ns?.add({
         type: "game",
@@ -1012,7 +975,7 @@ class SocketService {
      * the cross-faction rivalry spillover — hacking one faction quietly helps
      * its rival — which was entirely invisible before.
      */
-    this.on("reputation:changed", async (data: any) => {
+    this.on("reputation:changed", async (data) => {
       const ns = await getNotifService();
       const amount = Number(data.amount) || 0;
       if (amount === 0) return;
@@ -1030,7 +993,7 @@ class SocketService {
      * success, so without this their post simply vanishes on next refresh with
      * no explanation — and the reason is right here in the payload.
      */
-    this.on("moderation:flagged", async (data: any) => {
+    this.on("moderation:flagged", async (data) => {
       const ns = await getNotifService();
       ns?.add({
         type: "system",
@@ -1047,7 +1010,7 @@ class SocketService {
      * "io server disconnect" without surfacing anything, so the player was
      * left with a frozen interface and no explanation.
      */
-    this.on("force:disconnect", (data: any) => {
+    this.on("force:disconnect", (data) => {
       socketError.set(
         data?.reason
           ? `Disconnected by an administrator: ${data.reason}`
@@ -1056,7 +1019,7 @@ class SocketService {
     });
 
     /** Socket cap reached — same silent-freeze path as force:disconnect. */
-    this.on("connection:refused", (data: any) => {
+    this.on("connection:refused", (data) => {
       socketError.set(
         data?.reason || "Connection refused — too many open sessions.",
       );
@@ -1067,7 +1030,7 @@ class SocketService {
      * `socket.once("terminal:created"|...)` and no error listener or timeout,
      * so a failed create/close/switch left the click looking ignored forever.
      */
-    this.on("terminal:error", async (data: any) => {
+    this.on("terminal:error", async (data) => {
       const ns = await getNotifService();
       ns?.add({
         type: "system",
@@ -1087,7 +1050,7 @@ class SocketService {
     // half-dead socket lost the backlog permanently. Calling it AFTER `ns.add`
     // means we are confirming the notification is in the store, not merely
     // that a frame arrived.
-    this.on("notification", async (data: any, ack?: () => void) => {
+    this.on("notification", async (data, ack) => {
       // Generic server notification (used by bounty system, IDS, etc.)
       const ns = await getNotifService();
       if (ns) {
@@ -1120,7 +1083,7 @@ class SocketService {
             silent: data.replayed === true,
           },
         );
-        ack?.();
+        ack(true);
       }
     });
 
@@ -1132,7 +1095,7 @@ class SocketService {
     // and then discarded.
 
     // #8 — the payoff of the whole contest system produced no on-screen event.
-    this.on("faction:contest_started", async (data: any) => {
+    this.on("faction:contest_started", async (data) => {
       const ns = await getNotifService();
       ns?.add({
         type: "game",
@@ -1146,7 +1109,7 @@ class SocketService {
       });
     });
 
-    this.on("faction:contest_resolved", async (data: any) => {
+    this.on("faction:contest_resolved", async (data) => {
       const ns = await getNotifService();
       ns?.add({
         type: "game",
@@ -1160,7 +1123,7 @@ class SocketService {
     // #19 — the ATTACKER branch had no client equivalent, so a trace could
     // begin with nothing on screen. Both branches route here; the payload
     // names the server either way.
-    this.on("server:alert", async (data: any) => {
+    this.on("server:alert", async (data) => {
       const ns = await getNotifService();
       ns?.add({
         type: "system",
@@ -1173,7 +1136,7 @@ class SocketService {
 
     // #20 — this tells you WHO holds the fragment you need. It was composed,
     // addressed correctly, and dropped.
-    this.on("story:fragment-intel", async (data: any) => {
+    this.on("story:fragment-intel", async (data) => {
       const ns = await getNotifService();
       ns?.add({
         type: "game",
@@ -1191,11 +1154,11 @@ class SocketService {
     // on every authenticate was discarded and the client fell back to REST
     // endpoints that are not mounted.
 
-    this.on("state:update", (data: any) => {
+    this.on("state:update", (data) => {
       if (data?.fullState) playerState.set(data.fullState);
     });
 
-    this.on("state:delta", (data: any) => {
+    this.on("state:delta", (data) => {
       const delta = data?.delta;
       if (!delta) return;
       let missed = false;
@@ -1212,7 +1175,7 @@ class SocketService {
 
     // ==================== RESOURCE UPDATES ====================
 
-    this.on("resources:update", (data: any) => {
+    this.on("resources:update", (data) => {
       if (data) {
         playerResources.set({
           cpuUsed: data.cpuUsed ?? 0,
@@ -1360,23 +1323,6 @@ class SocketService {
 
   // ==================== EMISSION METHODS ====================
 
-  public emitSendMessage(data: {
-    recipientId: string;
-    subject: string;
-    content: string;
-  }): void {
-    this.socket?.emit("message:send", data);
-  }
-
-  public emitHackAttempt(data: {
-    targetUserId: string;
-    targetServerId: string;
-    method: string;
-    tools: string[];
-  }): void {
-    this.socket?.emit("hack:attempt", data);
-  }
-
   public emitTypingStart(recipientId: string): void {
     this.socket?.emit("typing:start", { recipientId });
   }
@@ -1399,7 +1345,7 @@ class SocketService {
   }
 
   /** Typed access to the underlying Socket.IO instance (avoids `as any` casts). */
-  public getSocket(): Socket | null {
+  public getSocket(): GameClientSocket | null {
     return this.socket;
   }
 
@@ -1459,46 +1405,20 @@ class SocketService {
   }
 
   /**
-   * A world event, from either the targeted or the global channel.
+   * A `game:event:public` world event, as a notification.
    *
-   * Accepts BOTH payload shapes the codebase produces: eventService's
-   * {title, description} and keyFragmentService's {message}. The two used to
-   * be handled by two separate listeners on the same event name, each blind
-   * to the other's shape.
+   * It read `data.description || data.message` to cover keyFragmentService's
+   * old `{message}` shape; every producer now sends `description` (the typed
+   * map says so), so the second branch could never be taken.
    */
-  private surfaceWorldEvent(data: any): void {
-    const message = data?.description || data?.message;
+  private surfaceWorldEvent(data: Parameters<ServerToClientEvents["game:event:public"]>[0]): void {
+    const message = data.description;
     if (!message) return;
     void this.showNotification(
       data.title || "World Event",
       message,
       data.severity === "critical" ? "critical" : data.severity === "warning" ? "high" : "normal",
     );
-  }
-
-  private handleHackResult(result: any): void {
-    // Check for next layer BEFORE clearing the session
-    if (result.nextChallenge) {
-      activeHackSession.update(session => {
-        if (!session) return session;
-        return {
-          ...session,
-          currentLayer: (session.currentLayer || 0) + 1,
-          challenge: result.nextChallenge,
-        };
-      });
-      return; // Still hacking — don't clear
-    }
-
-    // Terminal status with no next challenge: clear everything
-    if (result.status === "completed" || result.status === "failed" || result.status === "expired") {
-      activeHackSession.set(null);
-      activeProcesses.update(procs => procs.filter((p: any) => p.pid !== ReservedPID.HACK_CHALLENGE));
-
-      if (result.status === "completed" && result.success) {
-        sound.hackSuccess();
-      }
-    }
   }
 
   // Request notification permission
@@ -1521,17 +1441,6 @@ export const disconnectSocket = () => socketService.disconnect();
 export const reconnectSocket = () => socketService.reconnect();
 
 // Export emission utilities
-export const emitSendMessage = (data: {
-  recipientId: string;
-  subject: string;
-  content: string;
-}) => socketService.emitSendMessage(data);
-export const emitHackAttempt = (data: {
-  targetUserId: string;
-  targetServerId: string;
-  method: string;
-  tools: string[];
-}) => socketService.emitHackAttempt(data);
 export const emitTypingStart = (recipientId: string) =>
   socketService.emitTypingStart(recipientId);
 export const emitTypingStop = (recipientId: string) =>

@@ -1,4 +1,5 @@
-import { Server as SocketIOServer, Socket } from "socket.io";
+import type { GameIO, GameSocket } from "./types";
+import type { AuthAck } from "../../../shared/types/socketEvents";
 import logger from "../logger";
 import { verifySocketToken } from "../middleware/auth";
 import { getService } from "../di/container";
@@ -8,7 +9,6 @@ import {
   COMMAND_PROCESSOR,
   PLAYER_PRESENCE_SERVICE,
   FORUM_SERVICE,
-  MESSAGE_SERVICE,
   TUTORIAL_SERVICE,
 } from "../di/tokens";
 
@@ -16,20 +16,18 @@ import type GameStateManager from "../services/gameStateManager";
 import type ProgressService from "../services/progressService";
 import type CommandProcessor from "../services/commandProcessor";
 import type PlayerPresenceService from "../services/playerPresenceService";
-import type MessageService from "../services/messageService";
 import type ForumService from "../services/forumService";
-import { validateCommandInput, validateCommandArgs, sanitizeSocketInput, validateMessageInput } from "../utils/inputValidation";
+import { validateCommandInput, validateCommandArgs, sanitizeSocketInput } from "../utils/inputValidation";
 import type { CommandReply } from "../../../shared/types";
 
 /**
- * Socket handler context — resolved once from DI, shared across all connections.
+ * GameSocket handler context — resolved once from DI, shared across all connections.
  */
 interface SocketServices {
   gameStateManager: GameStateManager;
   progressService: ProgressService;
   commandProcessor: CommandProcessor;
   presenceService: PlayerPresenceService;
-  messageService: MessageService;
   forumService: ForumService;
 }
 
@@ -39,7 +37,6 @@ function resolveServices(): SocketServices {
     progressService: getService<ProgressService>(PROGRESS_SERVICE),
     commandProcessor: getService<CommandProcessor>(COMMAND_PROCESSOR),
     presenceService: getService<PlayerPresenceService>(PLAYER_PRESENCE_SERVICE),
-    messageService: getService<MessageService>(MESSAGE_SERVICE),
     forumService: getService<ForumService>(FORUM_SERVICE),
   };
 }
@@ -48,7 +45,7 @@ function resolveServices(): SocketServices {
  * Helper: extract userId from socket, emit error if missing.
  * Returns null when userId is absent so the caller can `return`.
  */
-function getUserId(socket: Socket, errorEvent?: string): string | null {
+function getUserId(socket: GameSocket, errorEvent?: "terminal:error"): string | null {
   const userId = socket.data.user?.id;
   if (!userId && errorEvent) {
     socket.emit(errorEvent, { success: false, error: "Not authenticated" });
@@ -90,7 +87,6 @@ function createSocketRateLimiter(maxEvents: number, windowMs: number) {
 /** Per-user event budgets, shared across all of that user's sockets. */
 interface UserLimiters {
   command: () => boolean;
-  message: () => boolean;
   terminal: () => boolean;
   general: () => boolean;
   /**
@@ -148,7 +144,6 @@ function limitersFor(userId: string): UserLimiters {
   if (!limiters) {
     limiters = {
       command: createSocketRateLimiter(20, LIMITER_WINDOW_MS), // 20 commands per 10s
-      message: createSocketRateLimiter(10, LIMITER_WINDOW_MS), // 10 messages per 10s
       terminal: createSocketRateLimiter(10, LIMITER_WINDOW_MS), // 10 terminal ops per 10s
       general: createSocketRateLimiter(30, LIMITER_WINDOW_MS), // 30 events per 10s
       // 30 per 10s — sized from what the client ACTUALLY does, which is two
@@ -229,7 +224,7 @@ function removeFromIndex(map: Map<string, Set<string>>, key: string, socketId: s
  * trusted client is `hops` entries from the right. With TRUST_PROXY unset the
  * header is ignored entirely and only the real peer address counts.
  */
-function clientIp(socket: Socket): string {
+function clientIp(socket: GameSocket): string {
   const direct = socket.handshake.address || "unknown";
 
   const configured = Number(process.env.TRUST_PROXY);
@@ -256,13 +251,13 @@ export function liveSocketCount(userId: string): number {
 /**
  * Update the role every live socket of a user carries.
  *
- * Socket commands authorize with `socket.data.user.role`, set once at socket
+ * GameSocket commands authorize with `socket.data.user.role`, set once at socket
  * authentication and never refreshed — so a demotion left the demoted admin
  * admin on every open socket until they reconnected, possibly hours. Unlike
  * disconnectUserSockets this keeps them connected and just changes what they
  * are allowed to do.
  */
-export function setSocketUserRole(io: SocketIOServer, userId: string, role: string): number {
+export function setSocketUserRole(io: GameIO, userId: string, role: string): number {
   const ids = userSockets.get(userId);
   if (!ids) return 0;
   let n = 0;
@@ -280,7 +275,7 @@ export function setSocketUserRole(io: SocketIOServer, userId: string, role: stri
  * trusting the client to hang up is not enforcement, it is a suggestion. A
  * modified or simply old client keeps its socket and carries on.
  */
-export function disconnectUserSockets(io: SocketIOServer, userId: string): number {
+export function disconnectUserSockets(io: GameIO, userId: string): number {
   const ids = userSockets.get(userId);
   if (!ids || ids.size === 0) return 0;
   const count = ids.size;
@@ -295,7 +290,7 @@ export function disconnectUserSockets(io: SocketIOServer, userId: string): numbe
  * Set up all Socket.IO event handlers.
  * Called once during server initialization after the DI container is ready.
  */
-export function setupSocketHandlers(io: SocketIOServer): void {
+export function setupSocketHandlers(io: GameIO): void {
   const services = resolveServices();
 
   // ── S9: authenticate at CONNECTION time, and close what fails ──────────
@@ -320,7 +315,7 @@ export function setupSocketHandlers(io: SocketIOServer): void {
       socket.data.user = user;
       return next();
     } catch (err) {
-      logger.warn({ err }, "Socket handshake authentication failed");
+      logger.warn({ err }, "GameSocket handshake authentication failed");
       return next(new Error("Authentication failed"));
     }
   });
@@ -344,7 +339,7 @@ export function setupSocketHandlers(io: SocketIOServer): void {
     if (perUser > MAX_SOCKETS_PER_USER || perIp > MAX_SOCKETS_PER_IP) {
       logger.warn(
         { userId, ip, perUser, perIp },
-        "Socket connection refused — concurrency cap reached",
+        "GameSocket connection refused — concurrency cap reached",
       );
       socket.emit("connection:refused", {
         reason:
@@ -379,7 +374,6 @@ export function setupSocketHandlers(io: SocketIOServer): void {
     const limit = (kind: Exclude<keyof UserLimiters, "lastUsed">): boolean =>
       limitersFor(userId)[kind]();
     const commandRateLimit = () => limit("command");
-    const messageRateLimit = () => limit("message");
     const terminalRateLimit = () => limit("terminal");
     const generalRateLimit = () => limit("general");
     const authRateLimit = () => limit("auth");
@@ -407,7 +401,7 @@ export function setupSocketHandlers(io: SocketIOServer): void {
     // `connect` — so a refusal has to be a refusal the client can see.
     const refuseAuth = (cb: unknown) => {
       if (typeof cb === "function") {
-        (cb as (r: unknown) => void)({
+        (cb as (r: AuthAck) => void)({
           success: false,
           error: "Too many authentication attempts. Reconnect in a moment.",
         });
@@ -452,25 +446,11 @@ export function setupSocketHandlers(io: SocketIOServer): void {
       void handleCommandExecute(socket, services, data, reply);
     });
 
-    // ── Messaging ────────────────────────────────────────────────
-    socket.on("message:send", (data) => {
-      if (!messageRateLimit()) {
-        socket.emit("message:result", {
-          success: false,
-          error: "Rate limit exceeded.",
-        });
-        return;
-      }
-      handleMessageSend(socket, services, data);
-    });
-
-    // ── Hack (redirect to command:execute) ───────────────────────
-    socket.on("hack:attempt", () => {
-      socket.emit("hack:result", {
-        success: false,
-        error: "Use command:execute with hack commands instead",
-      });
-    });
+    // `message:send` and `hack:attempt` DELETED 2026-12-22. Their only client
+    // senders had zero callers (gameState.sendMessage / attemptHack), and
+    // `hack:attempt` only ever answered with a refusal. Mail, chat and hacks are
+    // commands. `message:send` would also have been a second write path for
+    // messages beside the `mail`/`msg` commands.
 
     // ── Authoritative state resync ───────────────────────────────
     //
@@ -489,36 +469,36 @@ export function setupSocketHandlers(io: SocketIOServer): void {
     // ── Terminal tab management ──────────────────────────────────
     socket.on("terminal:create", (data) => {
       if (!terminalRateLimit()) return;
-      handleTerminal(socket, io, services.gameStateManager, "create", data);
+      handleTerminal(socket, services.gameStateManager, "create", data);
     });
     socket.on("terminal:close", (data) => {
       if (!terminalRateLimit()) return;
-      handleTerminal(socket, io, services.gameStateManager, "close", data);
+      handleTerminal(socket, services.gameStateManager, "close", data);
     });
     socket.on("terminal:switch", (data) => {
       if (!terminalRateLimit()) return;
-      handleTerminal(socket, io, services.gameStateManager, "switch", data);
+      handleTerminal(socket, services.gameStateManager, "switch", data);
     });
     socket.on("terminal:list", () => {
       if (!terminalRateLimit()) return;
-      handleTerminal(socket, io, services.gameStateManager, "list", {});
+      handleTerminal(socket, services.gameStateManager, "list", {});
     });
 
     // ── Typing Indicators ────────────────────────────────────────
-    socket.on("typing:start", (data: { recipientId: string }) => {
+    socket.on("typing:start", (data) => {
       if (!generalRateLimit()) return;
       const userId = getUserId(socket);
-      if (!userId || !data?.recipientId) return;
+      if (!userId || typeof data?.recipientId !== "string" || data.recipientId.length > 128) return;
       io.to(`user:${data.recipientId}`).emit("typing:start", {
         userId,
         username: socket.data?.user?.username || "Unknown",
       });
     });
 
-    socket.on("typing:stop", (data: { recipientId: string }) => {
+    socket.on("typing:stop", (data) => {
       if (!generalRateLimit()) return;
       const userId = getUserId(socket);
-      if (!userId || !data?.recipientId) return;
+      if (!userId || typeof data?.recipientId !== "string" || data.recipientId.length > 128) return;
       io.to(`user:${data.recipientId}`).emit("typing:stop", {
         userId,
       });
@@ -562,7 +542,7 @@ export function setupSocketHandlers(io: SocketIOServer): void {
 // Individual handler implementations
 // ═══════════════════════════════════════════════════════════════════
 
-function setupAuthMiddleware(socket: Socket): void {
+function setupAuthMiddleware(socket: GameSocket): void {
   socket.use(async (_packet, next) => {
     // Skip re-verification if already authenticated
     if (socket.data.user) {
@@ -589,12 +569,12 @@ function setupAuthMiddleware(socket: Socket): void {
 }
 
 /**
- * Unified authentication handler — replaces both "authenticated" and "authenticate:request".
- * Uses callback (ack) pattern when available, falls back to event emission.
+ * Unified authentication handler for both "authenticated" and "authenticate:request".
+ * Answers only through the acknowledgement; without one it logs (see `respond`).
  */
 async function handleAuthentication(
-  socket: Socket,
-  _io: SocketIOServer,
+  socket: GameSocket,
+  _io: GameIO,
   { gameStateManager, presenceService, progressService, forumService }: SocketServices,
   callback?: unknown,
 ): Promise<void> {
@@ -613,9 +593,9 @@ async function handleAuthentication(
    * is unreachable today — and if it ever is reached, a log line is strictly
    * more useful than a message with no recipient.
    */
-  const respond = (payload: { success: boolean; userId?: string; username?: string; error?: string }) => {
+  const respond = (payload: AuthAck) => {
     if (typeof callback === "function") {
-      callback(payload);
+      (callback as (r: AuthAck) => void)(payload);
       return;
     }
     logger.warn(
@@ -824,7 +804,7 @@ const SERVER_ID = /^[a-zA-Z0-9_-]{1,100}$/;
  * control-character-checked here.
  */
 async function handleCommandExecute(
-  socket: Socket,
+  socket: GameSocket,
   { commandProcessor }: SocketServices,
   data: unknown,
   reply: (r: CommandReply) => void,
@@ -864,14 +844,13 @@ async function handleCommandExecute(
 
     // executeCommand validates (session, rate limit, requirements) itself —
     // the REST route validated a second time, spending two rate-limit slots.
-    const result = await commandProcessor.executeCommand(
-      userId,
-      parsed,
+    const result = await commandProcessor.executeCommand(userId, parsed, {
       serverId,
-      terminal,
-      width,
-      socket.data.user?.role,
-    );
+      terminalId: terminal,
+      terminalCols: width,
+      userRole: socket.data.user?.role,
+      clientIp: clientIp(socket),
+    });
 
     reply({
       ...result,
@@ -884,76 +863,38 @@ async function handleCommandExecute(
   }
 }
 
-async function handleMessageSend(
-  socket: Socket,
-  { messageService }: SocketServices,
-  messageData: {
-    recipientId?: string;
-    subject?: string;
-    content?: string;
-    isEncrypted?: boolean;
-    encryptionLevel?: number;
-  },
-): Promise<void> {
-  const senderId = getUserId(socket);
-  if (!senderId) return;
-
-  try {
-    const { recipientId, subject, content, isEncrypted, encryptionLevel } =
-      messageData;
-
-    const msgValidation = validateMessageInput({ recipientId, subject, content });
-    if (!msgValidation.valid) {
-      socket.emit("message:result", {
-        success: false,
-        error: msgValidation.reason || "Invalid message data",
-      });
-      return;
-    }
-
-    // After validation, recipientId/subject/content are guaranteed to be strings
-    const result = await messageService.sendPrivateMessage(
-      senderId,
-      recipientId!,
-      {
-        subject: subject!,
-        content: content!,
-        encrypt: isEncrypted || false,
-        encryptionLevel: encryptionLevel || 0,
-      },
-    );
-
-    socket.emit("message:result", result);
-  } catch (error) {
-    logger.error({ err: error }, "Error sending message via socket");
-    socket.emit("message:result", {
-      success: false,
-      error: error instanceof Error ? error.message : "Failed to send message",
-    });
-  }
-}
-
 /**
  * Unified terminal handler — one function for create/close/switch/list.
  * Eliminates the duplicated boilerplate from the original index.ts.
  */
 async function handleTerminal(
-  socket: Socket,
-  io: SocketIOServer,
+  socket: GameSocket,
   gameStateManager: GameStateManager,
   action: "create" | "close" | "switch" | "list",
-  data: { terminalId?: string; label?: string },
+  data: unknown,
 ): Promise<void> {
   const userId = getUserId(socket, "terminal:error");
   if (!userId) return;
 
+  // The event map types these payloads, but a type is not a trust boundary:
+  // any client can send anything. (These used `data.terminalId!`.)
+  const raw = (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
+  const terminalId = typeof raw.terminalId === "string" && raw.terminalId.length <= 100 ? raw.terminalId : null;
+  const label = typeof raw.label === "string" ? raw.label.slice(0, 50) : undefined;
+  if ((action === "close" || action === "switch") && !terminalId) {
+    socket.emit("terminal:error", { success: false, error: "Invalid terminal id" });
+    return;
+  }
+
+  // The requesting socket is in `user:<id>` too, so emitting to it AND to the
+  // room delivered every reply to it twice; the other tabs get `socket.to`.
   try {
     switch (action) {
       case "create": {
-        const terminal = gameStateManager.createTerminal(userId, data.label);
+        const terminal = gameStateManager.createTerminal(userId, label);
         if (terminal) {
           socket.emit("terminal:created", { success: true, ...terminal });
-          io.to(`user:${userId}`).emit("terminal:created", {
+          socket.to(`user:${userId}`).emit("terminal:created", {
             success: true,
             ...terminal,
           });
@@ -967,19 +908,10 @@ async function handleTerminal(
       }
 
       case "close": {
-        const success = gameStateManager.closeTerminal(
-          userId,
-          data.terminalId!,
-        );
+        const success = gameStateManager.closeTerminal(userId, terminalId!);
         if (success) {
-          socket.emit("terminal:closed", {
-            success: true,
-            terminalId: data.terminalId,
-          });
-          io.to(`user:${userId}`).emit("terminal:closed", {
-            success: true,
-            terminalId: data.terminalId,
-          });
+          socket.emit("terminal:closed", { success: true, terminalId: terminalId! });
+          socket.to(`user:${userId}`).emit("terminal:closed", { success: true, terminalId: terminalId! });
         } else {
           socket.emit("terminal:error", {
             success: false,
@@ -990,15 +922,9 @@ async function handleTerminal(
       }
 
       case "switch": {
-        const success = gameStateManager.switchTerminal(
-          userId,
-          data.terminalId!,
-        );
+        const success = gameStateManager.switchTerminal(userId, terminalId!);
         if (success) {
-          socket.emit("terminal:switched", {
-            success: true,
-            terminalId: data.terminalId,
-          });
+          socket.emit("terminal:switched", { success: true, terminalId: terminalId! });
         } else {
           socket.emit("terminal:error", {
             success: false,
@@ -1036,7 +962,7 @@ async function handleTerminal(
 }
 
 async function handleDisconnect(
-  socket: Socket,
+  socket: GameSocket,
   { gameStateManager, presenceService, progressService }: SocketServices,
   isLastSocket: boolean,
 ): Promise<void> {
@@ -1054,7 +980,7 @@ async function handleDisconnect(
   if (userId && !isLastSocket) {
     logger.info(
       { userId, socketId: socket.id },
-      "Socket disconnected; user still has other live sockets",
+      "GameSocket disconnected; user still has other live sockets",
     );
     return;
   }
@@ -1077,5 +1003,5 @@ async function handleDisconnect(
     }
   }
 
-  logger.info({ socketId: socket.id }, "Socket disconnected");
+  logger.info({ socketId: socket.id }, "GameSocket disconnected");
 }

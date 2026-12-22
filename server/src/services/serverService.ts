@@ -1,5 +1,5 @@
 import { GameServer, ServerConnection } from "@prisma/client";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { Logger } from "pino";
 import { db } from "../database/client";
 import { injectable, inject } from "tsyringe";
@@ -153,7 +153,7 @@ interface AccessCheck {
 @injectable()
 class ServerService {
   private prisma = db.client;
-  private io: SocketIOServer | null = null;
+  private io: GameIO | null = null;
   private missionIntegration: MissionIntegrationService | null = null;
 
   private factionKnowledge: FactionKnowledgeService | null = null;
@@ -176,7 +176,7 @@ class ServerService {
     // A setter that must be remembered is a setter that gets forgotten; taking it
     // from the container (as memoryService does) removes the failure mode rather
     // than adding one more call site to forget.
-    @inject(SOCKET_IO) io?: SocketIOServer,
+    @inject(SOCKET_IO) io?: GameIO,
   ) {
     this.missionIntegration = missionIntegrationService || null;
     this.factionKnowledge = factionKnowledgeService || null;
@@ -1303,51 +1303,9 @@ class ServerService {
     })();
   }
 
-  /**
-   * Update server state
-   * @param serverId - Server ID
-   * @param state - New server state
-   */
-  public async updateServerState(
-    serverId: string,
-    state: Partial<ServerState>,
-  ): Promise<void> {
-    await safeExecute({
-      fn: async () => {
-        const server = await this.prisma.gameServer.findUnique({
-          where: { id: serverId },
-        });
-
-        if (!server) {
-          throw new Error("Server not found");
-        }
-
-        // Update relevant fields
-        const updateData: any = {};
-        if (state.online !== undefined) {
-          updateData.isOnline = state.online;
-        }
-
-        if (Object.keys(updateData).length > 0) {
-          await this.prisma.gameServer.update({
-            where: { id: serverId },
-            data: updateData,
-          });
-
-          // Emit Socket.IO event
-          if (this.io && server.ownerId) {
-            this.io.to(`player:${server.ownerId}`).emit("server:state:changed", {
-              serverId,
-              state,
-            });
-          }
-        }
-      },
-      context: "Update server state",
-      logger: this.logger,
-      rethrow: true,
-    })();
-  }
+  // `updateServerState` DELETED 2026-12-22: zero callers, and its
+  // `server:state:changed` socket event had no client listener — the contract
+  // checker could not see the three-part name until typing the sockets did.
 
   /**
    * Get current server state

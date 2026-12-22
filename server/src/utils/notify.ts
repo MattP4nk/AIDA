@@ -17,7 +17,7 @@
  * new site that uses this one gets durability for free, which is the only
  * reliable way a convention like this survives.
  */
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { db } from "../database/client";
 import logger from "../logger";
 import { NOTIFICATION_RETENTION_DAYS } from "../config/gameBalance";
@@ -79,7 +79,7 @@ function toPriority(input: NotifyInput): NotifyPriority {
  * a database blip swallow a security warning.
  */
 export async function notifyUser(
-  io: SocketIOServer | null | undefined,
+  io: GameIO | null | undefined,
   userId: string,
   input: NotifyInput,
 ): Promise<void> {
@@ -123,12 +123,6 @@ export async function notifyUser(
     timestamp: new Date(),
   };
 
-  const target = io?.to(room) as
-    | (ReturnType<NonNullable<typeof io>["to"]> & {
-        timeout?: (ms: number) => { emit: (...a: unknown[]) => void };
-      })
-    | undefined;
-
   // ACKNOWLEDGED, same contract as the replay path in handlers.ts.
   //
   // A live delivery is what finally marks a notification read — without that,
@@ -146,22 +140,20 @@ export async function notifyUser(
   //
   // Nothing acked => nothing marked => it replays on the next connect. A
   // duplicate is recoverable; a silently dropped alert is not.
-  if (id && typeof target?.timeout === "function") {
-    target
-      .timeout(NOTIFICATION_ACK_TIMEOUT_MS)
-      .emit("notification", payload, (_err: unknown, responses?: unknown[]) => {
-        // Broadcast acks resolve with the responses received SO FAR even on
-        // timeout, so `_err` being set does not mean nobody answered — only
-        // that not every socket did. One confirmation is enough.
-        if (responses && responses.length > 0) void markNotificationsRead(userId, [id!]);
-      });
-    return;
-  }
-
-  // No ack available (no io, or a stub without `timeout`): deliver anyway and
-  // leave the row pending. Delivery matters more than bookkeeping, and an
-  // unread row is the recoverable side of the trade.
-  target?.emit("notification", payload);
+  //
+  // One path. It used to fall back to a bare emit when `id` was missing (the
+  // row failed to persist) or `io` had no `timeout` (a harness stub); the
+  // typed event map makes the ack part of `notification`, and a missing row
+  // just means there is nothing to mark.
+  if (!io) return;
+  io.to(room)
+    .timeout(NOTIFICATION_ACK_TIMEOUT_MS)
+    .emit("notification", payload, (_err, responses) => {
+      // Broadcast acks resolve with the responses received SO FAR even on
+      // timeout, so `_err` being set does not mean nobody answered — only
+      // that not every socket did. One confirmation is enough.
+      if (id && responses.length > 0) void markNotificationsRead(userId, [id]);
+    });
 }
 
 /**

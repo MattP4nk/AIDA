@@ -222,14 +222,11 @@ async function main() {
     const key = `${String(i).padStart(2, "0")}:${c.module}:${c.input}`;
     try {
       const parsed = processor.parseCommand(user.id, c.input, user.homeServerId ?? undefined);
-      const res = await processor.executeCommand(
-        user.id,
-        parsed,
-        user.homeServerId ?? undefined,
-        undefined,
-        80,
-        "player",
-      );
+      const res = await processor.executeCommand(user.id, parsed, {
+        serverId: user.homeServerId ?? undefined,
+        terminalCols: 80,
+        userRole: "player",
+      });
       results[key] = normalize({
         success: res?.success,
         output: c.shapeOnly ? "<world-dependent>" : res?.output,

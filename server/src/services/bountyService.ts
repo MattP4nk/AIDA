@@ -24,7 +24,7 @@
  */
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import type { Bounty } from "@prisma/client";
 import { prisma } from "../database/client";
 import {
@@ -63,7 +63,7 @@ export type CompleteResult = Completion | { ok: false; error: string };
 export class BountyService {
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
     @inject(PLAYER_PROGRESS_REPOSITORY) private progress: PlayerProgressRepository,
   ) {}
 

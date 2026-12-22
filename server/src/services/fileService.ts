@@ -13,7 +13,7 @@
 
 import { Logger } from "pino";
 import { prisma, Prisma } from "../database/client";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import crypto from "crypto";
 import { sanitizePath } from "../utils/pathSanitizer";
 import { injectable, inject } from "tsyringe";
@@ -107,7 +107,7 @@ export class FileService {
 
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) _io: SocketIOServer,
+    @inject(SOCKET_IO) _io: GameIO,
     @inject(CACHE_SERVICE) private cacheService: CacheService,
     @inject(PLAYER_PROGRESS_REPOSITORY)
     private playerProgress: PlayerProgressRepository,

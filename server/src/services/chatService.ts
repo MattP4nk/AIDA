@@ -11,7 +11,7 @@
  */
 
 import { prisma } from "../database/client";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { Logger } from "pino";
 import { injectable, inject } from "tsyringe";
 import { LOGGER, SOCKET_IO, USER_REPOSITORY } from "../di/tokens";
@@ -29,7 +29,7 @@ import { notifyUser } from "../utils/notify";
 export class ChatService {
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
   ) {}
 
   // ==================== AVATAR HELPER ====================

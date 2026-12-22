@@ -56,7 +56,7 @@ export function resolveDialogCommand(
   return route.passCommand ? { dialog: route.dialog, data: { command: cmdParts } } : { dialog: route.dialog };
 }
 
-// ── Challenge state carried on an HTTP command result ─────────────────────
+// ── Challenge state carried on a command result (reply or push) ───────────
 
 export interface ChallengeStores {
   activeProcesses: Writable<any[]>;
@@ -76,7 +76,7 @@ export interface ChallengeStores {
 export function applyChallengeState(data: any, stores: ChallengeStores): void {
   const { activeProcesses, activeConnectionSession, activeHackSession, activeFileChallenge } = stores;
 
-  // Handle challenge starts from HTTP results (connection/hack)
+  // Connection challenge start
   if (data?.connectionSessionId && data?.connectionChallenge) {
     activeConnectionSession.set({
       active: true,
@@ -96,11 +96,12 @@ export function applyChallengeState(data: any, stores: ChallengeStores): void {
     activeProcesses.update(procs => procs.filter((p: any) => p.pid !== ReservedPID.CONNECTION_CHALLENGE));
   }
 
-  // A hack session STARTS over the socket (socket.ts, `command:result` from
-  // the hack process). There was a branch here for an HTTP start — the
-  // server's synchronous "no memoryService" hack path — which A4 deleted as
-  // unreachable; left in, it would open a hack panel for any HTTP result that
-  // happened to carry `sessionId` and `targetIp`.
+  // A hack session STARTS only from a `command:result` PUSH (the hack
+  // process), which socket.ts handles before calling this. There was a branch
+  // here for a start in a command's own reply — the server's synchronous "no
+  // memoryService" hack path — which A4 deleted as unreachable; left in, it
+  // would open a hack panel for any reply that carried `sessionId` and
+  // `targetIp`.
   // Handle hack layer progression (nextChallenge) or resolution (hackResolved)
   if (data?.nextChallenge) {
     activeHackSession.update((session: any) => {
@@ -113,7 +114,7 @@ export function applyChallengeState(data: any, stores: ChallengeStores): void {
     activeProcesses.update(procs => procs.filter((p: any) => p.pid !== ReservedPID.HACK_CHALLENGE));
   }
 
-  // Handle file access challenge start from HTTP
+  // File-access challenge start
   if (data?.fileAccessSessionId && data?.fileAccessType) {
     activeFileChallenge.set({
       active: true,
@@ -125,7 +126,7 @@ export function applyChallengeState(data: any, stores: ChallengeStores): void {
     });
     activeProcesses.update(procs => [
       ...procs.filter((p: any) => p.pid !== ReservedPID.FILE_CHALLENGE),
-      { pid: ReservedPID.FILE_CHALLENGE, type: "file_challenge", description: `${data.fileAccessType} challenge`, progress: 0 },
+      { pid: ReservedPID.FILE_CHALLENGE, type: "file_challenge", description: `${data.fileAccessType} challenge`, progress: 0, eta: data.challenge?.timeLimit || 60 },
     ]);
   }
   // Handle file access resolution

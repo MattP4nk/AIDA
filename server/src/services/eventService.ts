@@ -1,4 +1,4 @@
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { prisma } from "../database/client";
 import type { GameEvent, FactionId } from "../../../shared/types";
 import { EventType, EventSeverity } from "../../../shared/types";
@@ -100,7 +100,7 @@ export class EventService {
 
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
   ) {
     // Periodically remove expired in-memory subscriptions
     this.cleanupInterval = setInterval(

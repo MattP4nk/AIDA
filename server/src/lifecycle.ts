@@ -1,5 +1,5 @@
 import { Server as HttpServer } from "http";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "./sockets/types";
 import logger from "./logger";
 import { db } from "./database/client";
 import { getService } from "./di/container";
@@ -31,7 +31,7 @@ const FAULT_SIGNALS = new Set(["uncaughtException", "unhandledRejection"]);
 export async function gracefulShutdown(
   signal: string,
   server: HttpServer,
-  io: SocketIOServer,
+  io: GameIO,
 ): Promise<void> {
   if (isShuttingDown) return;
   isShuttingDown = true;
@@ -221,7 +221,7 @@ export async function gracefulShutdown(
  */
 export function registerShutdownHandlers(
   server: HttpServer,
-  io: SocketIOServer,
+  io: GameIO,
 ): void {
   const shutdown = (signal: string) => gracefulShutdown(signal, server, io);
 

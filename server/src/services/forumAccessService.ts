@@ -8,7 +8,7 @@ import { EventEmitter } from "events";
 import { prisma } from "../database/client";
 import type { Forum, Post, ForumMember, ProxyConnection } from "@prisma/client";
 import { injectable, inject } from "tsyringe";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import type { Logger } from "pino";
 import { safeExecute } from "../utils/safeExecute";
 import { KEY_FRAGMENT_SERVICE, LOGGER, REPUTATION_ENGINE, SOCKET_IO } from "../di/tokens";
@@ -48,7 +48,7 @@ export interface ScanResult {
 
 @injectable()
 export class ForumAccessService extends EventEmitter {
-  private io: SocketIOServer;
+  private io: GameIO;
 
   // Available proxy servers
   private readonly PROXY_SERVERS: ProxyServer[] = [
@@ -95,7 +95,7 @@ export class ForumAccessService extends EventEmitter {
   ];
 
   constructor(
-    @inject(SOCKET_IO) io: SocketIOServer,
+    @inject(SOCKET_IO) io: GameIO,
     @inject(LOGGER) private logger: Logger,
   ) {
     super();

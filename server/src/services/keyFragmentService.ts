@@ -27,7 +27,7 @@
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
 import { PrismaClient } from "@prisma/client";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { EventEmitter } from "events";
 import { LOGGER, PRISMA_CLIENT, SOCKET_IO } from "../di/tokens";
 import { safeExecute } from "../utils/safeExecute";
@@ -165,7 +165,7 @@ export class KeyFragmentService extends EventEmitter {
   constructor(
     @inject(LOGGER) private logger: Logger,
     @inject(PRISMA_CLIENT) private prisma: PrismaClient,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
   ) {
     super();
   }

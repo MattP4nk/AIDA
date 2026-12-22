@@ -1,7 +1,7 @@
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
 import type { Logger } from "pino";
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { LOGGER } from "../di/tokens";
 
 export interface AchievementDef {
@@ -84,7 +84,7 @@ export class AchievementService {
   constructor(
     @inject("PrismaClient") private prisma: PrismaClient,
     @inject(LOGGER) private logger: Logger,
-    @inject("SocketIO") private io: SocketIOServer,
+    @inject("SocketIO") private io: GameIO,
   ) {}
 
   /** Check and award any new achievements for a player. Returns newly awarded IDs. */

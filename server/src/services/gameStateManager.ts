@@ -1,4 +1,4 @@
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { db } from "../database/client";
 import {
   PlayerSession,
@@ -112,7 +112,7 @@ class GameStateManager {
   private playerSessions: Map<string, PlayerSession>;
   private activeConnections: Map<string, string>; // socketId -> userId
   private serverStates: Map<string, ServerState>;
-  private io: SocketIOServer;
+  private io: GameIO;
   private eventService: EventService;
   private _commandProcessor: CommandProcessor | null = null;
   private shopService: ShopService;
@@ -147,7 +147,7 @@ class GameStateManager {
 
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) io: SocketIOServer,
+    @inject(SOCKET_IO) io: GameIO,
     @inject(EVENT_SERVICE) eventService: EventService,
     @inject(SHOP_SERVICE) shopService: ShopService,
     @inject(MISSION_SERVICE) missionService: MissionService,
@@ -1126,7 +1126,7 @@ class GameStateManager {
   }
 
   /**
-   * D10 — `GameServer.currentConnections` is derived from the `ServerConnection`
+   * D10 — `GameIO.currentConnections` is derived from the `ServerConnection`
    * rows, never from this service's in-memory `serverStates` map. Mirrors
    * `serverService.syncConnectionCount`; kept local rather than reaching across
    * services because `gameStateManager` is constructed before the DI container

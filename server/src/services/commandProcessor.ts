@@ -1,4 +1,4 @@
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { db } from "../database/client";
 import type {
   Command,
@@ -61,6 +61,19 @@ import type PlayerProgressRepository from "../repositories/playerProgressReposit
 import type FileService from "./fileService";
 import type { PlayerProgress } from "@prisma/client";
 
+/** Optional context for `executeCommand`. */
+export interface ExecuteCommandOptions {
+  /** Server the command runs against (the session's current one if absent). */
+  serverId?: string | undefined;
+  /** Echoed back on the result, so output can be routed to its tab. */
+  terminalId?: string | undefined;
+  /** Client terminal width, for output wrapping. */
+  terminalCols?: number | undefined;
+  userRole?: string | undefined;
+  /** The caller's address, for the audit log. */
+  clientIp?: string | undefined;
+}
+
 /**
  * CommandProcessor - Server-side command processing and execution
  *
@@ -90,7 +103,7 @@ class CommandProcessor {
 
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
     @inject(PROGRESS_SERVICE) private progressService: ProgressService,
     @inject(GAME_STATE_MANAGER) private gameStateManager: GameStateManager,
   ) {
@@ -451,16 +464,18 @@ class CommandProcessor {
   // ==================== COMMAND EXECUTION ====================
 
   /**
-   * Execute a validated command
+   * Execute a validated command.
+   *
+   * The optional context is ONE object, not four more positional parameters:
+   * three of them are strings, and this codebase has already shipped a
+   * serverId landing in the wrong string slot (CLAUDE.md §5, shape 2).
    */
   public async executeCommand(
     userId: string,
     parsedCommand: ParsedCommand,
-    serverId?: string,
-    terminalId?: string,
-    terminalCols?: number,
-    userRole?: string,
+    opts: ExecuteCommandOptions = {},
   ): Promise<CommandResult> {
+    const { serverId, terminalId, terminalCols, userRole, clientIp } = opts;
     const startTime = Date.now();
 
     try {
@@ -531,7 +546,7 @@ class CommandProcessor {
         });
 
       // Log to database (async, don't wait)
-      this.logCommandExecution(userId, command, result).catch((err) =>
+      this.logCommandExecution(userId, command, clientIp).catch((err) =>
         this.logger.error({ err }, "Failed to log command"),
       );
 
@@ -593,7 +608,7 @@ class CommandProcessor {
   private async logCommandExecution(
     userId: string,
     command: Command,
-    _result: CommandResult,
+    clientIp: string | undefined,
   ): Promise<void> {
     await safeExecute({
       fn: () => db.client.auditLog.create({
@@ -601,7 +616,10 @@ class CommandProcessor {
           userId,
           action: `command:${command.command}`,
           resource: command.serverId || "local",
-          ipAddress: command.serverId || "local",
+          // The CALLER's address. This held `command.serverId` — the processor
+          // was never given an IP (fixed 2026-12-22). Null when not known
+          // (an in-process caller), never a server id.
+          ipAddress: clientIp ?? null,
           timestamp: new Date(),
         },
       }),

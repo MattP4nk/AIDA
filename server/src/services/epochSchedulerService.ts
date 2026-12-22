@@ -23,7 +23,7 @@ import { ARCHITECT_INTERVENTION_EXECUTOR, LOGGER, PRISMA_CLIENT, SOCKET_IO } fro
 import type { ContentDraftService } from "./contentDraftService";
 import { safeExecute } from "../utils/safeExecute";
 
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import type { ArchitectInterventionExecutor } from "./architectInterventionExecutor";
 @injectable()
 export class EpochSchedulerService {
@@ -241,20 +241,30 @@ export class EpochSchedulerService {
     if (payload.notifyPlayers) {
       try {
         const { getService } = await import("../di/container");
-        const io = getService<SocketIOServer>(SOCKET_IO);
+        const io = getService<GameIO>(SOCKET_IO);
         if (io) {
           // NOT routed through notifyUser, deliberately: this is a global
           // broadcast to every connected socket, and persisting it would
           // mean one row per user in the database for a transient world
           // announcement. Every per-user notification does persist.
-          io.emit("notification", {
+          //
+          // On the world-feed channel since 2026-12-22. It was a bare
+          // `notification`, the acknowledged per-user channel, sent with no
+          // ack and no id; the typed map refused it. The client surfaces
+          // `game:event:public` as a notification AND keeps it in the feed.
+          io.emit("game:event:public", {
             type: "world_event",
             title: payload.title || "World Event",
-            message: payload.description || "",
+            description: payload.description || "",
             severity: payload.severity || "info",
+            timestamp: new Date(),
           });
         }
-      } catch { /* non-critical */ }
+      } catch (err) {
+        // Not fatal to the epoch event (the ledger row is written), but not
+        // silent either: a player-facing announcement went missing.
+        this.logger.warn({ err }, "World event broadcast failed");
+      }
     }
 
     return { ledgerEntryId: ledgerEntry.id };

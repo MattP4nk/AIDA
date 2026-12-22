@@ -24,7 +24,7 @@ import { resolveAiPersonaUserId } from "../utils/aiUserIdentity";
  */
 const AI_MESSAGE_FLOOD_LIMIT = 5;
 const AI_MESSAGE_FLOOD_WINDOW_MS = 60 * 60 * 1000;
-import { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { Logger } from "pino";
 import { injectable, inject } from "tsyringe";
 import { AI_SERVICE, LOGGER, MESSAGE_ENCRYPTION_SERVICE, MISSION_INTEGRATION_SERVICE, PLAYER_PROGRESS_REPOSITORY, SOCKET_IO, STORY_PROGRESSION_SERVICE } from "../di/tokens";
@@ -129,7 +129,7 @@ export class MessageService {
 
   constructor(
     @inject(LOGGER) private logger: Logger,
-    @inject(SOCKET_IO) private io: SocketIOServer,
+    @inject(SOCKET_IO) private io: GameIO,
     @inject(PLAYER_PROGRESS_REPOSITORY)
     private playerProgress: PlayerProgressRepository,
     @inject(MISSION_INTEGRATION_SERVICE)

@@ -1,8 +1,9 @@
 /**
  * Socket event-name contract check (A3).
  *
- * Static analysis, not a test. All four directions must match, and all four
- * FAIL the check:
+ * Static analysis, not a test. All four directions must match, plus the typed
+ * map in shared/types/socketEvents.ts must agree with the code both ways, and
+ * every one of them FAILS the check:
  *   - every event the client listens for is emitted on a server socket
  *   - every event the server emits on a socket has a client listener
  *   - every event the client sends has a server handler
@@ -44,15 +45,32 @@ function walk(dir: string, exts: string[]): string[] {
 interface Ref { event: string; where: string }
 
 /**
+ * An event name: lower-case segments joined by colons, ANY number of them, or
+ * a bare word that the typed map declares (`notification`, `authenticated`).
+ *
+ * It allowed exactly ONE colon until 2026-12-22, so every three-part name —
+ * `server:state:changed`, `mission:objective:updated`, `game:event:public` —
+ * was invisible in every direction, and `server:state:changed` had been
+ * emitted with no client listener the whole time. Typing the sockets found it.
+ */
+const NAME = String.raw`[a-z_]+(?::[a-zA-Z_-]+)*`;
+
+const Q = "[\"'`]";
+
+/**
  * Socket emissions only.
  *
  * Matches a `.emit("x:y", …)` whose receiver is a socket/io expression —
  * `io.to(room).emit`, `socket.emit`, `this.io.emit`, `client.emit`. Deliberately
  * excludes a bare `this.emit(` (EventEmitter) and `emitter.emit(`.
  */
-const SOCKET_EMIT = /(?:\bio\b|\bsocket\b|\bclient\b|\bthis\.io\b)[^\n;]{0,120}?\.emit\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
+// `[^;]`, not `[^\n;]`: a chain split over lines — `io.to(room)` /
+// `.timeout(ms)` / `.emit("notification", …)` — was invisible, so once the
+// one single-line `notification` emit moved channels the check reported the
+// event as never emitted while two real emitters remained.
+const SOCKET_EMIT = new RegExp(String.raw`(?:\bio\b|\bsocket\b|\bclient\b|\bthis\.io\b)[^;]{0,200}?\.emit\(\s*` + Q + `(${NAME})` + Q, "g");
 /** EventEmitter emissions — collected only so the report can explain exclusions. */
-const SERVICE_EMIT = /\bthis\.emit\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
+const SERVICE_EMIT = new RegExp(String.raw`\bthis\.emit\(\s*` + Q + `(${NAME})` + Q, "g");
 /**
  * Listener registrations — `.on(` AND `.once(`.
  *
@@ -64,13 +82,13 @@ const SERVICE_EMIT = /\bthis\.emit\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
  * existed. Anything request/response-shaped is a `once` by nature, so this was
  * guaranteed to misreport exactly the events that behave most like calls.
  */
-const ON_HANDLER = /\.(?:on|once)\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
+const ON_HANDLER = new RegExp(String.raw`\.(?:on|once)\(\s*` + Q + `(${NAME})` + Q, "g");
 /**
  * Server handlers registered on a SOCKET. `ON_HANDLER` also matches in-process
  * EventEmitter listeners (`eventBus.on("hack:detected")`), which no client
  * sends and must not be reported as unsent.
  */
-const SOCKET_ON = /\bsocket\.(?:on|once)\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
+const SOCKET_ON = new RegExp(String.raw`\bsocket\.(?:on|once)\(\s*` + Q + `(${NAME})` + Q, "g");
 
 // NOTE: the character class allows HYPHENS. It originally did not, which made the
 // check silently blind to 12 real events — forum:new-post, story:key-fragment,
@@ -96,11 +114,38 @@ const SOCKET_ON = /\bsocket\.(?:on|once)\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
 // strips HTML comments in the markup), so there is one stripper.
 const stripComments = (src: string, file = ""): string => parserStrip(src, file || "x.ts");
 
+/**
+ * The typed map's keys (shared/types/socketEvents.ts). Top-level members of
+ * the interface are at two-space indent; payload fields are deeper.
+ */
+const MAP_FILE = join(ROOT, "shared", "types", "socketEvents.ts");
+function mapKeys(iface: string): Set<string> {
+  const src = stripComments(readFileSync(MAP_FILE, "utf8"), MAP_FILE);
+  const open = src.indexOf(`export interface ${iface} {`);
+  if (open < 0) throw new Error(`${iface} not found in ${relative(ROOT, MAP_FILE)}`);
+  let depth = 0;
+  let end = -1;
+  for (let i = src.indexOf("{", open); i < src.length; i++) {
+    if (src[i] === "{") depth++;
+    else if (src[i] === "}" && --depth === 0) { end = i; break; }
+  }
+  const body = src.slice(open, end);
+  const keys = new Set([...body.matchAll(/^ {2}"?([a-z_]+(?::[a-zA-Z_-]+)*)"?\??:\s*\(/gm)].map((m) => m[1]!));
+  if (keys.size === 0) throw new Error(`read 0 keys from ${iface} — the parse is broken, not the map`);
+  return keys;
+}
+const serverToClient = mapKeys("ServerToClientEvents");
+const clientToServer = mapKeys("ClientToServerEvents");
+/** A bare word only counts as an event if the map declares it — otherwise
+ *  `.on("click")` and the reserved `connect`/`disconnect` would. */
+const DECLARED = new Set([...serverToClient, ...clientToServer]);
+
 function collect(files: string[], re: RegExp): Ref[] {
   const out: Ref[] = [];
   for (const f of files) {
     const src = stripComments(readFileSync(f, "utf8"), f);
     for (const m of src.matchAll(new RegExp(re.source, re.flags))) {
+      if (!m[1]!.includes(":") && !DECLARED.has(m[1]!)) continue;
       out.push({ event: m[1]!, where: relative(ROOT, f) });
     }
   }
@@ -115,7 +160,7 @@ const serverServiceEmits = collect(serverFiles, SERVICE_EMIT);
 const serverOn = collect(serverFiles, ON_HANDLER);
 const serverSocketOn = collect(serverFiles, SOCKET_ON);
 const clientOn = collect(clientFiles, ON_HANDLER);
-const clientEmits = collect(clientFiles, /\.emit\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g);
+const clientEmits = collect(clientFiles, new RegExp(String.raw`\.emit\(\s*` + Q + `(${NAME})` + Q, "g"));
 
 // Guard against a silently-broken regex turning every check into a vacuous pass.
 if (serverSocketEmits.length === 0) {
@@ -216,6 +261,41 @@ if (unheard.length) {
   for (const e of unheard) console.log(`        ${e.padEnd(34)} ${where(serverSocketEmits, e)}`);
 } else {
   console.log("PASS  every server socket event has a client listener");
+}
+
+// ── The typed map and the code describe the same events ──────────────────
+//
+// The generics make an emit or listener with an UNDECLARED name a compile
+// error on a typed socket; this catches the rest — a declared event that lost
+// an end (types cannot see a missing listener), and a name used through
+// something untyped.
+const serverHandles = set(serverSocketOn);
+const undeclared = [
+  ...[...serverSocketEmitted].filter((e) => !serverToClient.has(e)).map((e) => `${e} (server emits)`),
+  ...[...clientListens].filter((e) => !serverToClient.has(e)).map((e) => `${e} (client listens)`),
+  ...[...clientSends].filter((e) => !clientToServer.has(e)).map((e) => `${e} (client sends)`),
+  ...[...serverHandles].filter((e) => !clientToServer.has(e)).map((e) => `${e} (server handles)`),
+].sort();
+const declaredDead = [
+  ...[...serverToClient].filter((e) => !serverSocketEmitted.has(e)).map((e) => `${e} (never emitted)`),
+  ...[...serverToClient].filter((e) => !clientListens.has(e)).map((e) => `${e} (never listened for)`),
+  ...[...clientToServer].filter((e) => !clientSends.has(e)).map((e) => `${e} (never sent)`),
+  ...[...clientToServer].filter((e) => !serverHandles.has(e)).map((e) => `${e} (never handled)`),
+].sort();
+
+if (undeclared.length) {
+  failed += undeclared.length;
+  console.log(`\nFAIL  ${undeclared.length} event(s) in code that the typed map does not declare:`);
+  for (const e of undeclared) console.log(`        ${e}`);
+} else {
+  console.log("PASS  every event in code is declared in the typed map");
+}
+if (declaredDead.length) {
+  failed += declaredDead.length;
+  console.log(`\nFAIL  ${declaredDead.length} declared event(s) missing an end in code:`);
+  for (const e of declaredDead) console.log(`        ${e}`);
+} else {
+  console.log(`PASS  all ${serverToClient.size + clientToServer.size} declared events have both ends`);
 }
 
 console.log(`\n${failed === 0 ? "contract OK" : `${failed} contract violation(s)`}`);

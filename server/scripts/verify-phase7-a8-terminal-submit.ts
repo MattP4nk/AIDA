@@ -117,7 +117,7 @@ async function main() {
     check("no match leaves the suggestion alone (null)", M.extractSuggestedCommand({ output: "nothing here" }, known) === null);
   }
 
-  console.log("\nTS-4 — applyChallengeState is the original block, moved verbatim (minus one deleted branch)");
+  console.log("\nTS-4 — applyChallengeState is the original block, moved verbatim (minus one deleted branch, plus the ETA)");
   {
     const root = new URL("../..", import.meta.url).pathname;
     let orig = "";
@@ -140,12 +140,24 @@ async function main() {
     const h1 = origBlock.indexOf("// Handle hack layer progression");
     check("PRECONDITION: the removed branch is the HTTP hack-start one",
       h0 > 0 && h1 > h0 && /activeHackSession\.set\(\{\s*active: true,\s*targetIp: result\.data\.targetIp,\s*currentLayer: 0/.test(origBlock.slice(h0, h1)));
-    const before = norm(origBlock.slice(0, h0) + origBlock.slice(h1));
+    // Second deliberate change (2026-12-22): the socket's `command:result`
+    // listener now calls this function instead of carrying its own copy, and
+    // the copy was the one that set the file challenge's ProcessBar ETA. The
+    // ETA moved here; pin that it is the ONLY other difference.
+    const FILE_LINE = "{ pid: ReservedPID.FILE_CHALLENGE, type: \"file_challenge\", description: `${data.fileAccessType} challenge`, progress: 0 },";
+    const FILE_LINE_ETA = FILE_LINE.replace("progress: 0 },", "progress: 0, eta: data.challenge?.timeLimit || 60 },");
+    const beforeRaw = norm(origBlock.slice(0, h0) + origBlock.slice(h1));
+    check("PRECONDITION: the original file-challenge line is there to change", beforeRaw.split(FILE_LINE).length === 2);
+    const before = beforeRaw.replace(FILE_LINE, FILE_LINE_ETA);
     const src = readFileSync(new URL("../../client/src/services/commandResult.ts", import.meta.url).pathname, "utf8");
-    const s0 = src.indexOf("// Handle challenge starts from HTTP results (connection/hack)");
+    // Anchored on the function, not on a comment: comments are stripped by
+    // `norm` anyway, and rewording one silently moved the anchor to -1.
+    const fn = src.indexOf("export function applyChallengeState(");
+    const s0 = src.indexOf("= stores;\n", fn) + "= stores;\n".length;
     const s1 = src.indexOf("\n}\n", s0);
+    check("PRECONDITION: applyChallengeState found", fn > 0 && s0 > fn && s1 > s0);
     const after = norm(src.slice(s0, s1));
-    check("identical after removing the five redundant dynamic imports and renaming result.data -> data",
+    check("identical after removing the five redundant dynamic imports, renaming result.data -> data, and adding the file-challenge ETA",
       a > 0 && before === after, before === after ? `${before.split("\n").length} lines` : "differs");
   }
 

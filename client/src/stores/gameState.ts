@@ -58,7 +58,6 @@ export const discoveryLevel = writable<number>(0);
 
 export const knownServers = writable<GameServer[]>([]);
 export const connectedServers = writable<string[]>([]);
-export const fileSystemCache = writable<Record<string, FileSystemNode[]>>({});
 
 // ==================== REAL-TIME DATA ====================
 
@@ -274,7 +273,6 @@ export async function logoutUser(): Promise<void> {
     playerProgress.set(null);
     knownServers.set([]);
     connectedServers.set([]);
-    fileSystemCache.set({});
 
     addSystemOutput(">>> DISCONNECTED <<<");
     addSystemOutput("Neural interface terminated");
@@ -369,242 +367,16 @@ playerState.subscribe((state) => {
 // disconnect`, neither of which is mounted, and nothing called them. Connecting
 // to a server is `connect <ip>` through the command path.
 
-// ==================== FILE SYSTEM ACTIONS ====================
+// FILE SYSTEM ACTIONS — deleted 2026-12-22. `loadServerFileSystem` had zero
+// callers and fetched `/api/files`, which is not a route; every helper below it
+// read the cache only it filled, so all of them returned empty. The terminal
+// prompt still reads `currentDirectory` (always null, so it shows "~").
 
-async function loadServerFileSystem(serverId: string): Promise<void> {
-  try {
-    const files = await apiClient.getFiles(serverId);
-
-    fileSystemCache.update((cache) => ({
-      ...cache,
-      [serverId]: files,
-    }));
-
-    // Set current directory to root/home
-    const rootDir = files.find((f) => f.type === "directory" && !f.parentId);
-    if (rootDir) {
-      currentDirectory.set(rootDir);
-    }
-  } catch (error) {
-    console.error("Error loading file system:", error);
-    addErrorOutput("Failed to load server file system");
-  }
-}
-
-export function getServerFiles(serverId: string): FileSystemNode[] {
-  const cache = get(fileSystemCache);
-  return cache[serverId] || [];
-}
-
-export function getCurrentServerFiles(): FileSystemNode[] {
-  const server = get(currentServer);
-  if (!server) return [];
-  return getServerFiles(server.id);
-}
-
-export function getCurrentDirectoryFiles(): FileSystemNode[] {
-  const server = get(currentServer);
-  const dir = get(currentDirectory);
-
-  if (!server || !dir) return [];
-
-  return getServerFiles(server.id).filter((f) => f.parentId === dir.id);
-}
-
-/**
- * Find a file or directory by name in the current directory
- */
-export function findInCurrentDirectory(
-  name: string,
-): FileSystemNode | undefined {
-  const dir = get(currentDirectory);
-  if (!dir) return undefined;
-
-  const files = getCurrentDirectoryFiles();
-  return files.find((f) => f.name === name);
-}
-
-/**
- * Get all files in current directory (excluding directories)
- */
-export function getCurrentFiles(): FileSystemNode[] {
-  return getCurrentDirectoryFiles().filter((f) => f.type === "file");
-}
-
-/**
- * Get all directories in current directory
- */
-export function getCurrentDirectories(): FileSystemNode[] {
-  return getCurrentDirectoryFiles().filter((f) => f.type === "directory");
-}
-
-/**
- * Build full path for current directory
- */
-export function getCurrentPath(): string {
-  const dir = get(currentDirectory);
-  const server = get(currentServer);
-
-  if (!dir || !server) return "/";
-
-  const files = getServerFiles(server.id);
-  return buildPath(files, dir);
-}
-
-function buildPath(files: FileSystemNode[], node: FileSystemNode): string {
-  if (!node.parentId) {
-    return node.name;
-  }
-
-  const parent = files.find((f) => f.id === node.parentId);
-  if (!parent) {
-    return node.name;
-  }
-
-  return `${buildPath(files, parent)}/${node.name}`;
-}
-
-export async function createFile(
-  name: string,
-  content: string = "",
-): Promise<boolean> {
-  const server = get(currentServer);
-  const directory = get(currentDirectory);
-
-  if (!server || !directory) {
-    addErrorOutput("No server or directory selected");
-    return false;
-  }
-
-  try {
-    const newFile = await apiClient.createFile(
-      server.id,
-      directory.id,
-      name,
-      content,
-    );
-
-    // Update cache
-    fileSystemCache.update((cache) => ({
-      ...cache,
-      [server.id]: [...(cache[server.id] || []), newFile],
-    }));
-
-    addSuccessOutput(`File '${name}' created successfully`);
-    return true;
-  } catch (error) {
-    addErrorOutput(
-      `Failed to create file '${name}': ${error instanceof Error ? error.message : "Unknown error"}`,
-    );
-    return false;
-  }
-}
-
-export async function createDirectory(name: string): Promise<boolean> {
-  const server = get(currentServer);
-  const directory = get(currentDirectory);
-
-  if (!server || !directory) {
-    addErrorOutput("No server or directory selected");
-    return false;
-  }
-
-  try {
-    const newDir = await apiClient.createDirectory(
-      server.id,
-      directory.id,
-      name,
-    );
-
-    // Update cache
-    fileSystemCache.update((cache) => ({
-      ...cache,
-      [server.id]: [...(cache[server.id] || []), newDir],
-    }));
-
-    addSuccessOutput(`Directory '${name}' created successfully`);
-    return true;
-  } catch (error) {
-    addErrorOutput(
-      `Failed to create directory '${name}': ${error instanceof Error ? error.message : "Unknown error"}`,
-    );
-    return false;
-  }
-}
-
-export function changeDirectory(targetDir: FileSystemNode): void {
-  if (targetDir.type !== "directory") {
-    addErrorOutput("Target is not a directory");
-    return;
-  }
-
-  currentDirectory.set(targetDir);
-  addOutput(`Changed directory to ${targetDir.name}`);
-}
-
-// ==================== MESSAGING ACTIONS ====================
-
-export async function sendMessage(
-  recipientId: string,
-  subject: string,
-  content: string,
-): Promise<boolean> {
-  try {
-    await apiClient.sendMessage(recipientId, subject, content);
-
-    // Also emit via socket for real-time delivery
-    socketService.emitSendMessage({ recipientId, subject, content });
-
-    addSuccessOutput("Message sent successfully");
-    return true;
-  } catch (error) {
-    addErrorOutput(
-      `Failed to send message: ${error instanceof Error ? error.message : "Unknown error"}`,
-    );
-    return false;
-  }
-}
-
-// ==================== HACKING ACTIONS ====================
-
-export async function attemptHack(
-  targetUserId: string,
-  targetServerId: string,
-  method: string,
-  tools: string[],
-): Promise<any> {
-  try {
-    addOutput(`Initiating hack attempt using ${method}...`);
-
-    const result = await apiClient.attemptHack(
-      targetUserId,
-      targetServerId,
-      method,
-      tools,
-    );
-
-    // Also emit via socket for real-time updates
-    socketService.emitHackAttempt({
-      targetUserId,
-      targetServerId,
-      method,
-      tools,
-    });
-
-    if (result.success) {
-      addSuccessOutput("Hack successful!");
-    } else {
-      addErrorOutput("Hack failed");
-    }
-
-    return result;
-  } catch (error) {
-    addErrorOutput(
-      `Hack attempt failed: ${error instanceof Error ? error.message : "Unknown error"}`,
-    );
-    return { success: false, detected: true };
-  }
-}
+// MESSAGING / HACKING ACTIONS — deleted 2026-12-22. `sendMessage` and
+// `attemptHack` had zero callers. `sendMessage` POSTed the message AND emitted
+// `message:send`, so had anything called it every message would have been
+// delivered twice; `attemptHack` POSTed to `/hack/attempt`, which is not a
+// route. Mail and chat send with the `mail`/`msg` commands; hacks are commands.
 
 // ==================== INITIALIZATION ====================
 

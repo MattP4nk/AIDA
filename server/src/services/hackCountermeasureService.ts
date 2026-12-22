@@ -15,7 +15,7 @@ import type { FactionService } from "./factionService";
 import type ForumService from "./forumService";
 import type MemoryService from "./memoryService";
 import type TraceService from "./traceService";
-import type { Server as SocketIOServer } from "socket.io";
+import type { GameIO } from "../sockets/types";
 import { EventEmitter } from "events";
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
@@ -249,7 +249,7 @@ export class HackCountermeasureService extends EventEmitter {
     await safeExecute({
       fn: async () => {
         const { getService } = await import("../di/container");
-        const io = getService<SocketIOServer>(SOCKET_IO);
+        const io = getService<GameIO>(SOCKET_IO);
 
         const messages: Record<string, string> = {
           warning: `[SECURITY] Suspicious activity detected on ${serverName}. Evidence: ${evidenceLevel}%`,
@@ -452,7 +452,7 @@ export class HackCountermeasureService extends EventEmitter {
       // Notify faction members via Socket.IO
       try {
         const { getService } = await import("../di/container");
-        const io = getService<SocketIOServer>(SOCKET_IO);
+        const io = getService<GameIO>(SOCKET_IO);
 
         // Get all faction members to notify
         const members = await db.client.factionMember.findMany({

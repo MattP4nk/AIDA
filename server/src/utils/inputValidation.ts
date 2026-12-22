@@ -5,8 +5,6 @@
 
 const COMMAND_REGEX = /^[a-zA-Z0-9\s_./,@:=+*#"'()!?~%^-]*$/;
 const MAX_COMMAND_LENGTH = 1000;
-const MAX_SUBJECT_LENGTH = 200;
-const MAX_CONTENT_LENGTH = 10000;
 
 export function validateCommandInput(
   command: string,
@@ -78,30 +76,4 @@ export function sanitizeSocketInput(text: string): string {
       .replace(/[\x00-\x08\x0B-\x0C\x0E-\x1F\x7F]/g, "")
       .trim()
   );
-}
-
-export function validateMessageInput(data: {
-  recipientId?: string | undefined;
-  subject?: string | undefined;
-  content?: string | undefined;
-}): { valid: boolean; reason?: string } {
-  const { recipientId, subject, content } = data;
-
-  if (!recipientId || !subject || !content) {
-    return { valid: false, reason: "recipientId, subject, and content are required" };
-  }
-
-  if (typeof recipientId !== "string" || recipientId.length < 1 || recipientId.length > 128) {
-    return { valid: false, reason: "Invalid recipientId format" };
-  }
-
-  if (typeof subject !== "string" || subject.length > MAX_SUBJECT_LENGTH) {
-    return { valid: false, reason: `Subject exceeds maximum length of ${MAX_SUBJECT_LENGTH}` };
-  }
-
-  if (typeof content !== "string" || content.length > MAX_CONTENT_LENGTH) {
-    return { valid: false, reason: `Content exceeds maximum length of ${MAX_CONTENT_LENGTH}` };
-  }
-
-  return { valid: true };
 }
