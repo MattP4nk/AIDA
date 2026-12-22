@@ -1,5 +1,10 @@
 
 import { config } from "../src/config/environment";
+import { PrismaClient } from "@prisma/client";
+// The server has no socket.io-client dependency; scripts borrow the client's.
+import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
+import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { runSocketCommand } from "./lib/socket-command";
 
 const BASE_URL = `http://localhost:${config.PORT}/api`;
 const TEST_USER = {
@@ -7,6 +12,20 @@ const TEST_USER = {
   password: "Password123!",
   email: `bench_${Math.floor(Math.random() * 10000)}@example.com`
 };
+
+/**
+ * Commands run over the socket (`command:execute`, answered by its ack) — the
+ * REST route this tool used was deleted 2026-12-22, and every POST to it had
+ * been refused for a missing CSRF token long before that.
+ */
+async function openSocket(token: string) {
+  const s = ioClient(`http://localhost:${config.PORT}`, { auth: { token }, transports: ["websocket"] });
+  await new Promise<void>((res, rej) => {
+    s.once("connect_error", rej);
+    s.once("connect", () => s.emit("authenticated", (a: any) => (a?.success ? res() : rej(new Error(JSON.stringify(a))))));
+  });
+  return s;
+}
 
 async function benchmark() {
   console.log("🚀 Starting Performance Benchmark...");
@@ -53,7 +72,9 @@ async function benchmark() {
     { name: "invalid", cmd: "invalid_command" }
   ];
 
+  const socket = await openSocket(token);
   const results: Record<string, number[]> = {};
+  let refused = 0;
   const ITERATIONS = 10;
 
   console.log(`\n⚡ Running ${ITERATIONS} iterations per command...`);
@@ -66,19 +87,20 @@ async function benchmark() {
       const start = performance.now();
       
       try {
-        const res = await fetch(`${BASE_URL}/command/execute`, {
-          method: "POST",
-          headers: { 
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${token}`
-          },
-          body: JSON.stringify({ command: cmd })
-        });
-        
-        await res.json();
+        const reply = await runSocketCommand(socket, cmd, { timeoutMs: 30_000 });
         const end = performance.now();
-        results[name].push(end - start);
-        process.stdout.write(".");
+        // A refusal is not a timing of the command: the first version of this
+        // port went over the limits after 20 commands and reported ~1ms for
+        // `scan` — it was timing "Rate limit exceeded".
+        if (/rate limit/i.test(reply.output.join("\n")) || reply.timedOut) {
+          refused++;
+          process.stdout.write("r");
+        } else {
+          results[name]!.push(end - start);
+          process.stdout.write(".");
+        }
+        // Pace under both limits (10/s processor, 20/10s socket), untimed.
+        await new Promise((r) => setTimeout(r, 600));
       } catch (e) {
         process.stdout.write("x");
         console.error(e);
@@ -88,6 +110,7 @@ async function benchmark() {
   }
 
   // 3. Report
+  if (refused) console.log(`\n⚠️  ${refused} command(s) were refused or unanswered and are NOT in the timings.`);
   console.log("\n📊 Benchmark Results (Latency in ms):");
   console.log("--------------------------------------------------");
   console.log("| Command |   Avg |   Min |   Max |   P95 |");
@@ -107,6 +130,11 @@ async function benchmark() {
     );
   }
   console.log("--------------------------------------------------");
+  socket.close();
 }
 
-benchmark();
+// The account it registered is deleted (fixture-users records the registration).
+const prisma = new PrismaClient();
+benchmark()
+  .catch((e) => { console.error(e); process.exitCode = 1; })
+  .finally(async () => { await deleteRegisteredUsers(prisma); await prisma.$disconnect(); });

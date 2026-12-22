@@ -17,6 +17,7 @@ import "reflect-metadata";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { replyText } from "./lib/socket-command";
 
 let _missionRepo: any = null;
 function missionRepo() {
@@ -99,11 +100,10 @@ async function main() {
 
   const inbox: string[] = [];
   socket.on("command:result", (r: any) => inbox.push(asText(r?.output)));
-  socket.on("command:error", (r: any) => inbox.push(`ERROR: ${r?.error}`));
 
   async function run(command: string, args: string[] = [], waitMs = 3000, quiet = false): Promise<string> {
     const before = inbox.length;
-    socket.emit("command:execute", { command, args, terminalCols: 100 });
+    socket.emit("command:execute", { command, args, terminalCols: 100 }, (r: any) => inbox.push(replyText(r)));
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
       if (inbox.length > before) {
@@ -240,7 +240,7 @@ async function main() {
   // stub and miss the grant entirely, so keep collecting until the banner
   // arrives or the process ETA has comfortably elapsed.
   const dlStart = inbox.length;
-  socket.emit("command:execute", { command: "download", args: ["/etc/.fw_maintenance.key"], terminalCols: 100 });
+  socket.emit("command:execute", { command: "download", args: ["/etc/.fw_maintenance.key"], terminalCols: 100 }, (r: any) => inbox.push(replyText(r)));
   const dlDeadline = Date.now() + 25000;
   while (Date.now() < dlDeadline) {
     const sofar = inbox.slice(dlStart).join("\n");

@@ -376,53 +376,6 @@ export const requireRole = (minimumRole: string) => {
   };
 };
 
-// Rate limiting per user (with timer-based cleanup to prevent memory leak)
-export const userRateLimit = (requestsPerMinute: number) => {
-  const userRequests = new Map<string, { count: number; resetTime: number }>();
-  const CLEANUP_INTERVAL = 5 * 60 * 1000; // Clean up every 5 minutes
-
-  // Timer-based cleanup — runs regardless of request activity
-  const cleanupTimer = setInterval(() => {
-    const now = Date.now();
-    for (const [key, entry] of userRequests) {
-      if (now > entry.resetTime) {
-        userRequests.delete(key);
-      }
-    }
-  }, CLEANUP_INTERVAL);
-  cleanupTimer.unref(); // Don't prevent process exit
-
-  return (req: Request, res: Response, next: NextFunction): void => {
-    const userId = req.user?.id;
-    if (!userId) {
-      return next(); // Skip rate limiting for unauthenticated requests
-    }
-
-    const now = Date.now();
-    const resetTime = now + 60 * 1000; // 1 minute from now
-    const userLimit = userRequests.get(userId);
-
-    if (!userLimit || now > userLimit.resetTime) {
-      // Reset or initialize
-      userRequests.set(userId, { count: 1, resetTime });
-      return next();
-    }
-
-    if (userLimit.count >= requestsPerMinute) {
-      res.status(429).json({
-        success: false,
-        error: "Rate limit exceeded",
-        retryAfter: Math.ceil((userLimit.resetTime - now) / 1000),
-        timestamp: new Date(),
-      });
-      return;
-    }
-
-    userLimit.count++;
-    next();
-  };
-};
-
 // Audit logging middleware
 export const auditLog = (action: string, resource: string) => {
   return async (

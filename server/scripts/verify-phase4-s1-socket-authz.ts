@@ -19,6 +19,7 @@ import "reflect-metadata";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { replyText } from "./lib/socket-command";
 
 const BASE = "http://localhost:3001";
 const prisma = new PrismaClient();
@@ -84,10 +85,9 @@ async function main() {
   socket.on("command:result", (r: any) =>
     inbox.push(Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? "")),
   );
-  socket.on("command:error", (r: any) => inbox.push(`ERROR: ${r?.error}`));
   async function run(command: string, args: string[] = []): Promise<string> {
     const before = inbox.length;
-    socket.emit("command:execute", { command, args, terminalCols: 100 });
+    socket.emit("command:execute", { command, args, terminalCols: 100 }, (r: any) => inbox.push(replyText(r)));
     const deadline = Date.now() + 8000;
     while (Date.now() < deadline) {
       if (inbox.length > before) { await sleep(400); break; }
@@ -115,8 +115,17 @@ async function main() {
   check("PRECONDITION: player has never connected to the target", prior === 0, `${prior} prior rows`);
 
   // ── THE EXPLOIT ─────────────────────────────────────────────────────────
+  // The `server:connect` socket event was DELETED 2026-12-22 (it duplicated
+  // the `connect` command and no client sent it). Emitting it is kept as a
+  // guard against its return without the gate; the live path is the command.
   socket.emit("server:connect", { serverId: target.id });
   await sleep(1500);
+  const viaCommand = await run("connect", [target.ipAddress]);
+  check(
+    "`connect <ip>` to the unauthorized, non-adjacent target is refused",
+    !/HANDSHAKE|SIGNAL TRACE|Connected to/i.test(viaCommand),
+    viaCommand.split("\n").find((l) => l.trim())?.slice(0, 70) ?? "(no reply)",
+  );
 
   const after = await dbServerId();
   check(

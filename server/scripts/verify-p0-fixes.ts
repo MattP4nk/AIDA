@@ -1,5 +1,6 @@
 import { io as ioClient } from "/home/mattp4nk/CODE/AIDA/AIDA/client/node_modules/socket.io-client/build/esm/index.js";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { replyText } from "./lib/socket-command";
 const BASE = "http://localhost:3001";
 const u = `p0${String(process.hrtime.bigint()).slice(-7)}`;
 (async () => {
@@ -19,8 +20,7 @@ const u = `p0${String(process.hrtime.bigint()).slice(-7)}`;
   await new Promise((res,rej)=>{ s.emit("authenticated",(a:any)=>res(a)); setTimeout(()=>rej(new Error("ack")),15000); });
   const inbox:string[] = [];
   s.on("command:result",(x:any)=>inbox.push(Array.isArray(x?.output)?x.output.join("\n"):String(x?.output??"")));
-  s.on("command:error",(x:any)=>inbox.push(`ERR: ${x?.error}`));
-  const run = async (c:string,a:string[]=[]) => { const n=inbox.length; s.emit("command:execute",{command:c,args:a,terminalCols:100});
+  const run = async (c:string,a:string[]=[]) => { const n=inbox.length; s.emit("command:execute",{command:c,args:a,terminalCols:100},(r:any)=>inbox.push(replyText(r)));
     const d=Date.now()+5000; while(Date.now()<d){ if(inbox.length>n){await new Promise(r=>setTimeout(r,300));break;} await new Promise(r=>setTimeout(r,100)); }
     return inbox.slice(n).join("\n"); };
   const rows: Array<[string,boolean,string]> = [];

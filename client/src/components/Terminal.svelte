@@ -1027,19 +1027,11 @@
     // ==================== NOTIFICATION SYSTEM ====================
 
     function playNotificationSound() {
-        // Optional: Play a beep sound for new messages
-        // You can add an audio element or use Web Audio API
-        try {
-            const beep = new Audio(
-                "data:audio/wav;base64,UklGRnoGAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQoGAACBhYqFbF1fdJivrJBhNjVgodDbq2EcBj+a2/LDciUFLIHO8tiJNwgZaLvt559NEAxQp+PwtmMcBjiR1/LMeSwFJHfH8N2QQAoUXrTp66hVFApGn+DyvmwhBTGH0fPTgjMGHm7A7+OZQQ0PV6vl8bFgHAU+kdvy0H0pBSh+zPLaizsIGGS56+mhUhELTKXh8bllHAU2jdXyz38qBSl+zPLaj",
-            );
-            beep.volume = 0.1;
-            beep.play().catch(() => {
-                // Ignore errors if audio can't play
-            });
-        } catch (e) {
-            // Silently fail if audio not supported
-        }
+        // Web Audio, through the sound service (which honours the sound
+        // setting). This used to build a `data:audio/wav` <Audio>, which the
+        // page's own CSP (default-src 'self', no media-src) blocks — and an
+        // empty .catch hid it, so the new-message beep never played.
+        sound.notification();
     }
 
     function handleNotificationClick() {

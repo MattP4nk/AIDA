@@ -22,6 +22,7 @@ import "reflect-metadata";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { replyText } from "./lib/socket-command";
 
 const BASE = "http://localhost:3001";
 const prisma = new PrismaClient();
@@ -133,18 +134,19 @@ async function main() {
     // completely unthrottled.
     let served = 0;
     let throttled = 0;
-    s2.socket.on("command:result", () => { served++; });
-    s2.socket.on("command:error", (r: any) => {
-      if (/rate limit/i.test(String(r?.error ?? ""))) throttled++;
+    // Every reply is the ack (2026-12-22), so each command is classified by
+    // its own reply.
+    const classify = (r: any) => {
+      if (/rate limit/i.test(replyText(r))) throttled++;
       else served++;
-    });
+    };
 
     // Spend the user's whole 20-per-10s command budget on socket 1.
-    for (let i = 0; i < 24; i++) s1.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 });
+    for (let i = 0; i < 24; i++) s1.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 }, () => {});
     await sleep(1500);
 
     served = 0; throttled = 0;
-    for (let i = 0; i < 5; i++) s2.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 });
+    for (let i = 0; i < 5; i++) s2.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 }, classify);
     await sleep(2500);
 
     check(
@@ -189,15 +191,11 @@ async function main() {
     // so socket.data.user still says "player"), the socket-close assertion
     // below would fail for a reason that has nothing to do with S3.
     const admOut: string[] = [];
-    adm.socket.on("command:result", (r: any) =>
-      admOut.push(Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? "")),
-    );
-    adm.socket.on("command:error", (r: any) => admOut.push(`ERR:${r?.error}`));
     adm.socket.emit("command:execute", {
       command: "admin",
       args: ["ban", victim.username, "review", "test"],
       terminalCols: 100,
-    });
+    }, (r: any) => admOut.push(r?.success === false ? `ERR:${replyText(r)}` : replyText(r)));
     await sleep(3000);
     const banOutput = admOut.join(" | ").slice(0, 160);
     check(

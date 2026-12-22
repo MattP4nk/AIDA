@@ -5,11 +5,21 @@ import { apiClient } from "./api";
 import { terminalTabsStore } from "./terminalTabs";
 import { sound } from "./sound";
 import { ReservedPID } from "../../../shared/types";
+import type { CommandReply } from "../../../shared/types";
 import { addReceipt } from "./readReceipts";
 
 // Socket connection configuration — override via VITE_SOCKET_URL env var
 const SOCKET_URL =
   (import.meta.env.VITE_SOCKET_URL as string) || "http://localhost:3001";
+
+/**
+ * How long a command may run before the terminal stops waiting for its reply.
+ * Generous on purpose: a command that calls the AI can queue for a slot and
+ * then take up to its 120s request timeout. (REST had no timeout at all.)
+ */
+const COMMAND_TIMEOUT_MS = 180_000;
+/** How long a command waits for the socket to (re)authenticate before giving up. */
+const COMMAND_AUTH_WAIT_MS = 15_000;
 
 // Connection state stores
 export const socketConnected = writable(false);
@@ -157,6 +167,13 @@ class SocketService {
   private userId: string | null = null; // Set during authentication
   /** Pending authentication retry, so a disconnect can cancel it. */
   private authRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * True once THIS socket's authentication was acknowledged. Commands wait for
+   * it: the server refuses every command with "No active session" until the
+   * authentication handler has created the game session.
+   */
+  private authenticated = false;
+  private authWaiters = new Set<() => void>();
 
   constructor() {
     this.connect();
@@ -174,6 +191,8 @@ class SocketService {
       console.warn("No auth token available for WebSocket connection");
       return;
     }
+
+    this.authenticated = false;
 
     // Clean up old socket to prevent listener leaks on reconnection
     if (this.socket) {
@@ -208,6 +227,7 @@ class SocketService {
   }
 
   public disconnect(): void {
+    this.authenticated = false;
     if (this.socket) {
       this.cancelAuthRetry();
       // Remove all listeners before disconnecting to prevent memory leaks
@@ -304,6 +324,7 @@ class SocketService {
         if (response?.success) {
           socketError.set(null);
           if (response.userId) this.setUserId(response.userId);
+          this.markAuthenticated();
           return;
         }
 
@@ -359,6 +380,7 @@ class SocketService {
 
     this.on("disconnect", (reason) => {
       socketConnected.set(false);
+      this.authenticated = false;
 
       // `connect` restarts authentication from attempt 0, so a surviving timer
       // would run a second chain alongside it.
@@ -434,13 +456,13 @@ class SocketService {
 
     this.on("message:received", (data: any) => {
       console.log("💬 New message received:", data);
+      // The notification comes from notificationService, which subscribes to
+      // `liveMessages` ("New Mail" / "New Chat Message", sender read from
+      // `senderUsername`). A second "New Message" notification was raised
+      // here too — reading `data.sender`, a field the payload does not have —
+      // so every message made two notifications, one "From undefined".
+      // Removed 2026-12-22.
       liveMessages.update((messages) => [data, ...messages.slice(0, 19)]); // Keep last 20 messages
-
-      // Show notification or update UI
-      this.showNotification(
-        "New Message",
-        `From ${data.sender}: ${data.subject}`,
-      );
     });
 
     this.on("message:new_mail", (data: any) => {
@@ -1266,15 +1288,77 @@ class SocketService {
     }, delay);
   }
 
+  // ==================== COMMANDS ====================
+
+  private markAuthenticated(): void {
+    this.authenticated = true;
+    for (const wake of this.authWaiters) wake();
+    this.authWaiters.clear();
+  }
+
+  /** Resolves true once the socket is connected and authenticated, false after `ms`. */
+  private waitForAuthentication(ms: number): Promise<boolean> {
+    if (this.authenticated && this.socket?.connected) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.authWaiters.delete(wake);
+        resolve(false);
+      }, ms);
+      this.authWaiters.add(wake);
+    });
+  }
+
+  /**
+   * Run a command — THE command path (REST's /api/command/execute is gone).
+   *
+   * The server answers through the acknowledgement, refusals included, so
+   * this settles exactly once: with the reply, or with an error saying why
+   * no reply can come (not connected, connection lost, no answer in time).
+   */
+  public async executeCommand(
+    command: string,
+    serverId?: string,
+    terminalCols?: number,
+  ): Promise<CommandReply> {
+    const ready = await this.waitForAuthentication(COMMAND_AUTH_WAIT_MS);
+    const socket = this.socket;
+    if (!ready || !socket?.connected) {
+      throw new Error("Not connected to the game server. Reconnecting; try again in a moment.");
+    }
+    return new Promise<CommandReply>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        socket.off("disconnect", onDisconnect);
+      };
+      const onDisconnect = () => {
+        cleanup();
+        reject(new Error("Connection lost while the command was running; its result was not received."));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error("The server did not answer in time."));
+      }, COMMAND_TIMEOUT_MS);
+      socket.once("disconnect", onDisconnect);
+      socket.emit(
+        "command:execute",
+        {
+          command,
+          ...(serverId ? { serverId } : {}),
+          ...(terminalCols ? { terminalCols } : {}),
+        },
+        (reply: CommandReply) => {
+          cleanup();
+          resolve(reply);
+        },
+      );
+    });
+  }
+
   // ==================== EMISSION METHODS ====================
-
-  public emitServerConnect(serverId: string): void {
-    this.socket?.emit("server:connect", { serverId });
-  }
-
-  public emitServerDisconnect(serverId: string): void {
-    this.socket?.emit("server:disconnect", { serverId });
-  }
 
   public emitSendMessage(data: {
     recipientId: string;
@@ -1437,10 +1521,6 @@ export const disconnectSocket = () => socketService.disconnect();
 export const reconnectSocket = () => socketService.reconnect();
 
 // Export emission utilities
-export const emitServerConnect = (serverId: string) =>
-  socketService.emitServerConnect(serverId);
-export const emitServerDisconnect = (serverId: string) =>
-  socketService.emitServerDisconnect(serverId);
 export const emitSendMessage = (data: {
   recipientId: string;
   subject: string;

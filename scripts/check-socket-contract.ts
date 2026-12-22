@@ -1,10 +1,18 @@
 /**
  * Socket event-name contract check (A3).
  *
- * Static analysis, not a test: every event the CLIENT subscribes to must be
- * emitted somewhere on the server, and every event the server sends to a client
- * must have a subscriber. A mismatch is a dead listener or a message into the
- * void — both silent at runtime, which is why they accumulated.
+ * Static analysis, not a test. All four directions must match, and all four
+ * FAIL the check:
+ *   - every event the client listens for is emitted on a server socket
+ *   - every event the server emits on a socket has a client listener
+ *   - every event the client sends has a server handler
+ *   - every server socket handler has a client sender
+ * A mismatch is a dead listener, a message into the void, or a server entry
+ * point no client uses — all silent at runtime, which is why they accumulated.
+ *
+ * The last two directions were "not fatal" notes until 2026-12-22. Triaging
+ * the last two notes (`command:error`, `server:connect_error`) found the
+ * client did not use the socket command path at all; commands moved onto it.
  *
  * THE CRITICAL DISTINCTION: the server has ~98 `.emit(` calls but most are
  * EventEmitter service events (`this.emit("hack:detected", …)`) consumed
@@ -57,6 +65,12 @@ const SERVICE_EMIT = /\bthis\.emit\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
  * guaranteed to misreport exactly the events that behave most like calls.
  */
 const ON_HANDLER = /\.(?:on|once)\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
+/**
+ * Server handlers registered on a SOCKET. `ON_HANDLER` also matches in-process
+ * EventEmitter listeners (`eventBus.on("hack:detected")`), which no client
+ * sends and must not be reported as unsent.
+ */
+const SOCKET_ON = /\bsocket\.(?:on|once)\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g;
 
 // NOTE: the character class allows HYPHENS. It originally did not, which made the
 // check silently blind to 12 real events — forum:new-post, story:key-fragment,
@@ -99,12 +113,16 @@ const clientFiles = walk(CLIENT_SRC, [".ts", ".svelte"]);
 const serverSocketEmits = collect(serverFiles, SOCKET_EMIT);
 const serverServiceEmits = collect(serverFiles, SERVICE_EMIT);
 const serverOn = collect(serverFiles, ON_HANDLER);
+const serverSocketOn = collect(serverFiles, SOCKET_ON);
 const clientOn = collect(clientFiles, ON_HANDLER);
 const clientEmits = collect(clientFiles, /\.emit\(\s*["'`]([a-z_]+:[a-zA-Z_-]+)["'`]/g);
 
 // Guard against a silently-broken regex turning every check into a vacuous pass.
 if (serverSocketEmits.length === 0) {
   throw new Error("matched 0 server socket emissions — the extraction is broken, not the code");
+}
+if (serverSocketOn.length === 0) {
+  throw new Error("matched 0 server socket handlers — the extraction is broken, not the code");
 }
 if (clientOn.length === 0) {
   throw new Error("matched 0 client listeners — the extraction is broken, not the code");
@@ -117,11 +135,7 @@ const clientListens = set(clientOn);
 const serverListens = set(serverOn);
 const clientSends = set(clientEmits);
 
-/**
- * Events the server sends over a socket that the client never handles.
- * Not necessarily a bug — some are consumed by an admin page or reserved — so
- * this is reported, and only the client-side direction fails the build.
- */
+/** Events the server sends over a socket that the client never handles. */
 const unheard = [...serverSocketEmitted].filter((e) => !clientListens.has(e)).sort();
 
 /**
@@ -142,6 +156,9 @@ const orphanListeners = allOrphans.filter((e) => !serviceOnly.has(e)).sort();
 
 /** Client → server messages the server never subscribes to: goes nowhere. */
 const orphanClientSends = [...clientSends].filter((e) => !serverListens.has(e)).sort();
+
+/** Server socket handlers no client sends to: an entry point nothing uses. */
+const unsent = [...set(serverSocketOn)].filter((e) => !clientSends.has(e)).sort();
 
 const where = (refs: Ref[], event: string) =>
   [...new Set(refs.filter((r) => r.event === event).map((r) => r.where))].slice(0, 2).join(", ");
@@ -185,9 +202,20 @@ if (orphanClientSends.length) {
   console.log("PASS  every client send has a server handler");
 }
 
+if (unsent.length) {
+  failed += unsent.length;
+  console.log(`\nFAIL  ${unsent.length} server socket handler(s) no client sends to:`);
+  for (const e of unsent) console.log(`        ${e.padEnd(34)} ${where(serverSocketOn, e)}`);
+} else {
+  console.log("PASS  every server socket handler has a client sender");
+}
+
 if (unheard.length) {
-  console.log(`\nnote: ${unheard.length} server socket event(s) with no client listener (not fatal):`);
+  failed += unheard.length;
+  console.log(`\nFAIL  ${unheard.length} server socket event(s) with no client listener:`);
   for (const e of unheard) console.log(`        ${e.padEnd(34)} ${where(serverSocketEmits, e)}`);
+} else {
+  console.log("PASS  every server socket event has a client listener");
 }
 
 console.log(`\n${failed === 0 ? "contract OK" : `${failed} contract violation(s)`}`);

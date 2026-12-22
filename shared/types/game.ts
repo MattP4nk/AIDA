@@ -50,6 +50,15 @@ export interface CommandResult {
   renderMode?: "instant" | "typewriter" | "cinematic";
 }
 
+/**
+ * The reply to `command:execute`, delivered as its acknowledgement: a
+ * CommandResult whose output is always lines and whose exit code is always set.
+ */
+export interface CommandReply extends CommandResult {
+  output: string[];
+  exitCode: number;
+}
+
 export interface ValidationResult {
   valid: boolean;
   error?: string;

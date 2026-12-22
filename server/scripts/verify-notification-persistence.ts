@@ -417,10 +417,13 @@ async function main() {
       // budget — rather than the shape of the implementation, because the
       // previous version of this check encoded the mechanism and went red the
       // moment the mechanism changed.
-      const authBlock = h.slice(
-        h.indexOf('socket.on("authenticated"'),
-        h.indexOf('socket.on("server:connect"'),
-      );
+      // Ends at the next handler registered after them. (It ended at
+      // `server:connect` until that handler was deleted, 2026-12-22 — when an
+      // end marker vanishes, indexOf's -1 silently slices to the end of the
+      // file, so both ends are asserted below.)
+      const authStart = h.indexOf('socket.on("authenticated"');
+      const authEnd = h.indexOf('socket.on("command:execute"');
+      const authBlock = authStart >= 0 && authEnd > authStart ? h.slice(authStart, authEnd) : "";
       check(
         "POSITIVE CONTROL: that slice really is the two auth handlers",
         /handleAuthentication/.test(authBlock) &&

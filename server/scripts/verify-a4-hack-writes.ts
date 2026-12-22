@@ -19,6 +19,7 @@ import { randomUUID } from "node:crypto";
 // The server has no socket.io-client dependency; harnesses borrow the client's.
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { runSocketCommand, runSocketCommandText, replyText } from "./lib/socket-command";
 
 const prisma = new PrismaClient();
 const BASE = "http://localhost:3001";
@@ -59,11 +60,7 @@ async function main() {
       s.once("connect_error", rej);
       s.once("connect", () => s.emit("authenticate:request", (a: any) => (a?.success ? res() : rej(new Error(JSON.stringify(a))))));
     });
-    const run = (command: string): Promise<string> => new Promise((res) => {
-      const t = setTimeout(() => res("<timeout>"), 8000);
-      s.once("command:result", (x: any) => { clearTimeout(t); res(Array.isArray(x?.output) ? x.output.join("\n") : String(x?.output ?? "")); });
-      s.emit("command:execute", { command, terminalId: "a4" });
-    });
+    const run = (command: string): Promise<string> => runSocketCommandText(s, command, { terminalId: "a4" });
     // A fresh session is on no server; crack.protected acts on the current one.
     const conn = await run("connect home");
     check("PRECONDITION: connected to the home server", !/not connected|error|denied/i.test(conn), conn.split("\n")[0]);
@@ -72,12 +69,8 @@ async function main() {
     await sleep(300);
     deltas.length = 0; // ignore anything from the login itself
 
-    const result: any = await new Promise((res) => {
-      const t = setTimeout(() => res({ output: "<timeout>" }), 8000);
-      s.once("command:result", (x) => { clearTimeout(t); res(x); });
-      s.emit("command:execute", { command: `crack.protected /home/${tag}/locked.dat`, terminalId: "a4" });
-    });
-    const out = Array.isArray(result?.output) ? result.output.join("\n") : String(result?.output ?? "");
+    const result = await runSocketCommand(s, `crack.protected /home/${tag}/locked.dat`, { terminalId: "a4" });
+    const out = replyText(result);
     check("the command succeeded", /Protection layer dissolved/.test(out), out.split("\n")[0]);
     for (let i = 0; i < 20 && !deltas.includes("inventory"); i++) await sleep(100);
 

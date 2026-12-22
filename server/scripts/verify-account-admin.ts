@@ -29,6 +29,7 @@ import { io as ioClient } from "../../client/node_modules/socket.io-client/build
 type Socket = ReturnType<typeof ioClient>;
 import { randomUUID } from "node:crypto";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { runSocketCommand, replyText } from "./lib/socket-command";
 
 const prisma = new PrismaClient();
 const BASE = "http://localhost:3001";
@@ -81,14 +82,8 @@ function connect(token: string): Promise<Socket> {
     });
   });
 }
-function runSocketCommand(s: Socket, command: string): Promise<any> {
-  return new Promise((resolve) => {
-    const t = setTimeout(() => resolve({ output: "<timeout>" }), 8000);
-    s.once("command:result", (r) => { clearTimeout(t); resolve(r); });
-    s.emit("command:execute", { command, terminalId: "acct-admin" });
-  });
-}
-const text = (r: any) => (Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? r?.error ?? ""));
+const runCommand = (s: Socket, command: string) => runSocketCommand(s, command, { terminalId: "acct-admin" });
+const text = replyText;
 
 async function main() {
   console.log("\n=== Moderator actions take effect immediately ===");
@@ -131,12 +126,12 @@ async function main() {
     console.log("\nAA-2 — a host-side revoke reaches a LIVE socket (socket.data.user.role)");
     {
       const s = await connect(sockTarget.token); sockets.push(s);
-      const before = await runSocketCommand(s, "admin status");
+      const before = await runCommand(s, "admin status");
       // POSITIVE: the real status panel, not merely "no ACCESS DENIED" — that
       // weaker form passed on "No active session".
       check("PRECONDITION: on the socket they are admin", /AIDA SYSTEM STATUS/.test(text(before)), text(before).split("\n")[0]);
       hostRevoke(sockTarget.username);
-      const after = await runSocketCommand(s, "admin status");
+      const after = await runCommand(s, "admin status");
       check("the SAME open socket is refused at once (was: admin until reconnect)", /ACCESS DENIED/.test(text(after)),
         text(after).split("\n")[0]);
       check("and stays connected — a demotion is not a kick", s.connected);
@@ -192,7 +187,7 @@ async function main() {
       // Commands need a game session, so the admin acts from a real socket —
       // as they would in the terminal.
       const adminSock = await connect(actor.token); sockets.push(adminSock);
-      const reset = await runSocketCommand(adminSock, `admin resetpw ${resetTarget.username}`);
+      const reset = await runCommand(adminSock, `admin resetpw ${resetTarget.username}`);
       check("the reset ran", /Temporary password/.test(text(reset)),
         text(reset).replace(/Temporary password: \S+/, "Temporary password: <redacted>").split("\n")[0]);
       for (let i = 0; i < 20 && !disconnected; i++) await sleep(100);

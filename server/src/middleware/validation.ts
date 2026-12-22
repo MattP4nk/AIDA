@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from "express";
-import { body, param, query, ValidationChain, validationResult } from "express-validator";
+import { body, ValidationChain, validationResult } from "express-validator";
 
 /**
  * Validation Middleware
@@ -68,56 +68,6 @@ export const validatePassword = (): ValidationChain =>
     .withMessage("Password must contain uppercase, lowercase, and number");
 
 /**
- * Command validation rules
- */
-export const validateCommand = (): ValidationChain =>
-  body("command")
-    .trim()
-    .notEmpty()
-    .withMessage("Command cannot be empty")
-    .isLength({ max: 1000 })
-    .withMessage("Command too long (max 1000 characters)")
-    .matches(/^[a-zA-Z0-9\s_./,@:=+*#"'()!?~%^-]*$/)
-    .withMessage("Command contains invalid characters");
-
-/**
- * Server ID validation rules
- */
-export const validateServerId = (location: "body" | "param" | "query" = "body"): ValidationChain => {
-  const validator = location === "body" ? body("serverId") :
-                    location === "param" ? param("serverId") :
-                    query("serverId");
-
-  return validator
-    .optional()
-    .isString()
-    .withMessage("Server ID must be a string")
-    .trim()
-    .isLength({ min: 1, max: 100 })
-    .withMessage("Server ID invalid length")
-    .matches(/^[a-zA-Z0-9_-]+$/)
-    .withMessage("Server ID contains invalid characters");
-};
-
-/**
- * IP address validation rules
- */
-export const validateIpAddress = (): ValidationChain =>
-  body("ipAddress")
-    .optional()
-    .trim()
-    .matches(/^(\d{1,3}\.){3}\d{1,3}$/)
-    .withMessage("Invalid IP address format")
-    .custom((value) => {
-      const parts = value.split(".");
-      return parts.every((part: string) => {
-        const num = parseInt(part, 10);
-        return num >= 0 && num <= 255;
-      });
-    })
-    .withMessage("IP address octets must be 0-255");
-
-/**
  * Message content validation
  */
 export const validateMessageContent = (): ValidationChain =>
@@ -128,64 +78,6 @@ export const validateMessageContent = (): ValidationChain =>
     .isLength({ max: 5000 })
     .withMessage("Message too long (max 5000 characters)")
     .escape(); // Sanitize to prevent XSS
-
-/**
- * File path validation
- */
-export const validateFilePath = (): ValidationChain =>
-  body("path")
-    .trim()
-    .notEmpty()
-    .withMessage("File path cannot be empty")
-    .isLength({ max: 500 })
-    .withMessage("File path too long")
-    .matches(/^[a-zA-Z0-9/._-]+$/)
-    .withMessage("File path contains invalid characters")
-    .custom((value) => {
-      // Prevent directory traversal
-      return !value.includes("..") && !value.includes("//");
-    })
-    .withMessage("File path contains directory traversal");
-
-/**
- * Numeric ID validation
- */
-export const validateId = (fieldName: string = "id"): ValidationChain =>
-  param(fieldName)
-    .trim()
-    .notEmpty()
-    .withMessage(`${fieldName} is required`)
-    .isLength({ min: 1, max: 100 })
-    .withMessage(`${fieldName} invalid length`)
-    .matches(/^[a-zA-Z0-9_-]+$/)
-    .withMessage(`${fieldName} contains invalid characters`);
-
-/**
- * Pagination validation
- */
-export const validatePagination = (): ValidationChain[] => [
-  query("page")
-    .optional()
-    .isInt({ min: 1, max: 10000 })
-    .withMessage("Page must be between 1 and 10000")
-    .toInt(),
-  query("limit")
-    .optional()
-    .isInt({ min: 1, max: 100 })
-    .withMessage("Limit must be between 1 and 100")
-    .toInt(),
-];
-
-/**
- * Sanitize search query
- */
-export const validateSearchQuery = (): ValidationChain =>
-  query("q")
-    .optional()
-    .trim()
-    .isLength({ max: 200 })
-    .withMessage("Search query too long")
-    .escape();
 
 // ==================== SPECIFIC ROUTE VALIDATORS ====================
 
@@ -209,59 +101,6 @@ export const validateLogin = (): ValidationChain[] => [
   body("password")
     .notEmpty()
     .withMessage("Password is required"),
-];
-
-/**
- * Command execution validation
- */
-export const validateCommandExecution = (): ValidationChain[] => [
-  validateCommand(),
-  validateServerId("body"),
-];
-
-/**
- * Hack command validation
- */
-export const validateHackCommand = (): ValidationChain[] => [
-  body("targetIp")
-    .trim()
-    .notEmpty()
-    .withMessage("Target IP is required")
-    .matches(/^(\d{1,3}\.){3}\d{1,3}$/)
-    .withMessage("Invalid target IP format"),
-  body("method")
-    .optional()
-    .isIn(["bruteforce", "exploit", "social", "backdoor", "sql", "phishing", "rootkit"])
-    .withMessage("Invalid hack method"),
-  body("tools")
-    .optional()
-    .isArray()
-    .withMessage("Tools must be an array"),
-  body("tools.*")
-    .optional()
-    .isString()
-    .trim()
-    .isLength({ max: 50 })
-    .withMessage("Tool name too long"),
-];
-
-/**
- * File upload validation
- */
-export const validateFileUpload = (): ValidationChain[] => [
-  body("filename")
-    .trim()
-    .notEmpty()
-    .withMessage("Filename is required")
-    .isLength({ max: 255 })
-    .withMessage("Filename too long")
-    .matches(/^[a-zA-Z0-9._-]+$/)
-    .withMessage("Filename contains invalid characters"),
-  body("content")
-    .notEmpty()
-    .withMessage("File content is required")
-    .isLength({ max: 1048576 }) // 1MB
-    .withMessage("File content too large (max 1MB)"),
 ];
 
 // ==================== SANITIZATION MIDDLEWARE ====================

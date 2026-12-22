@@ -163,8 +163,10 @@ export async function setupRoutes(app: Application): Promise<void> {
     app.use("/admin", (await import("express")).static(adminPanelPath));
   }
 
-  // Command execution route — THE MAIN INTERFACE
-  app.use("/api/command", (await import("../routes/command")).default);
+  // Command execution is NOT a route: it is the socket event
+  // `command:execute` (sockets/handlers.ts). POST /api/command/execute was
+  // deleted 2026-12-22 — it capped typing at the global /api limit and
+  // dropped soundEvent/renderMode/suggestedCommand from every result.
 
   // Command list endpoint — for client command palette
   app.get("/api/commands", async (_req, res) => {

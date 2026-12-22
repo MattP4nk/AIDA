@@ -33,6 +33,7 @@ import { deleteFixtureUsers } from "./lib/delete-fixture-user";
 import "reflect-metadata";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
+import { runSocketCommand, replyText } from "./lib/socket-command";
 
 const BASE = "http://localhost:3001";
 const prisma = new PrismaClient();
@@ -78,15 +79,8 @@ const authenticate = (s: any) =>
 
 /** Run a command and return its output text. */
 function run(socket: any, command: string, args: string[] = []): Promise<string> {
-  return new Promise((resolve) => {
-    const onResult = (r: any) => { cleanup(); resolve(Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? "")); };
-    const onError = (r: any) => { cleanup(); resolve(`ERR:${r?.error}`); };
-    const cleanup = () => { socket.off("command:result", onResult); socket.off("command:error", onError); };
-    socket.on("command:result", onResult);
-    socket.on("command:error", onError);
-    socket.emit("command:execute", { command, args, terminalCols: 100 });
-    setTimeout(() => { cleanup(); resolve("TIMEOUT"); }, 10000);
-  });
+  return runSocketCommand(socket, command, { args, terminalCols: 100, timeoutMs: 10000 })
+    .then((r) => (r.timedOut ? "TIMEOUT" : r.success === false ? `ERR:${replyText(r)}` : replyText(r)));
 }
 
 async function main() {
@@ -106,7 +100,7 @@ async function main() {
     const s1 = await open(acct.token);
     opened.push(s1);
     await authenticate(s1);
-    await new Promise<void>((r) => { s1.emit("server:connect", { serverId: home.id }); setTimeout(r, 2500); });
+    await run(s1, "connect", ["home"]);
 
     // OBSERVABLE, verified in source rather than assumed.
     //
@@ -134,7 +128,8 @@ async function main() {
 
       await run(s1, "disconnect");
       await sleep(1000);
-      await new Promise<void>((r) => { s1.emit("server:connect", { serverId: home.id }); setTimeout(r, 3000); });
+      await run(s1, "connect", ["home"]);
+      await sleep(500);
 
       check(
         "POSITIVE CONTROL: the connecting socket receives the room broadcast",
@@ -183,7 +178,8 @@ async function main() {
 
       const seen: any[] = [];
       b.on("server:user_connected", (d: any) => seen.push(d));
-      await new Promise<void>((r) => { b.emit("server:connect", { serverId: homeB.id }); setTimeout(r, 3000); });
+      await run(b, "connect", ["home"]);
+      await sleep(500);
 
       check(
         "the surviving socket joins the server room after the rebind",

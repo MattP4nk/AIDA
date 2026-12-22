@@ -13,6 +13,7 @@ import "reflect-metadata";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { replyText } from "./lib/socket-command";
 
 const BASE = "http://localhost:3001";
 const prisma = new PrismaClient();
@@ -98,11 +99,10 @@ async function main() {
 
   const inbox: string[] = [];
   socket.on("command:result", (r: any) => inbox.push(asText(r?.output)));
-  socket.on("command:error", (r: any) => inbox.push(`ERROR: ${r?.error}`));
 
   async function run(cmd: string, args: string[] = [], waitMs = 4000, quiet = false): Promise<string> {
     const before = inbox.length;
-    socket.emit("command:execute", { command: cmd, args, terminalCols: 100 });
+    socket.emit("command:execute", { command: cmd, args, terminalCols: 100 }, (r: any) => inbox.push(r?.success === false ? `ERROR: ${replyText(r)}` : replyText(r)));
     const deadline = Date.now() + waitMs;
     while (Date.now() < deadline) {
       if (inbox.length > before) {

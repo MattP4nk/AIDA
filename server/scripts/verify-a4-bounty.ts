@@ -33,6 +33,7 @@ import { randomUUID } from "node:crypto";
 // The server has no socket.io-client dependency; harnesses borrow the client's.
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { runSocketCommandText } from "./lib/socket-command";
 
 const prisma = new PrismaClient();
 const BASE = "http://localhost:3001";
@@ -107,11 +108,7 @@ async function main() {
         s.once("connect_error", rej);
         s.once("connect", () => s.emit("authenticate:request", (a: any) => (a?.success ? res() : rej(new Error(JSON.stringify(a))))));
       });
-      const run = (command: string): Promise<string> => new Promise((res) => {
-        const t = setTimeout(() => res("<timeout>"), 8000);
-        s.once("command:result", (x: any) => { clearTimeout(t); res(Array.isArray(x?.output) ? x.output.join("\n") : String(x?.output ?? x?.error ?? "")); });
-        s.emit("command:execute", { command, terminalId: "a4b" });
-      });
+      const run = (command: string): Promise<string> => runSocketCommandText(s, command, { terminalId: "a4b" });
       const list = await run("bounties");
       check("PRECONDITION: `bounties` shows the 16-char id", list.includes(shown), list.includes(shown) ? shown : list.split("\n")[0]);
       const claim = await run(`bounty claim ${shown}`);

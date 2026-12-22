@@ -371,16 +371,6 @@ class ApiClient {
     return response.data;
   }
 
-  async connectToServer(serverId: string): Promise<any> {
-    const response = await this.post(`/servers/${serverId}/connect`);
-    return response.data;
-  }
-
-  async disconnectFromServer(serverId: string): Promise<any> {
-    const response = await this.post(`/servers/${serverId}/disconnect`);
-    return response.data;
-  }
-
   // ==================== FILE SYSTEM METHODS ====================
 
   async getFiles(serverId: string, directoryId?: string): Promise<any[]> {
@@ -632,17 +622,6 @@ class ApiClient {
       severity,
     });
     return response.data;
-  }
-
-  // ==================== COMMAND EXECUTION ====================
-
-  async executeCommand(command: string, serverId?: string, terminalCols?: number): Promise<any> {
-    const response = await this.post("/command/execute", {
-      command,
-      ...(serverId ? { serverId } : {}),
-      ...(terminalCols ? { terminalCols } : {}),
-    });
-    return response;
   }
 
   // ==================== HEALTH CHECK ====================

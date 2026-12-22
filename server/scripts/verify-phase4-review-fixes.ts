@@ -26,6 +26,7 @@ import { freeIp } from "./lib/free-ip";
 import jwt from "jsonwebtoken";
 import { config } from "../src/config/environment";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { runSocketCommand, replyText } from "./lib/socket-command";
 
 const BASE = "http://localhost:3001";
 const prisma = new PrismaClient();
@@ -85,21 +86,8 @@ async function authenticate(socket: any) {
 
 /** Run one command and return its text output (or the error). */
 function runCommand(socket: any, command: string, args: string[] = []): Promise<string> {
-  return new Promise((resolve) => {
-    const onResult = (r: any) => {
-      cleanup();
-      resolve(Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? ""));
-    };
-    const onError = (r: any) => { cleanup(); resolve(`ERR:${r?.error}`); };
-    const cleanup = () => {
-      socket.off("command:result", onResult);
-      socket.off("command:error", onError);
-    };
-    socket.on("command:result", onResult);
-    socket.on("command:error", onError);
-    socket.emit("command:execute", { command, args, terminalCols: 100 });
-    setTimeout(() => { cleanup(); resolve("TIMEOUT"); }, 8000);
-  });
+  return runSocketCommand(socket, command, { args, terminalCols: 100 })
+    .then((r) => (r.timedOut ? "TIMEOUT" : r.success === false ? `ERR:${replyText(r)}` : replyText(r)));
 }
 
 async function main() {
@@ -129,10 +117,9 @@ async function main() {
     if (!home?.homeServerId) throw new Error("no home server for the test user");
 
     // Put the player somewhere via the authorized path: their own home server.
-    await new Promise<void>((r) => {
-      s.socket.emit("server:connect", { serverId: home.homeServerId });
-      setTimeout(r, 2500);
-    });
+    // (The socket `server:connect` event this used was deleted 2026-12-22;
+    // `connect` is the command players use, and it is the path under test.)
+    await runCommand(s.socket, "connect", ["home"]);
 
     // Move off the default directory so a reset is unmistakable.
     await runCommand(s.socket, "cd", ["/etc"]);
@@ -149,16 +136,12 @@ async function main() {
     // player level no fresh account has.
     const target = await prisma.gameServer.create({
       data: { name: `r1_refused_${Date.now().toString(36)}`, ipAddress: await freeIp(prisma), type: "corporate", encryptionLevel: 100 },
-      select: { id: true, name: true },
+      select: { id: true, name: true, ipAddress: true },
     });
 
-    let refusal: any = null;
-    s.socket.on("server:connect_error", (d: any) => { refusal = d; });
+    let refusal = "";
     try {
-      await new Promise<void>((r) => {
-        s.socket.emit("server:connect", { serverId: target.id });
-        setTimeout(r, 2500);
-      });
+      refusal = await runCommand(s.socket, "connect", [target.ipAddress]);
     } finally {
       await prisma.gameServer.deleteMany({ where: { id: target.id } })
         .catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${(e as Error).message}`); });
@@ -166,8 +149,8 @@ async function main() {
 
     check(
       "the unauthorized connect is refused and the client is TOLD",
-      refusal !== null,
-      refusal ? `error=${refusal.error}` : "no server:connect_error received",
+      refusal.startsWith("ERR:"),
+      refusal.slice(0, 80).replace(/\n/g, " ") || "no reply"
     );
 
     const after = await runCommand(s.socket, "pwd");
@@ -235,7 +218,7 @@ async function main() {
 
     // Spend the whole 20-per-10s command budget.
     for (let i = 0; i < 24; i++) {
-      s1.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 });
+      s1.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 }, () => {});
     }
     await sleep(1500);
 
@@ -250,13 +233,13 @@ async function main() {
 
     let served = 0;
     let throttled = 0;
-    s2.socket.on("command:result", () => { served++; });
-    s2.socket.on("command:error", (r: any) => {
-      if (/rate limit/i.test(String(r?.error ?? ""))) throttled++;
-      else served++;
-    });
+    // Every reply is the ack, so a throttled command and a served one are
+    // told apart by the reply itself.
     for (let i = 0; i < 5; i++) {
-      s2.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 });
+      s2.socket.emit("command:execute", { command: "whoami", args: [], terminalCols: 80 }, (r: any) => {
+        if (/rate limit/i.test(replyText(r))) throttled++;
+        else served++;
+      });
     }
     await sleep(2500);
 

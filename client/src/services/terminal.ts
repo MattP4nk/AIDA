@@ -5,12 +5,15 @@
  * on the backend. The server is the console, the client is a dumb terminal.
  *
  * Architecture: Terminal-First
- * - All commands go through POST /api/command/execute
+ * - All commands go over the socket (`command:execute`, answered through its
+ *   acknowledgement — see SocketService.executeCommand). The REST route
+ *   POST /api/command/execute was deleted 2026-12-22.
  * - No client-side command logic or handlers
  * - Server returns formatted output ready for display
  */
 
 import { apiClient } from "./api";
+import { socketService } from "./socket";
 import type { CommandResult } from "../../../shared/types";
 
 // ==================== TYPES ====================
@@ -74,15 +77,13 @@ export class TerminalService {
         request.terminalCols = terminalCols;
       }
 
-      // Execute command via API
-      const response = await apiClient.executeCommand(
+      const response = await socketService.executeCommand(
         request.command,
         request.serverId,
         request.terminalCols,
       );
 
-      // The response is the CommandResult directly (not wrapped in ApiResponse)
-      // But timestamp comes as string over JSON, so we need to handle it
+      // The timestamp arrives as a string (JSON over the wire), so rebuild it.
       const rawResult = response as unknown as any;
 
       // Normalize output to array for consistent handling

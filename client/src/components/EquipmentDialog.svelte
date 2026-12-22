@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from "svelte";
-    import { apiClient } from "../services/api";
+    import { terminalService } from "../services/terminal";
 
     export let visible = false;
     export let onClose: () => void;
@@ -99,7 +99,7 @@
     async function loadInventory() {
         try {
             loading = true;
-            const response = await apiClient.executeCommand("scripts");
+            const response = await terminalService.executeCommand("scripts");
 
             if (response.success && response.data) {
                 inventory = response.data.inventory || [];
@@ -114,7 +114,7 @@
 
     async function loadEquipment() {
         try {
-            const response = await apiClient.executeCommand("equipment");
+            const response = await terminalService.executeCommand("equipment");
 
             if (response.success && response.data) {
                 equipment = response.data.equipment || {};
@@ -135,7 +135,7 @@
 
     async function equipItem(item: InventoryItem) {
         try {
-            const response = await apiClient.executeCommand(
+            const response = await terminalService.executeCommand(
                 `equip ${item.itemId}`,
             );
 
@@ -144,7 +144,7 @@
                 await loadEquipment();
                 await loadInventory();
             } else {
-                showMessage(response.output || "Failed to equip item", "error");
+                showMessage(outputText(response.output) || "Failed to equip item", "error");
             }
         } catch (error) {
             console.error("Failed to equip item:", error);
@@ -154,13 +154,13 @@
 
     async function unequipSlot(slot: string) {
         try {
-            const response = await apiClient.executeCommand(`unequip ${slot}`);
+            const response = await terminalService.executeCommand(`unequip ${slot}`);
 
             if (response.success) {
                 showMessage(`Unequipped ${slot}`, "success");
                 await loadEquipment();
             } else {
-                showMessage(response.output || "Failed to unequip", "error");
+                showMessage(outputText(response.output) || "Failed to unequip", "error");
             }
         } catch (error) {
             console.error("Failed to unequip:", error);
@@ -170,15 +170,15 @@
 
     async function useItem(item: InventoryItem) {
         try {
-            const response = await apiClient.executeCommand(
+            const response = await terminalService.executeCommand(
                 `use ${item.itemId}`,
             );
 
             if (response.success) {
-                showMessage(response.output || "Item used", "success");
+                showMessage(outputText(response.output) || "Item used", "success");
                 await loadInventory();
             } else {
-                showMessage(response.output || "Failed to use item", "error");
+                showMessage(outputText(response.output) || "Failed to use item", "error");
             }
         } catch (error) {
             console.error("Failed to use item:", error);
@@ -202,6 +202,11 @@
         return ["TOOL", "SOFTWARE", "EXPLOIT", "DEFENSE", "UPGRADE"].includes(
             item.category,
         );
+    }
+
+    /** A command's output as one message (it arrives as lines). */
+    function outputText(output: string | string[]): string {
+        return Array.isArray(output) ? output.join("\n") : output;
     }
 
     function showMessage(msg: string, type: "success" | "error" | "info") {

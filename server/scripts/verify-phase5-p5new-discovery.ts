@@ -29,6 +29,7 @@ import { deleteRegisteredUsers } from "./lib/fixture-users";
 import "reflect-metadata";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
+import { replyText } from "./lib/socket-command";
 
 const BASE = "http://localhost:3001";
 const prisma = new PrismaClient();
@@ -122,16 +123,14 @@ async function main() {
   const results: string[] = [];
   const errors: string[] = [];
   socket.on("server:discovered", (d: any) => discovered.push(d));
-  socket.on("command:result", (r: any) =>
-    results.push(Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? "")),
-  );
-  socket.on("command:error", (r: any) => errors.push(String(r?.error ?? "")));
-
+  // The reply is the ack; a refusal (success: false) is the old `command:error`.
+  // Output a background process pushes LATER still arrives as `command:result`.
+  socket.on("command:result", (r: any) => results.push(replyText(r)));
   socket.emit("command:execute", {
     command: "scan",
     args: [prefix],
     terminalCols: 100,
-  });
+  }, (r: any) => (r?.success === false ? errors : results).push(replyText(r)));
 
   // The sweep spawns a background process with an ETA, so the event arrives
   // well after the command is acknowledged.
@@ -258,11 +257,8 @@ async function main() {
     const disc2: any[] = [];
     const out2: string[] = [];
     s2.on("server:discovered", (d: any) => disc2.push(d));
-    s2.on("command:result", (r: any) =>
-      out2.push(Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? "")),
-    );
-
-    s2.emit("command:execute", { command: "scan", args: [], terminalCols: 100 });
+    s2.on("command:result", (r: any) => out2.push(replyText(r))); // later pushes
+    s2.emit("command:execute", { command: "scan", args: [], terminalCols: 100 }, (r: any) => out2.push(replyText(r)));
 
     for (let i = 0; i < 60 && disc2.length === 0; i++) await sleep(1000);
 

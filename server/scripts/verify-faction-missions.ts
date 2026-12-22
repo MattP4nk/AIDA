@@ -29,6 +29,7 @@ import { randomUUID } from "node:crypto";
 // The server has no socket.io-client dependency; harnesses borrow the client's.
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { runSocketCommandText } from "./lib/socket-command";
 
 const prisma = new PrismaClient();
 const BASE = "http://localhost:3001";
@@ -92,11 +93,7 @@ async function main() {
       sock.once("connect_error", rej);
       sock.once("connect", () => sock.emit("authenticate:request", (x: any) => (x?.success ? res() : rej(new Error(JSON.stringify(x))))));
     });
-    const run = (command: string): Promise<string> => new Promise((res) => {
-      const t = setTimeout(() => res("<timeout>"), 8000);
-      sock.once("command:result", (x: any) => { clearTimeout(t); res(Array.isArray(x?.output) ? x.output.join("\n") : String(x?.output ?? x?.error ?? "")); });
-      sock.emit("command:execute", { command, terminalId: "fm" });
-    });
+    const run = (command: string): Promise<string> => runSocketCommandText(sock, command, { terminalId: "fm" });
     const list = await run("faction missions");
     const shown = open.id.substring(0, 16);
     check("PRECONDITION: the listing shows the 16-char prefix and the right command",

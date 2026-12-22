@@ -3820,12 +3820,48 @@ Write them per-refactor, immediately before touching the code:
         emitter, which mislabelled `process:failed` as fixed. It is emitted on the service bus and
         **never bridged to a socket**: emitted and orphaned at the same time, the subtlest shape on
         the list. Both now have positive controls.
-      - [ ] **Still open:** applying the maps as `Socket<…>` generics on both sides, and the 50
-        orphaned event names (10 dead client listeners — several near-misses like `hack:attempted`
-        for the real `hack:attempt` — 37 server emits with no listener, 2 client emits with no
-        server listener, 1 server listener with no client emitter). Each orphan is a per-event
-        behaviour decision (wire up or delete), which is why it is not a mechanical sweep. Also
-        inherited from A2: the `Notification` severity-vs-source taxonomy and `MissionObjective`'s
+      - [x] **COMMANDS MOVED ONTO THE SOCKET (2026-12-22, maintainer's call).** Triaging the
+        checker's last two "not fatal" notes (`command:error`, `server:connect_error`) found the
+        client never used either socket path: commands went over REST, and `emitServerConnect` had
+        zero callers. Comparing the two paths found REST was the broken one —
+        - it capped typing at the global `/api` limiter (100 / 15 min / IP by default) plus
+          `userRateLimit(30)`/min;
+        - it validated every command twice (route + `executeCommand`), spending two slots of the
+          10/s limiter;
+        - it rebuilt the result from six fields, dropping `soundEvent`, `renderMode` and
+          `suggestedCommand` — set by five modules, read by `Terminal.svelte:807-832`, never
+          delivered.
+        Now: `command:execute` is the only command path, and the reply (refusals included) is the
+        **acknowledgement** — no reply event, no `command:error`. Ack-less sends spend budget and
+        are dropped. The socket handler gained the `serverId` check REST had. Deleted:
+        `routes/command.ts`, `server:connect`/`server:disconnect` (+ `server:connect_error`), the
+        client's dead senders and `api.ts` `executeCommand`/`connectToServer`/`disconnectFromServer`,
+        the orphaned `userRateLimit`, and 9 express validators with zero callers. Client:
+        `SocketService.executeCommand` waits for socket auth (the server refuses commands with no
+        session), 180s reply timeout, rejects on disconnect. `CommandReply` in `shared/types/game.ts`.
+        `check-socket-contract.ts` now FAILS all four directions (was: two "not fatal"); against
+        HEAD's tree it goes red on exactly the three old names. It cannot see a sender with zero
+        callers (`server:connect` passed for that reason) — static name matching, not a call graph.
+        **`verify-socket-commands.ts`** runs all 126 registered commands over a real socket, then
+        the 2 hidden until AIDA discovery (unlocked), then the 23 skill-gated for a fresh player
+        (skills maxed) — 19 checks, negative-controlled (a REST-style six-field reply turns SC-1,
+        SC-2 and the server-id check red). 18 harnesses ported to acks via
+        `scripts/lib/socket-command.ts`; their old `once("command:result")` helpers could take an
+        async push for their reply.
+        **Found in the browser check (same day):** (1) every incoming message raised TWO
+        notifications — notificationService's correct "New Mail"/"New Chat Message" (it subscribes
+        to `liveMessages`) and a second "New Message" from socket.ts reading `data.sender`, a field
+        the payload does not have ("From undefined"). The duplicate is deleted. Typed events would
+        have caught the field. (2) The new-message beep never played: Terminal.svelte built a
+        `data:audio/wav` `<Audio>`, which the page's own CSP blocks (no `media-src`), and an empty
+        `.catch` hid it. Now `sound.notification()` (Web Audio).
+        **Noticed, not fixed:** `commandProcessor.logCommandExecution` writes `command.serverId`
+        into `AuditLog.ipAddress` — the processor never receives the caller's IP. The socket has it
+        (`socket.handshake.address`), so the fix is threading it through `executeCommand`.
+      - [ ] **Still open:** applying the maps as `Socket<…>` generics on both sides
+        (`ClientToServerEvents` is also incomplete — no `terminal:list`/`terminal:close`/
+        `message:send`/`hack:attempt`). The orphaned names are all resolved (the checker is 4×PASS).
+        Inherited from A2: the `Notification` severity-vs-source taxonomy and `MissionObjective`'s
         `progress`/`required` vs `current` (a wire-format change).
 
 - [~] **A2 — PARTLY DONE 2026-09-24, and the premise was wrong.**
@@ -3861,7 +3897,7 @@ Write them per-refactor, immediately before touching the code:
       - [ ] **Still open:** `EventSubscription` (near-identical — shared has `id`+`isActive`, local
         has `createdAt`) and `MissionObjective` (shared `progress`/`required` vs local `current` —
         a genuine divergence that is serialized to clients, so it belongs with A3).
-- [~] **A4** Decompose `CommandContext`: per-module interfaces instead of 26 services + raw
+- [x] **A4 — DONE (reads 2026-10-07, services half 2026-10-08; header flipped 2026-12-22).** Decompose `CommandContext`: per-module interfaces instead of 26 services + raw
       Prisma handed to every command. Remove `db.client` from `CommandContext` and migrate the
       **170 direct Prisma calls** in command modules onto services.
       **2026-10-07: the Prisma half is DONE** — writes (below) and reads (below); `db` is gone from
@@ -4142,7 +4178,8 @@ Write them per-refactor, immediately before touching the code:
           remain; no faction mission existed) — nothing irreplaceable, but it was my error.
           Measured after the fix: a golden run and a full suite leave servers and missions
           unchanged; the only growth is directories planting creates once per world server.
-      - **OPEN QUESTIONS (need the maintainer):**
+      - **~~OPEN QUESTIONS~~ — ALL DECIDED 2026-10-08 and IMPLEMENTED by 2026-10-09** (see
+        "DECIDED 2026-10-08" and BATCH 1–3 above). Kept as the record of what was asked:
         1. **Endgame lockout.** 9 fragments exist, 9 are required, nothing restores a bricked one:
            the first failed `fragment.crack` makes the endgame unreachable for everyone.
         2. **Bounty decoys are dead code.** Completion counts `isDecoy` stolen files, but stolen
@@ -4194,7 +4231,7 @@ Write them per-refactor, immediately before touching the code:
         `verify-event-subscriptions.ts` ES-10 asserted the tap gate by regex on networkCommands'
         source; with the rule moved it is now tested BEHAVIOURALLY against the service (ownership,
         no-link, DiscoveredLink — each negative-controlled), call sites kept as labelled structural.
-      - **OPEN Q7: which rule reveals the fragment commands?** The commands and `help <category>`
+      - **Q7 (DECIDED + DONE, batch 1 — one rule, `hasFragmentAccess`): which rule reveals the fragment commands?** The commands and `help <category>`
         use "has AIDA intel or a fragment discovery"; the full command listing in `help` hides them
         until `discoveryLevel >= 3`. Two rules for one question — pick one.
 - [x] **END-OF-PHASE /code-review — 2026-10-08, range `e62ef89..HEAD`** (everything since the last
@@ -4273,7 +4310,7 @@ Write them per-refactor, immediately before touching the code:
         `verify-a4-display-ids.ts` (end to end over a socket; ambiguity tested on the helper with
         stubs — through the DB it needs two cuids sharing 8+ chars, which consecutive fixtures
         often do not, so it mostly skipped). Each fix negative-controlled.
-      - **OPEN Q8: `faction missions` lists missions nobody can accept.** It shows global `Mission`
+      - **Q8 (DECIDED + DONE, batch 2 — accept claims it): `faction missions` lists missions nobody can accept.** It shows global `Mission`
         rows (`factionId`, `status: available`) and says "Use 'mission accept <id>'" — with the LAST
         4 chars of the id, while the accept resolver matches PREFIXES. But the id format is the
         smaller problem: `acceptMission` requires a `PlayerMission` offer, and the only code that
@@ -4292,7 +4329,7 @@ Write them per-refactor, immediately before touching the code:
         it bites the first time the merge is run against a live DB. Next action: move those rows in
         the merge (contacts with the forumMember clash pattern), and add a harness that merges a
         fixture duplicate holding one row of each.
-- [~] **A5 — PARTLY DONE 2026-09-24. The cycle is now MEASURABLE, and it is 14, not 48.**
+- [x] **A5 — DONE 2026-10-07 (14 → 0 modules in cycles; header flipped 2026-12-22). The cycle was MEASURABLE, and it was 14, not 48.**
       - **The headline number was folklore.** "48-module cycle / closes 36 cycles" came from an
         analysis nothing in the repo could reproduce — no madge, no dpdm, no eslint rule.
         `scripts/verify-phase7-a5-cycles.ts` now parses every static **value** import in

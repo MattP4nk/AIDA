@@ -19,6 +19,7 @@ import type PlayerPresenceService from "../services/playerPresenceService";
 import type MessageService from "../services/messageService";
 import type ForumService from "../services/forumService";
 import { validateCommandInput, validateCommandArgs, sanitizeSocketInput, validateMessageInput } from "../utils/inputValidation";
+import type { CommandReply } from "../../../shared/types";
 
 /**
  * Socket handler context — resolved once from DI, shared across all connections.
@@ -421,26 +422,34 @@ export function setupSocketHandlers(io: SocketIOServer): void {
       handleAuthentication(socket, io, services, cb);
     });
 
-    // ── Game events ──────────────────────────────────────────────
-    socket.on("server:connect", (data) => {
-      if (!generalRateLimit()) return;
-      handleServerConnect(socket, services, data);
-    });
-    socket.on("server:disconnect", (data) => {
-      if (!generalRateLimit()) return;
-      handleServerDisconnect(socket, services, data);
-    });
+    // `server:connect` / `server:disconnect` DELETED 2026-12-22. They
+    // duplicated the `connect` / `disconnect` commands (both reach
+    // `connectPlayerToServer`), the client's only senders had zero callers,
+    // and the refusal they emitted (`server:connect_error`) had no listener.
 
-    // ── Command execution (unified with REST validation) ─────────
-    socket.on("command:execute", (data) => {
-      if (!commandRateLimit()) {
-        socket.emit("command:error", {
-          success: false,
-          error: "Rate limit exceeded. Slow down.",
-        });
+    // ── Command execution — THE command path (2026-12-22) ────────
+    //
+    // Every player command arrives here. It used to go over REST
+    // (POST /api/command/execute), which put typing under the global /api
+    // limiter (100 per 15 min per IP by default), validated each command
+    // twice, and rebuilt the result from six fields — dropping `soundEvent`,
+    // `renderMode` and `suggestedCommand`, which modules set and the terminal
+    // reads. The route is deleted; this is the only way in.
+    //
+    // The reply is the ACKNOWLEDGEMENT, success or refusal alike, so a caller
+    // always gets exactly one answer for its command. There is no reply
+    // event: a client that sends no ack has nowhere to be told anything.
+    socket.on("command:execute", (data, ack) => {
+      // Spend the budget FIRST: a send without an ack is still traffic, and
+      // must not be a free way to flood the handler (or this log).
+      const allowed = commandRateLimit();
+      if (typeof ack !== "function") {
+        logger.debug({ socketId: socket.id }, "command:execute without an acknowledgement — dropped");
         return;
       }
-      handleCommandExecute(socket, services, data);
+      const reply = ack as (r: CommandReply) => void;
+      if (!allowed) return reply(commandRefusal("Rate limit exceeded. Slow down."));
+      void handleCommandExecute(socket, services, data, reply);
     });
 
     // ── Messaging ────────────────────────────────────────────────
@@ -799,139 +808,79 @@ async function handleAuthentication(
   }
 }
 
-async function handleServerConnect(
-  socket: Socket,
-  { gameStateManager, progressService }: SocketServices,
-  data: { serverId: string },
-): Promise<void> {
-  const userId = getUserId(socket);
-  if (!userId) return;
-
-  // S1: the gate lives in `connectPlayerToServer`, and it now also records
-  // presence — on its success path only, so a refused player is never
-  // registered. This handler used to call `playerJoinedServer` itself after
-  // the gate, which became a SECOND registration once the call moved inside;
-  // removed 2026-10-07. Reading the boolean still matters: it decides the
-  // error the socket is told.
-  const connected = await gameStateManager.connectPlayerToServer(
-    userId,
-    data.serverId,
-  );
-  if (!connected) {
-    socket.emit("server:connect_error", {
-      success: false,
-      serverId: data.serverId,
-      error: "Connection refused.",
-    });
-    return;
-  }
-
-  progressService.saveOnEvent(userId, "server_connected");
+/** A refusal in the reply shape: the terminal prints `output` like any result. */
+function commandRefusal(message: string): CommandReply {
+  return { success: false, output: [message], exitCode: 1, error: message, timestamp: new Date() };
 }
 
-async function handleServerDisconnect(
-  socket: Socket,
-  { gameStateManager }: SocketServices,
-  _data: unknown,
-): Promise<void> {
-  const userId = getUserId(socket);
-  if (!userId) return;
-
-  // disconnectPlayerFromServer clears presence itself; a second
-  // playerLeftServer here duplicated it (removed 2026-10-07).
-  await gameStateManager.disconnectPlayerFromServer(userId);
-}
+/** Server ids are cuids or `home_…`-style slugs; the REST route enforced this, so keep it. */
+const SERVER_ID = /^[a-zA-Z0-9_-]{1,100}$/;
 
 /**
- * Command execution via socket — NOW uses the same parse → validate → execute
- * pipeline as the REST route, fixing the validation bypass.
+ * Command execution: parse → validate → execute, answered through `reply`.
+ *
+ * Takes the raw command string (`command`) and, for older callers, an
+ * optional pre-split `args` array; both are length-, character- and
+ * control-character-checked here.
  */
 async function handleCommandExecute(
   socket: Socket,
   { commandProcessor }: SocketServices,
-  data: {
-    command: string;
-    args?: string[];
-    serverId?: string;
-    terminalId?: string;
-    terminalCols?: number;
-  },
+  data: unknown,
+  reply: (r: CommandReply) => void,
 ): Promise<void> {
-  const userId = getUserId(socket, "command:error");
-  if (!userId) return;
+  const userId = getUserId(socket);
+  if (!userId) return reply(commandRefusal("Not authenticated"));
 
   try {
-    const { command, args, serverId, terminalId, terminalCols } = data;
+    const { command, args, serverId, terminalId, terminalCols } =
+      (data && typeof data === "object" ? data : {}) as Record<string, unknown>;
 
-    // Validate command input (same rules as HTTP middleware)
+    // Validate command input (same rules as the former HTTP middleware)
     const sanitizedCommand = typeof command === "string" ? sanitizeSocketInput(command) : "";
     const validation = validateCommandInput(sanitizedCommand);
-    if (!validation.valid) {
-      socket.emit("command:error", {
-        success: false,
-        error: validation.reason || "Invalid command format",
-      });
-      return;
-    }
+    if (!validation.valid) return reply(commandRefusal(validation.reason || "Invalid command format"));
 
-    // Validate and sanitize args.
     // The socket path takes `args` pre-split, bypassing the length and
-    // character checks the HTTP path applies to the whole command string.
+    // character checks applied to the whole command string — check them too.
     const argsValidation = validateCommandArgs(args);
-    if (!argsValidation.valid) {
-      socket.emit("command:error", {
-        success: false,
-        error: argsValidation.reason || "Invalid arguments",
-      });
-      return;
-    }
+    if (!argsValidation.valid) return reply(commandRefusal(argsValidation.reason || "Invalid arguments"));
     const sanitizedArgs = Array.isArray(args)
       ? args.filter((a): a is string => typeof a === "string").map(sanitizeSocketInput)
       : [];
 
-    // Build full command string
+    if (serverId !== undefined && (typeof serverId !== "string" || !SERVER_ID.test(serverId))) {
+      return reply(commandRefusal("Invalid server id"));
+    }
+    const cols = Number(terminalCols);
+    const width = Number.isFinite(cols) && cols > 0 ? Math.min(Math.floor(cols), 1000) : undefined;
+    const terminal = typeof terminalId === "string" && terminalId.length <= 100 ? terminalId : undefined;
+
     const commandString =
       sanitizedArgs.length > 0 ? `${sanitizedCommand} ${sanitizedArgs.join(" ")}` : sanitizedCommand;
 
-    // Parse
-    const parsed = commandProcessor.parseCommand(
-      userId,
-      commandString,
-      serverId,
-    );
-    if (!parsed.isValid) {
-      socket.emit("command:result", {
-        success: false,
-        output: parsed.error || "Invalid command",
-        timestamp: new Date(),
-      });
-      return;
-    }
+    const parsed = commandProcessor.parseCommand(userId, commandString, serverId);
+    if (!parsed.isValid) return reply(commandRefusal(parsed.error || "Invalid command"));
 
-    // Execute (executeCommand already calls validateCommand internally)
+    // executeCommand validates (session, rate limit, requirements) itself —
+    // the REST route validated a second time, spending two rate-limit slots.
     const result = await commandProcessor.executeCommand(
       userId,
       parsed,
       serverId,
-      terminalId,
-      terminalCols ? Number(terminalCols) : undefined,
+      terminal,
+      width,
       socket.data.user?.role,
     );
 
-    // Send result
-    socket.emit("command:result", result);
-
-    // `command:executed` DELETED 2026-10-07. Its stated job — multi-device
-    // sync — could never happen: no client listens for it, and no client
-    // reaches this handler at all, because commands go over REST
-    // (`api.ts` POSTs /command/execute) whose HTTP response IS the result.
-    // The enclosing handler stays: 16 harness call sites drive it.
+    reply({
+      ...result,
+      output: Array.isArray(result.output) ? result.output : String(result.output ?? "").split("\n"),
+      exitCode: result.exitCode ?? (result.success ? 0 : 1),
+    });
   } catch (error) {
     logger.error({ err: error }, "Command execution error");
-    socket.emit("command:error", {
-      success: false,
-      error: error instanceof Error ? error.message : "Command failed",
-    });
+    reply(commandRefusal(error instanceof Error ? error.message : "Command failed"));
   }
 }
 

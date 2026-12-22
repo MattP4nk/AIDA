@@ -7,6 +7,7 @@
 import { io as ioClient } from "/home/mattp4nk/CODE/AIDA/AIDA/client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { replyText } from "./lib/socket-command";
 const BASE = "http://localhost:3001";
 const prisma = new PrismaClient();
 const u = `v2r${String(process.hrtime.bigint()).slice(-7)}`;
@@ -34,8 +35,7 @@ const rows: Array<[string, boolean, string]> = [];
   }
   const out:string[] = [];
   s.on("command:result",(x:any)=>out.push(Array.isArray(x?.output)?x.output.join("\n"):String(x?.output??"")));
-  s.on("command:error",(x:any)=>out.push(`ERR: ${x?.error}`));
-  const run = async (c:string,a:string[]=[],ms=6000) => { const n=out.length; s.emit("command:execute",{command:c,args:a,terminalCols:100});
+  const run = async (c:string,a:string[]=[],ms=6000) => { const n=out.length; s.emit("command:execute",{command:c,args:a,terminalCols:100},(r:any)=>out.push(replyText(r)));
     const d=Date.now()+ms; while(Date.now()<d){ if(out.length>n){await new Promise(r=>setTimeout(r,400));break;} await new Promise(r=>setTimeout(r,100)); }
     return out.slice(n).join("\n"); };
   const wait = (ms:number) => new Promise(r=>setTimeout(r,ms));

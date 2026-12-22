@@ -1,6 +1,6 @@
 <script lang="ts">
     import { onMount } from "svelte";
-    import { apiClient } from "../services/api";
+    import { terminalService } from "../services/terminal";
     import {
         playerCredits as storeCredits,
         playerLevel as storeLevel,
@@ -76,7 +76,7 @@
     async function loadShopData() {
         try {
             loading = true;
-            const response = await apiClient.executeCommand("shop");
+            const response = await terminalService.executeCommand("shop");
 
             if (response.success && response.data) {
                 items = response.data.items || [];
@@ -141,7 +141,7 @@
         }
 
         try {
-            const response = await apiClient.executeCommand(
+            const response = await terminalService.executeCommand(
                 `buy ${selectedItem.id} ${purchaseQuantity}`
             );
 
@@ -156,12 +156,17 @@
                 // resync, which is a better recovery than a blind re-poll.
                 selectedItem = null;
             } else {
-                showMessage(response.output || "Purchase failed", "error");
+                showMessage(outputText(response.output) || "Purchase failed", "error");
             }
         } catch (error) {
             console.error("Purchase failed:", error);
             showMessage("Purchase failed", "error");
         }
+    }
+
+    /** A command's output as one message (it arrives as lines). */
+    function outputText(output: string | string[]): string {
+        return Array.isArray(output) ? output.join("\n") : output;
     }
 
     function showMessage(msg: string, type: "success" | "error" | "info") {

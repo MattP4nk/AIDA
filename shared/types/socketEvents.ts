@@ -14,7 +14,7 @@
  *   - 37 server emits with no client listener
  *   - 2 client emits with no server listener (`join:room`, `leave:room`)
  *   - 1 server listener with no client emitter (`command:execute` — commands
- *     go over REST)
+ *     went over REST then; since 2026-12-22 they go over this event)
  *
  * WHAT THIS FILE IS FOR. It is deliberately a *description of what exists*,
  * not an aspiration. Adding an event here does not create it; the value is
@@ -28,6 +28,8 @@
  * `scripts/verify-phase7-a3-socket-contract.ts` guards the contract meanwhile.
  */
 
+import type { CommandReply } from "./game";
+
 /** Sent by the server, listened for by the client. */
 export interface ServerToClientEvents {
   // ── command ────────────────────────────────────────────────────────────
@@ -35,9 +37,10 @@ export interface ServerToClientEvents {
    * NOTE the payload type: `output` is `string | string[]`.
    *
    * That union is the U5 hazard. The client's `addOutputLine(id, text: string)`
-   * takes a string, and the REST path normalises arrays at
-   * `Terminal.svelte:881` — but the socket path has no such layer, so an
-   * emitter sending an array put one straight into a string field.
+   * takes a string. A command's own reply (the `command:execute` ack) is
+   * normalised to `string[]` by the server, but this event is now only for
+   * PUSHES, which have no such layer — so an emitter sending an array put one
+   * straight into a string field.
    * `hackCommands.ts` did exactly that. Emitters must join before sending.
    */
   "command:result": (data: {
@@ -200,6 +203,18 @@ export interface ClientToServerEvents {
    */
   "state:request": () => void;
 
+  /**
+   * Run a command — the ONLY command path (POST /api/command/execute was
+   * deleted 2026-12-22). The reply, refusals included, is the acknowledgement;
+   * without one the server drops the command, since it has nowhere to answer.
+   * `args` is optional and pre-split; the client sends the whole line as
+   * `command`.
+   */
+  "command:execute": (
+    data: { command: string; args?: string[]; serverId?: string; terminalId?: string; terminalCols?: number },
+    ack: (reply: CommandReply) => void,
+  ) => void;
+
   "terminal:create": (data: { terminalId?: string; label?: string }) => void;
   "terminal:switch": (data: { terminalId?: string }) => void;
   "typing:start": (data: Record<string, unknown>) => void;
@@ -247,6 +262,8 @@ export const KNOWN_ORPHANED_EVENTS = {
   // only place that can tell whether a player is entitled to a room. A client
   // asking to join one by name would have been the bug, not the feature.
   clientEmitsWithoutListener: [],
-  /** Server listens; no client emits — commands go over REST. */
-  serverListenersWithoutEmitter: ["command:execute"],
+  /** Server listens; no client emits. EMPTY as of 2026-12-22: commands moved
+   *  onto `command:execute`, and `server:connect` / `server:disconnect` (whose
+   *  only client senders had zero callers) were deleted. */
+  serverListenersWithoutEmitter: [],
 } as const;
