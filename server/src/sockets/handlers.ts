@@ -617,10 +617,10 @@ async function handleAuthentication(
     socket.join(`player:${userId}`);
 
     // Forum rooms. `forum:new-post` / `forum:new-reply` are emitted to
-    // `forum:<forumId>` and NOTHING HAS EVER JOINED THAT ROOM — the audit's
-    // subtlest find, because a name-comparison audit scores those events
-    // healthy: the server emits them and the client listens for them. An event
-    // is only wired if the listener is in the room it is sent to.
+    // `forum:<forumId>`, and until this join NOTHING joined that room — the
+    // audit's subtlest find, because a name-comparison audit scores those
+    // events healthy: the server emits them and the client listens for them.
+    // An event is only wired if the listener is in the room it is sent to.
     try {
       // The rule lives in forumService, not here. This used to query
       // `forumMember` directly and join every row — including memberships that

@@ -3,7 +3,23 @@
  * Extracted from middleware/validation.ts to be callable from socket handlers.
  */
 
-const COMMAND_REGEX = /^[a-zA-Z0-9\s_./,@:=+*#"'()!?~%^-]*$/;
+/**
+ * The command NAME's alphabet (`hack`, `crack.storm`, `connect.abort`).
+ *
+ * This regex was applied to the WHOLE command line, so free text in `msg` /
+ * `mail` / `forum post` — accents, `¿`, emoji, `;`, `&`, `[`, `<`, a backslash —
+ * was refused with "Command contains invalid characters" (end-of-Phase-7
+ * review, 2026-12-22: "¿Dónde está el archivo?" could not be sent). Nothing
+ * runs a shell: the parser passes metacharacters through as literal
+ * arguments (commandProcessor.parseCommand, SHELL_DESIGN.md §11), database
+ * access is parameterised, and the client escapes output before `{@html}`.
+ * So the name is allowlisted, and the rest is bounded by length and control
+ * characters — as validateCommandArgs already does for the socket's args.
+ */
+const COMMAND_NAME_REGEX = /^[a-zA-Z0-9_.:?!-]+$/;
+/** Control characters other than tab, newline and carriage return. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
 const MAX_COMMAND_LENGTH = 1000;
 
 export function validateCommandInput(
@@ -23,7 +39,8 @@ export function validateCommandInput(
     return { valid: false, reason: `Command exceeds maximum length of ${MAX_COMMAND_LENGTH}` };
   }
 
-  if (!COMMAND_REGEX.test(trimmed)) {
+  const name = trimmed.split(/\s+/, 1)[0]!;
+  if (!COMMAND_NAME_REGEX.test(name) || CONTROL_CHARS.test(trimmed)) {
     return { valid: false, reason: "Command contains invalid characters" };
   }
 

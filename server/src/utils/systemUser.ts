@@ -17,7 +17,10 @@ export { SYSTEM_USERNAME };
 export async function getSystemUserId(): Promise<string> {
   const user = await prisma.user.upsert({
     where: { username: SYSTEM_USERNAME },
-    update: {},
+    // Not `{}`: a world seeded before 2026-12-22 holds SYSTEM as an ACTIVE
+    // `player` (the old create), which player listings then returned. Every
+    // resolution corrects it (end-of-Phase-7 review).
+    update: { role: "npc", isActive: false },
     create: systemUserCreateData(),
     select: { id: true },
   });

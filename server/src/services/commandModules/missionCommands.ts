@@ -16,6 +16,25 @@ import {
   render,
 } from "./asciiBox";
 import { getObjectiveHint } from "../missionObjectiveTypes";
+
+/**
+ * Where THIS player's file objective lives — `<ip>:<path>`, or null.
+ *
+ * Mission targets are shared between players (bc5bb8c), so when two players'
+ * targets land on one server the second planted file gets a suffix
+ * (`.classified_intel-k3f9.dat` beside `.classified_intel.dat`). Objectives
+ * match on `metadata.fileId`, and no mission view showed the path, so a player
+ * would take the obvious file, get no credit, and wipe the other player's
+ * target for good (end-of-Phase-7 review, 2026-12-22). Each player now sees
+ * their own file.
+ */
+export function objectiveLocation(obj: { metadata?: unknown }): string | null {
+  const meta = (obj.metadata ?? {}) as Record<string, unknown>;
+  const path = typeof meta.filePath === "string" ? meta.filePath : null;
+  if (!path) return null;
+  const ip = typeof meta.serverIp === "string" ? meta.serverIp : null;
+  return ip ? `${ip}:${path}` : path;
+}
 import { factions as factionsSvc, missionGenerator as missionGeneratorSvc, missions as missionsSvc, storyMissions } from "./deps";
 
 export class MissionCommandsModule implements CommandModule {
@@ -469,6 +488,8 @@ export class MissionCommandsModule implements CommandModule {
 
         // Hint for incomplete objectives
         if (!done) {
+          const where = objectiveLocation(obj);
+          if (where) lines.push(boxRow(`     File: ${where}`.substring(0, W - 4), W));
           const hint = getObjectiveHint(obj.type || "");
           if (hint && hint.length < W - 8) {
             lines.push(boxRow(`     Hint: ${hint.substring(0, W - 14)}`, W));
@@ -583,6 +604,8 @@ export class MissionCommandsModule implements CommandModule {
           lines.push(
             boxRow(` [ ] ${obj.description || obj.type} ${target}`, W),
           );
+          const where = objectiveLocation(obj);
+          if (where) lines.push(boxRow(`     File: ${where}`.substring(0, W - 4), W));
           const hint = getObjectiveHint(obj.type || "");
           if (hint) {
             lines.push(boxRow(`     > ${hint.substring(0, W - 10)}`, W));
@@ -707,6 +730,10 @@ export class MissionCommandsModule implements CommandModule {
             W - 8,
           );
           lines.push(boxRow(` ${marker} ${desc}`, W));
+          if (!done) {
+            const where = objectiveLocation(obj);
+            if (where) lines.push(boxRow(`     File: ${where}`.substring(0, W - 4), W));
+          }
 
           if (!done && typeof obj.target === "number" && obj.target > 0) {
             const current = obj.current ?? 0;

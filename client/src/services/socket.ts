@@ -223,6 +223,7 @@ class SocketService {
     // Clean up old socket to prevent listener leaks on reconnection
     if (this.socket) {
       this.cancelAuthRetry();
+      this.failPendingCommands();
       this.socket.removeAllListeners();
       this.socket.disconnect();
       this.socket = null;
@@ -256,6 +257,7 @@ class SocketService {
     this.authenticated = false;
     if (this.socket) {
       this.cancelAuthRetry();
+      this.failPendingCommands();
       // Remove all listeners before disconnecting to prevent memory leaks
       this.removeAllListeners();
       this.socket.disconnect();
@@ -296,6 +298,24 @@ class SocketService {
     // the call is widened HERE, once; every caller is checked by the signature.
     (this.socket.on as (e: string, h: ListenedEvents[Ev]) => void).call(this.socket, event, handler);
     this.registeredEvents.push(event);
+  }
+
+  /**
+   * Commands awaiting their acknowledgement, each with a way to fail it.
+   *
+   * A command fails fast on a dropped connection through its own
+   * `once("disconnect")` — but a DELIBERATE teardown (`disconnect()` on
+   * logout, `connect()`/`reconnect()`) removes every listener first, that one
+   * included, so the command hung until COMMAND_TIMEOUT_MS (3 minutes) with the
+   * terminal stuck executing (end-of-Phase-7 review, 2026-12-22). Teardown
+   * fails them here instead.
+   */
+  private pendingCommands = new Set<(reason: string) => void>();
+
+  private failPendingCommands(): void {
+    const fails = [...this.pendingCommands];
+    this.pendingCommands.clear();
+    for (const fail of fails) fail("The connection was closed while the command was running; its result was not received.");
   }
 
   /** Remove all tracked event listeners to prevent memory leaks. */
@@ -1275,9 +1295,14 @@ class SocketService {
       throw new Error("Not connected to the game server. Reconnecting; try again in a moment.");
     }
     return new Promise<CommandReply>((resolve, reject) => {
+      const fail = (reason: string) => {
+        cleanup();
+        reject(new Error(reason));
+      };
       const cleanup = () => {
         clearTimeout(timer);
         socket.off("disconnect", onDisconnect);
+        this.pendingCommands.delete(fail);
       };
       const onDisconnect = () => {
         cleanup();
@@ -1288,6 +1313,7 @@ class SocketService {
         reject(new Error("The server did not answer in time."));
       }, COMMAND_TIMEOUT_MS);
       socket.once("disconnect", onDisconnect);
+      this.pendingCommands.add(fail);
       socket.emit(
         "command:execute",
         {
@@ -1395,8 +1421,12 @@ class SocketService {
    * map says so), so the second branch could never be taken.
    */
   private surfaceWorldEvent(data: Parameters<ServerToClientEvents["game:event:public"]>[0]): void {
-    const message = data.description;
-    if (!message) return;
+    // A title alone is still an announcement: epochSchedulerService sends
+    // `description: payload.description || ""`, and returning on an empty
+    // description silently dropped titled events that the old `notification`
+    // path showed as "<title> / Server notification" (end-of-Phase-7 review).
+    if (!data.title && !data.description) return;
+    const message = data.description || "Server notification";
     void this.showNotification(
       data.title || "World Event",
       message,

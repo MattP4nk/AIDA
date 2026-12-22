@@ -47,13 +47,15 @@ const DIALOG_COMMANDS: Record<string, DialogRoute> = {
  * three-line exit.
  */
 /**
- * Commands that SEND something when given arguments. Since v1.0 every one of
- * these opened the chat dialog with `{ command }`, which the dialog never
- * read — so `msg bob hello` typed in the terminal was silently dropped
- * (found 2026-12-22). With arguments they now run on the server like any
- * other command.
+ * Dialog commands that run on the SERVER when given arguments. Since v1.0
+ * every one of these opened its dialog bare, and no dialog read what was
+ * typed — so `msg bob hello`, `mail bob "subj" body`, `mail decrypt <id>` and
+ * `chat <user>` typed in the terminal silently did nothing (msg/dm/message
+ * found 2026-12-22; mail/chat/inbox by the end-of-Phase-7 review). Bare, they
+ * still open the dialog. All six are server commands (socialCommands);
+ * `messages` is not, so it only ever opens the dialog.
  */
-const SEND_WITH_ARGS = new Set(["msg", "message", "dm"]);
+const SEND_WITH_ARGS = new Set(["msg", "message", "dm", "mail", "inbox", "chat"]);
 
 export function resolveDialogCommand(
   command: string,

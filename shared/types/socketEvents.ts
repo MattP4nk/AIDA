@@ -254,10 +254,13 @@ export interface ServerToClientEvents {
 
   // ── world / forum ──────────────────────────────────────────────────────
   /**
-   * ORPHANED BY ROOM, not by name: both go to room `forum:<forumId>`, and
-   * nothing ever joins that room. No live forum update has ever reached a
-   * player. Matching names (or types) is not enough; the listener must also be
-   * in the room the event is sent to.
+   * Both go to room `forum:<forumId>`. A player is in it for every forum
+   * `forumAccessService.getLiveFeedForums` returns (registered, not banned,
+   * active, no proxy): joined on authentication (sockets/handlers.ts) and
+   * re-synced over all their tabs by `syncLiveFeedRoom` on register, ban and
+   * unban. Before that fix nothing joined the room — matching names (or
+   * types) is not enough; the listener must also be in the room the event is
+   * sent to.
    */
   "forum:new-post": (data: { postId: string; title: string; author: string; isAI?: boolean | undefined }) => void;
   "forum:new-reply": (data: {

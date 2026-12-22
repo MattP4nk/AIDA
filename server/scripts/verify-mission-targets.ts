@@ -42,6 +42,8 @@ import { randomUUID } from "node:crypto";
 import { freeIp } from "./lib/free-ip";
 import { deleteAccountOnly, deleteFixtureUsers } from "./lib/delete-fixture-user";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { readFileSync } from "node:fs";
+import { stripComments } from "./lib/strip-comments";
 
 const prisma = new PrismaClient();
 const BASE = "http://localhost:3001";
@@ -143,6 +145,18 @@ async function main() {
     check("each player's planted files are attributed to that player", owners.every((o) => o.generatedForUserId === b));
     const dotFile = await prisma.fileSystemNode.findFirst({ where: { id: { in: pa.map((f: any) => f.nodeId) }, name: { startsWith: "." } }, select: { isHidden: true } });
     check("a planted dot-file is hidden, as createFile made it", !!dotFile && dotFile.isHidden === true);
+    // End-of-Phase-7 review #1: with a suffixed second file, each player must
+    // be SHOWN their own path — objectives match on fileId, and no view showed
+    // where it was, so the obvious name led the second player to the first
+    // player's target.
+    const { objectiveLocation } = await import("../src/services/commandModules/missionCommands");
+    const bTarget = pb.find((f: any) => f.purpose === "objective_target" && !aPaths.has(f.path));
+    const shown = bTarget ? objectiveLocation({ metadata: { filePath: bTarget.path, serverIp: made.ipAddress } }) : null;
+    check("the second player is shown THEIR suffixed file, with the server",
+      !!bTarget && shown === `${made.ipAddress}:${bTarget.path}`, String(shown));
+    const mcSrc = stripComments(readFileSync(new URL("../src/services/commandModules/missionCommands.ts", import.meta.url).pathname, "utf8"), "missionCommands.ts");
+    const calls = (mcSrc.match(/objectiveLocation\(obj\)/g) ?? []).length;
+    check("every objective view prints it (detail, accept, missions)", calls === 3, `${calls} call sites`);
 
     console.log("\nMT-6 — nothing for an account that does not exist");
     const filesBefore = await prisma.fileSystemNode.count();

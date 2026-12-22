@@ -194,6 +194,32 @@ async function main() {
     check("`dm <user> <text>` sends too", viaDm.success === true && viaDm.data?.message?.content === `${chatText}-dm`,
       replyText(viaDm).slice(0, 60));
 
+    // Free text as the DIALOGS send it — one command string. The character
+    // allowlist covered the whole line, so accents, `¿`, emoji, `;`, `&`,
+    // `[`, `<` and backslashes were refused ("Command contains invalid
+    // characters") until the end-of-Phase-7 review.
+    const freeText = `¿Dónde está el archivo? ñ 🙂 a;b & [x] <y> ${tag}`;
+    const chatLine = await run(a, `msg ${b.name} ${freeText}`); // ChatDialog's form
+    check("chat free text with accents/emoji/;&[<> is sent (was refused)",
+      chatLine.success === true && chatLine.data?.message?.content === freeText,
+      `${replyText(chatLine).slice(0, 60)} | ${chatLine.data?.message?.content ?? ""}`);
+    // validators.ts's "injection" blocklist refused these too (no shell exists).
+    const codeText = `use \`ls -a\` then $(pwd) and a; rm it | rm ${tag}`;
+    const codeLine = await run(a, `msg ${b.name} ${codeText}`);
+    check("chat text with backticks, $( and `; rm` is sent (was refused)",
+      codeLine.success === true && codeLine.data?.message?.content === codeText,
+      `${replyText(codeLine).slice(0, 60)} | ${codeLine.data?.message?.content ?? ""}`);
+    const slashBody = `path C:\\temp\\x ${tag}`;
+    const esc = (t: string) => t.replace(/\\/g, "\\\\").replace(/"/g, '\\"'); // MailDialog's quoting
+    const mailLine = await run(a, `mail ${b.name} "${esc(`bs-${tag}`)}" "${esc(slashBody)}"`); // MailDialog's form
+    check("a mail body with backslashes is sent (was refused)", mailLine.success === true, replyText(mailLine).slice(0, 80));
+    const bsInbox = await run(b, "inbox");
+    const bsMail = bsInbox.data?.messages?.find((x) => x.subject === `bs-${tag}`);
+    check("and arrives verbatim", bsMail?.content === slashBody, JSON.stringify(bsMail?.content ?? null));
+    const refused = await run(a, "ls;rm -rf");
+    check("CONTROL: a forbidden character in the command NAME is still refused",
+      refused.success === false && /invalid characters/i.test(replyText(refused)), replyText(refused).slice(0, 60));
+
     // Mail, encrypted. Encryption needs cryptography >= 10 (level = skill/10);
     // a fresh player has less, so the fixture sender is given some — on its
     // OWN progress row, deleted with it.
@@ -241,7 +267,8 @@ async function main() {
 
 main().catch(async (e) => {
   console.error(e);
-  await deleteRegisteredUsers(prisma).catch(() => undefined);
+  await deleteRegisteredUsers(prisma)
+    .catch((err) => console.log(`  [FAIL] cleanup — fixture users: ${err instanceof Error ? err.message : err}`));
   await prisma.$disconnect();
   process.exit(1);
 });

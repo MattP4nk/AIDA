@@ -240,24 +240,13 @@ export function validateCommand(command: string): {
     };
   }
 
-  // Check for command injection attempts
-  const dangerousPatterns = [
-    /;[\s]*rm/i, // ; rm (command chaining)
-    /\|[\s]*rm/i, // | rm (piping)
-    /&&[\s]*rm/i, // && rm (logical AND)
-    /\$\(/, // $( (command substitution)
-    /`/, // ` (backtick command substitution)
-    /\\\\/, // Escaped backslashes (Windows)
-  ];
-
-  for (const pattern of dangerousPatterns) {
-    if (pattern.test(command)) {
-      return {
-        isValid: false,
-        error: "Command contains potentially dangerous patterns",
-      };
-    }
-  }
+  // The "command injection" blocklist (`; rm`, `| rm`, `&& rm`, `$(`,
+  // backticks, `\\`) was DELETED 2026-12-22 (end-of-Phase-7 review): there is
+  // no shell anywhere in the server (zero child_process), the parser passes
+  // metacharacters through as literal arguments, and the list refused chat and
+  // mail text — "use `ls`", "a; rm it", MailDialog's own `\\` escaping. The
+  // command NAME is allow-listed in utils/inputValidation.ts; Phase 9 plans to
+  // parse pipes and chaining as real syntax.
 
   return { isValid: true };
 }

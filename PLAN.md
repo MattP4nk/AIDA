@@ -4647,6 +4647,36 @@ regressions — this phase is behaviour-preserving by definition.
 
 ---
 
+### End-of-Phase-7 code review (2026-12-22, `6a5173a..9beb323`) — 8 findings, 3 of them this phase's
+
+All fixed, each negative-controlled (reverted → red → restored byte-identical).
+- **Mine:**
+  1. **Shared targets made the obvious file the wrong one.** Reuse (bc5bb8c) puts a second
+     player's file beside the first's with a suffix; objectives match on `fileId` and no view
+     showed where it was, so a player took the other's file, got nothing, and made the other's
+     mission impossible. `objectiveLocation()` prints `File: <ip>:<path>` in all three mission
+     views. `verify-mission-targets` MT-4 (+2).
+  2. **A deliberate socket teardown hung the running command for 3 minutes.** `disconnect()` /
+     `connect()` remove every listener — the command's `once("disconnect")` included — before
+     disconnecting. The service now keeps `pendingCommands` and fails them on teardown. Checked in
+     the browser on the app's own module instance (HEAD: still pending after 5 s; fixed: 2 ms).
+  3. **A titled world event with no description showed nothing** (`surfaceWorldEvent` returned
+     on an empty description). Falls back to "Server notification"; browser-checked both ways.
+- **Older:**
+  4. `mail`/`inbox`/`chat` with arguments opened a bare dialog and dropped them (msg/dm/message
+     were fixed earlier the same day). Added to `SEND_WITH_ARGS`; TS-1 +5 routes.
+  5. **The command character allowlist covered the whole line**, so chat/mail free text with
+     accents, `¿`, emoji, `;`, `&`, `[`, `<` or a backslash was refused. Now the NAME is
+     allowlisted and the line is bounded by length and control characters. validators.ts's
+     "injection" blocklist (`; rm`, `| rm`, `&& rm`, `$(`, backticks, `\\` — the last refused
+     MailDialog's own escaping) is DELETED: no shell exists, which is Phase 9's reframe. CD-3 +5,
+     with a name control; `pentest.ts` now asserts injection payloads are INERT (no host data
+     returned: real /etc/passwd line, OS user, server cwd) instead of demanding a refusal.
+  6. The SYSTEM upsert's `update: {}` left a pre-existing SYSTEM an active `player`; it now
+     corrects the row. `verify-system-user` +2 (one behavioural, restored in `finally`).
+- **Nits:** 7. my false "nothing joins the forum room" comment (socketEvents.ts, handlers.ts) —
+  it also made MD2 look undone; 8. verify-command-data swallowed a cleanup failure.
+
 ## Phase 8 — Feature completion & improvement
 
 ### Maintainer decisions 2026-12-22 (answers to the end-of-Phase-7 questions)
@@ -4668,9 +4698,14 @@ regressions — this phase is behaviour-preserving by definition.
       `npm run db:reset` is now sanctioned for the dev DB. This also settles the 11,429 audit rows
       whose `ip_address` held a server id / "local": they go with the reset. CLAUDE.md's "it has
       real accounts" warning is updated accordingly.
-- [ ] **MD2 — Forum live rooms: join by ACCESS.** There is no forum join command, so a player
-      joins `forum:<id>` when `forum access <id>` succeeds (all of that user's sockets —
-      `io.in(user:<id>).socketsJoin`). Leave on losing access.
+- [x] **MD2 — Forum live rooms: ALREADY DONE (found by the end-of-Phase-7 review, 2026-12-22).**
+      The decision was "if there is no join command, join by access". There is one:
+      `forum register <id> <handle>` creates the membership, and the live room follows
+      membership — `getLiveFeedForums` (registered, not banned, active, no proxy) on authenticate,
+      and `syncLiveFeedRoom` over `user:<id>` on register, ban and unban (forumAccessService,
+      pinned by `verify-forum-feed-access`). `forum access <id>` only VIEWS a forum. The premise
+      came from a false comment I wrote in `socketEvents.ts` ("nothing ever joins that room");
+      corrected. If viewing should also subscribe, that is a new decision.
 - [ ] **MD3 — One victim alert per detected hack:** the critical security alert survives; the
       attacker is named only when the evidence is high.
 - [ ] **MD4 — KEEP the `missions` state slice.** All UI and HUDs will be updated; it gets a reader
@@ -4920,6 +4955,33 @@ UI, copy, and data already exist — only the behaviour is missing.
       accident, and it should be made on purpose. If kept, consider gating it behind a
       social-engineering or networking skill threshold so recon has a cost.
 - [ ] Client a11y: the 25 `svelte-check` warnings (keyboard handlers, ARIA roles on click targets).
+- [ ] **RACE — Contested contracts (maintainer idea, 2026-12-22).** Two players are sent after the
+      SAME file on purpose; first to take it wins. Today's rule is the opposite (L2128: offers are
+      per-player, and two players must never hold and complete the same target), and the end-of-
+      Phase-7 fix keeps that default — each player is shown their own file. A race is a separate,
+      explicit mission variant, not a relaxation of the rule. Sketch:
+      - both objectives carry the same `fileId`; `delete_file` races naturally (the file is gone);
+        `steal` needs the first download to remove or lock the file, or both would "win";
+      - the loser's mission must resolve (fail, or turn into a "trace the thief" follow-up) — and
+        must never be a story mission: `mission:failed` → `advanceStory(id, "failed")` fails an
+        arc permanently;
+      - matchmaking by level, a deadline, and a guard against farming it with alt accounts.
+      **Maintainer decisions (2026-12-22):**
+      - **R1 — the loser chooses:** quit the contract (no penalty beyond the lost reward) or take a
+        follow-up (e.g. trace the thief / recover the file).
+      - **R2 — visible, but in-world** (no "RACE" banner). Proposed design below — awaiting OK.
+      - **R3 — players choose their missions.** A contested contract is one a player picks off the
+        board. DIRECT APPOINTMENTS (missions assigned by The Architect or an NPC) are never
+        contested and never offered as a choice.
+      **R2 proposal — tells, in order of how much they give away:**
+      1. *Briefing:* the contract text says the job was posted on an open board ("the client has
+         hired more than one crew; payment goes to whoever delivers").
+      2. *On the target:* another live session shows in the server's own output — `who`/`netstat`
+         list a foreign connection under a masked handle, the target file's access time moves, and
+         `ls` shows a `.lock` beside it while a rival download is in flight.
+      3. *The loss:* the file is gone and the server log names a masked handle; the client NPC mails
+         the loser with the two choices (quit / follow up). The rival's real name is earned through
+         evidence — the same rule as MD3 (attacker named only on high evidence).
 
 ---
 

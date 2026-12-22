@@ -184,7 +184,9 @@ async function main() {
     await run("connect home");
 
     console.log("\nSC-3 — refusals are replies too");
-    const bad = await run("ls ;rm -rf");
+    // The allowlist covers the command NAME since 2026-12-22 (free text may
+    // carry any printable character), so the forbidden character is in it.
+    const bad = await run("ls;rm -rf");
     check("a command with a forbidden character is refused through the ack",
       bad.success === false && /invalid characters/i.test(replyText(bad)) && wellFormed(bad) === null, first(bad));
     await sleep(gap);

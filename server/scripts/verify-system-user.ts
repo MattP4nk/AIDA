@@ -11,7 +11,9 @@
  *
  * SU-3: the AI personas' accounts, same defect shape (The Architect).
  *
- * Reads the dev DB; writes nothing.
+ * Reads the dev DB. One write: SU-2 sets the SYSTEM row to the pre-2026-12-22
+ * state (active `player`) to prove resolution corrects it, and puts the seeded
+ * state back in a `finally` — by id, logging any failure.
  */
 import "reflect-metadata";
 import { PrismaClient } from "@prisma/client";
@@ -36,7 +38,9 @@ async function main() {
   const runtime = read("../src/utils/systemUser.ts");
   const seed = read("../prisma/seed.ts");
   check("the runtime upsert creates from it", /create:\s*systemUserCreateData\(\)/.test(runtime));
-  check("the seed creates from it", /prisma\.user\.create\(\{\s*data:\s*systemUserCreateData\(\)\s*\}\)/.test(seed));
+  check("the runtime upsert also CORRECTS an old row (was `update: {}` — a pre-2026-12-22 world kept SYSTEM an active player)",
+    /update:\s*\{\s*role:\s*"npc",\s*isActive:\s*false\s*\}/.test(runtime));
+  check("the seed creates from it",/prisma\.user\.create\(\{\s*data:\s*systemUserCreateData\(\)\s*\}\)/.test(seed));
   const { execSync } = await import("node:child_process");
   const literal = execSync(`grep -rln "system@aida.internal" src prisma || true`, { encoding: "utf8" }).trim().split("\n").filter(Boolean);
   check("the email literal lives in ONE file", literal.length === 1 && literal[0]!.endsWith("systemUserData.ts"), literal.join(", "));
@@ -52,6 +56,17 @@ async function main() {
   check("a `role: { not: \"npc\" }` player query does not return it", asPlayer === 0, `${asPlayer} returned`);
   const { getSystemUserId } = await import("../src/utils/systemUser");
   check("getSystemUserId resolves to that row (no second account)", row ? (await getSystemUserId()) === row.id : false);
+  if (row) {
+    try {
+      await prisma.user.update({ where: { id: row.id }, data: { role: "player", isActive: true } });
+      await getSystemUserId();
+      const fixed = await prisma.user.findUnique({ where: { id: row.id }, select: { role: true, isActive: true } });
+      check("an OLD row (active player) is corrected when resolved", fixed?.role === "npc" && fixed?.isActive === false, JSON.stringify(fixed));
+    } finally {
+      await prisma.user.update({ where: { id: row.id }, data: { role: "npc", isActive: false } })
+        .catch((e) => { fail++; console.log(`  [FAIL] cleanup — SYSTEM row not restored: ${e}`); });
+    }
+  }
 
   // ── SU-3 persona accounts ─────────────────────────────────────────
   // Same shape of defect: The Architect's account was minted mid-game the
