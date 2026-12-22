@@ -32,7 +32,7 @@ export enum EventType {
   REPUTATION_CHANGE = "reputation_change",
   /**
    * Was written to `game_events` as a RAW STRING by fileService (:501, :1026)
-   * and never declared here. Since `EventSubscription.eventType` is typed
+   * and never declared here. Since eventService's `EventSubscription.eventType` is typed
    * `EventType`, the honeypot alert was unsubscribable by construction — you
    * could not have watched for it even if subscriptions had worked.
    */
@@ -45,21 +45,6 @@ export enum EventSeverity {
   CRITICAL = "critical",
 }
 
-export interface EventSubscription {
-  id: string;
-  userId: string;
-  eventType: EventType;
-  targetId?: string;
-  method: SubscriptionMethod;
-  quality: number; // 0-100
-  expiresAt?: Date;
-  isActive: boolean;
-}
-
-export enum SubscriptionMethod {
-  BUG = "bug",
-  HACK = "hack",
-  SURVEILLANCE = "surveillance",
-  INSIDER = "insider",
-  INTERCEPT = "intercept",
-}
+// `EventSubscription` and `SubscriptionMethod` DELETED 2026-12-22: zero users.
+// Subscriptions (taps) never cross the wire — `tap list` renders them as text —
+// so their one real type is eventService's private `EventSubscription`.

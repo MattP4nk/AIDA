@@ -3904,6 +3904,33 @@ Write them per-refactor, immediately before touching the code:
         ORPHANED BY ROOM (sent to `forum:<id>`, which nothing joins) — needs a decision on who
         may join a forum's room. Inherited from A2: `MissionObjective`'s `progress`/`required`
         vs `current`.
+      - [x] **Mission wire format CONVERGED (2026-12-22).** "progress" meant two things on the
+        wire: the `missions` slice sent numeric `progress`/`required` (and leaked the raw
+        `current`, `metadata`, and `target` stringified — for a text objective that would be its
+        answer; none exist in the template pool today, so latent),
+        while `mission:objective:updated` sent `progress` = the raw stored `current` (count, flag
+        or text) with no description, so the client could only say "Objective progress updated".
+        - `server/src/utils/missionWire.ts` is now the ONE conversion (`toWireObjective`,
+          `toWireReward`, `toWireMission`), used by both slice paths and both event emits. The wire
+          objective is a COUNT: `{id, type, description, progress, required, completed, isBonus?}`;
+          a flag or text objective is 0/1 of 1. The event is `{missionId, objective}`;
+          `incrementObjective`'s RETURNING gained type/description/is_bonus so the increment path
+          builds it without a second read. The toast now reads e.g. "Steal three files (2/3)".
+        - Shared `MissionReward` said `experience`; every writer (3 generators, tutorialService) and
+          reader (missionCommands, the payout) uses `xp`. Now `{xp, credits, items?}`, through
+          `boundMissionRewards` (the payout's own bounds).
+        - `getPlayerMissions` returned enriched rows typed as plain `PlayerMission`, so the slice
+          builder took `any`; now `EnrichedPlayerMission`. missionService's private
+          `MissionObjective` (a copy of the repository's `StoredObjective` minus `isBonus`, hence
+          three `(o: any)` filters in the performance metrics) is now an alias of `StoredObjective`.
+        - Deleted (zero users): shared `EventSubscription`, `SubscriptionMethod`,
+          `MissionObjectiveMetadata`, `MissionProgress`, `ObjectiveProgress`, `MissionObjectiveType`.
+        - Pinned by `verify-mission-wire.ts` (30 checks; drives BOTH emit paths and compares each to
+          the slice's objective). Negative control: committed missionService + gameStateManager → 9
+          red.
+        **Open question:** the `missions` slice (full state + a delta on every mission change) has
+        ZERO client readers — `playerMissions` is exported and unread; missions are shown only by
+        commands. Keep it for a planned missions HUD, or delete the slice and its delta?
       - [x] **Notification taxonomy CONVERGED (2026-12-22).** There were THREE vocabularies, not
         two: shared `NotificationType` (severity), the server's persisted `category` (untyped
         strings), the client's `type` (source). Findings:
@@ -3971,9 +3998,9 @@ Write them per-refactor, immediately before touching the code:
         status (`storyMissionService.ts:808`) — `abandonMission` writes `"failed"` to the mission
         itself; `"pending"`/`"skipped"` are **StoryStep** statuses. Neither belongs in `MissionStatus`.
       - Notification priority needed no work — Phase 5 R13 already aligned it.
-      - [ ] **Still open:** `EventSubscription` (near-identical — shared has `id`+`isActive`, local
-        has `createdAt`) and `MissionObjective` (shared `progress`/`required` vs local `current` —
-        a genuine divergence that is serialized to clients, so it belongs with A3).
+      - [x] **`EventSubscription` and `MissionObjective` — CLOSED 2026-12-22** (see the A3 entry
+        "Mission wire format"). The shared `EventSubscription` had zero users and was deleted;
+        `MissionObjective` became the one wire shape.
 - [x] **A4 — DONE (reads 2026-10-07, services half 2026-10-08; header flipped 2026-12-22).** Decompose `CommandContext`: per-module interfaces instead of 26 services + raw
       Prisma handed to every command. Remove `db.client` from `CommandContext` and migrate the
       **170 direct Prisma calls** in command modules onto services.

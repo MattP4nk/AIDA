@@ -1586,9 +1586,9 @@
     "Network: IPRange, IPZone, IPOwner, DiscoveryResult, TraceRouteHop/Result, ServerDiscoveryResult, ServerScanOptions"
     "Hacking: HackAttempt, HackMethod, HackResult, HackCalculation, HackDifficultyFactors, HackSessionInfo, MinigameType, MinigameChallenge, LayerResult"
     "FileSystem: FileSystemNode, PermissionLevel (bitmask), SpecialAccess, FilePermissions, FileOperation/Type, FileAccessRecord/Summary"
-    "Missions: MissionInfo, MissionStatus, MissionObjective, MissionObjectiveMetadata, MissionReward, MissionProgress, ObjectiveProgress, MissionObjectiveType (30+ types)"
-    "Events: GameEvent, EventType (17), EventSeverity, EventSubscription, SubscriptionMethod"
-    "Notifications: Notification, NotificationType, NotificationPriority"
+    "Missions (WIRE shapes, 2026-12-22): MissionInfo, MissionStatus, MissionObjective {id,type,description,progress,required,completed,isBonus?}, MissionReward {xp,credits,items?}. MissionObjectiveMetadata/MissionProgress/ObjectiveProgress/MissionObjectiveType DELETED (zero users)."
+    "Events: GameEvent, EventType, EventSeverity. EventSubscription/SubscriptionMethod DELETED 2026-12-22 (zero users; taps never cross the wire)."
+    "Notifications (notification.ts): NotificationCategory, NotificationPriority, toNotificationCategory/toNotificationPriority"
     "Socket: SocketEventData, StateUpdateEvent, StateDelta, CommandExecuteEvent, BroadcastMessage/Target"
     "Home: PlayerHomeSystem, HomeCustomization"
     "Save: SaveTrigger, SavePriority, ProgressBackup"
@@ -2479,6 +2479,7 @@
 
 @last_updated {
   date: "2026-12-22T00:00:00Z"
+  summary_2026_12_22_mission_wire: "utils/missionWire.ts is the ONE stored->wire conversion (toWireObjective/toWireReward/toWireMission), used by the missions slice and mission:objective:updated. 'progress' had meant a number in the slice and the raw stored current (count|flag|text) in the event; the slice also leaked current/metadata and a stringified target (latent: a text objective's answer; none exist today). Wire objective is a count: flags are 0|1 of 1. Event is {missionId, objective}; incrementObjective RETURNs type/description/is_bonus so neither emit re-reads. Shared MissionReward said `experience` — every writer/reader uses `xp`. missionService's private MissionObjective is now an alias of StoredObjective (it lacked isBonus, so completion code read objectives through any). Pinned by verify-mission-wire (30, negative-controlled 9 red). OPEN: the missions slice has ZERO client readers (playerMissions store unread)."
   summary_2026_12_22_notification_taxonomy: "One notification vocabulary: shared/types/notification.ts (NotificationCategory chat|mail|forum|social|security|mission|faction|game|system; NotificationPriority low|normal|high|critical; to*() narrowers). Shared Notification/NotificationType + GameState.notifications (built from GameEvent rows via cast, read by nothing) deleted. Client Notification.type renamed category. Level-up (x2) and reward (x3) duplicate notifications fixed by deleting player:levelup / rewards:* socket events — the persisted notifyUser row is the signal. Victim no longer hears the attacker's hackSuccess jingle. Open: double victim alert on detected hacks (gameplay call)."
   summary_2026_12_22_typed_sockets: "Audit-log IP fixed (executeCommand takes an options object incl. clientIp; 11,429 historical rows still hold server ids — maintainer's call). Socket event maps applied as generics on both sides; typing found 5 client listeners reading absent fields, server:state:changed unheard (checker was blind to 3-part names — fixed, plus multi-line chains and a map↔code check), a duplicate terminal reply, an unacked broadcast on the acked notification channel, and a drifted copy of applyChallengeState. Deleted zero-caller message:send / hack:attempt paths (message:send would have double-sent), 27 api.ts methods to unmounted routes, gameState's file-system section. Gotcha: bare svelte-check checks zero files — use --tsconfig ./tsconfig.app.json."
   summary_2026_12_22_socket_commands: "Commands moved from REST onto the socket (maintainer's call): command:execute answered by its ack; REST route, server:connect/server:disconnect (+server:connect_error), command:error, client dead senders, api.ts executeCommand/connectToServer/disconnectFromServer, userRateLimit and 9 zero-caller express validators deleted. check-socket-contract FAILS all four directions (no more 'not fatal'). verify-socket-commands runs all 126 registered commands over a real socket (+ fragment commands unlocked, + skill-gated ones with skills maxed). Harnesses run commands via scripts/lib/socket-command.ts (runSocketCommand/replyText)."
@@ -2877,7 +2878,7 @@
   @missions_are_the_fifth_slice [
     "PlayerMissionRepository gained the same in-process announcer as the progress repository. Emitted from writeMission — the single private write path behind put/mutate/mutateAll, so it CANNOT fire for a skipped write (mutate returns early on NO_CHANGE, mutateAll unless the callback returns true) — and from incrementObjective, which uses raw SQL and never reaches writeMission."
     "One subscription covers missionService, tutorialService, storyMissionService and missionGenerator alike."
-    "toStateMissions joins toStateInventory as ONE definition per path — the inventory shape mismatch was caused by two producers for one path."
+    "toStateMissions joins toStateInventory as ONE definition per path — the inventory shape mismatch was caused by two producers for one path. (2026-12-22: toStateMissions moved to utils/missionWire.ts as toWireMission, shared with mission:objective:updated.)"
   ]
 
   @delta_channel_and_debounce [

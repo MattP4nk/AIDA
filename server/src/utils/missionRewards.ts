@@ -107,9 +107,9 @@ export function boundMissionRewardsWithReport(raw: unknown): {
 } {
   const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
 
-  // `xp` is the field the payout reads (missionService.MissionRewards), but
-  // shared/types/mission.ts calls it `experience`. Accept either rather than
-  // silently zeroing a reward authored against the other shape.
+  // `xp` is the field every writer uses and the payout reads. The shared wire
+  // type called it `experience` until 2026-12-22 (nothing ever wrote that);
+  // still accepted, so a reward authored against the old name is not zeroed.
   const xpRaw = r.xp ?? r.experience;
 
   const xp = boundedNumber(xpRaw, MAX_MISSION_XP);

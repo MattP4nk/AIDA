@@ -14,33 +14,20 @@ import {
 import type PlayerProgressRepository from "../repositories/playerProgressRepository";
 import type PlayerMissionRepository from "../repositories/playerMissionRepository";
 import { NO_CHANGE } from "../repositories/playerMissionRepository";
+import type { StoredObjective } from "../repositories/playerMissionRepository";
 import type { CacheService } from "./cacheService";
 import type { GameIO } from "../sockets/types";
 import { notifyUser } from "../utils/notify";
+import { toWireObjective } from "../utils/missionWire";
+import type { MissionObjective as WireObjective } from "../../../shared/types/mission";
 
 /**
- * Mission objective interface
+ * A stored objective. This was a private copy of the repository's
+ * `StoredObjective` that lacked `isBonus`, so the completion code read it
+ * through `any` (2026-12-22). Progress semantics come from the runtime type of
+ * `target`, never from `type` — see updateObjective().
  */
-interface MissionObjective {
-  id: string;
-  /**
-   * Semantic objective type, e.g. "hack_stealth", "earn_credits",
-   * "connect_server". Deliberately a free string: missionTemplatePool defines
-   * ~30 distinct types and the AI mission generator can emit more.
-   *
-   * Progress semantics are driven by the runtime type of `target`, NOT by this
-   * field — a number means "count up to N", a boolean means "did it happen".
-   * The previous union listed "count" | "boolean", which no template ever used,
-   * so every objective silently took the wrong branch. See updateObjective().
-   */
-  type: string;
-  description: string;
-  target: number | string | boolean;
-  current: number | string | boolean;
-  completed: boolean;
-  /** Entity ids for target matching live here, not in `target`. See G6. */
-  metadata?: Record<string, unknown>;
-}
+type MissionObjective = StoredObjective;
 
 /**
  * Mission rewards interface
@@ -104,6 +91,20 @@ interface PlayerMission {
   completedAt?: Date | null;
   expiresAt?: Date | null;
 }
+
+/**
+ * What `getPlayerMissions` actually returns: the player's copy enriched with
+ * its Mission row. It was typed as plain `PlayerMission`, so the enrichment
+ * was invisible and its one consumer (the state slice) took `any`.
+ */
+type EnrichedPlayerMission = PlayerMission & {
+  title?: string;
+  description?: string;
+  type?: string;
+  difficulty?: number;
+  reward?: unknown;
+  timeLimit?: number | null;
+};
 
 /**
  * MissionService - Manages missions, objectives, rewards, and quest chains
@@ -552,7 +553,7 @@ class MissionService extends EventEmitter {
   public async getPlayerMissions(
     userId: string,
     status?: MissionStatus,
-  ): Promise<PlayerMission[]> {
+  ): Promise<EnrichedPlayerMission[]> {
     try {
       // D3: the whole-row `findUnique` is gone with the blob access — this only
       // ever needed `missionProgress`, and the repository selects just that.
@@ -594,7 +595,7 @@ class MissionService extends EventEmitter {
         }
       }
 
-      const enrichedMissions = playerMissions.map((pm) => {
+      const enrichedMissions = playerMissions.map((pm): EnrichedPlayerMission => {
         const mission = cachedMissions.get(pm.missionId);
         if (!mission) return pm;
 
@@ -906,8 +907,7 @@ class MissionService extends EventEmitter {
       // making the increment relative, which is pass 2's conditional-update
       // work — not something a lock here can reach.
       type ObjectiveOutcome = {
-        current: number | string | boolean;
-        completed: boolean;
+        objective: WireObjective;
         allCompleted: boolean;
       };
       // Held in a box: TypeScript cannot see assignments made inside the
@@ -967,8 +967,7 @@ class MissionService extends EventEmitter {
       }
 
       outcome.value = {
-        current: objective.current,
-        completed: objective.completed,
+        objective: toWireObjective(objective),
         allCompleted: requiredObjectivesComplete(playerMission.objectives),
       };
       return playerMission;
@@ -983,9 +982,7 @@ class MissionService extends EventEmitter {
       if (this.io) {
         this.io.to(`player:${userId}`).emit("mission:objective:updated", {
           missionId,
-          objectiveId,
-          progress: updated.current,
-          completed: updated.completed,
+          objective: updated.objective,
         });
       }
 
@@ -1101,9 +1098,7 @@ class MissionService extends EventEmitter {
       if (this.io) {
         this.io.to(`player:${userId}`).emit("mission:objective:updated", {
           missionId,
-          objectiveId,
-          progress: result.current,
-          completed: result.completed,
+          objective: toWireObjective(result),
         });
       }
 
@@ -1246,9 +1241,9 @@ class MissionService extends EventEmitter {
       // bonus-carrying templates pay LESS than before it. Efficiency measures
       // how cleanly you did the required work; the optional work is already
       // rewarded by its own per-bonus term.
-      const requiredObjectives = objectives.filter((o: any) => !o.isBonus);
+      const requiredObjectives = objectives.filter((o) => !o.isBonus);
       const requiredTotal = requiredObjectives.length;
-      const requiredDone = requiredObjectives.filter((o: any) => o.completed).length;
+      const requiredDone = requiredObjectives.filter((o) => o.completed).length;
       const efficiencyScore =
         requiredTotal > 0
           ? Math.max(
@@ -1263,7 +1258,7 @@ class MissionService extends EventEmitter {
       // counts a subset of total, so the expression was mathematically always
       // 0 and the `* 0.1` reward term could never pay out.
       const bonusObjectivesCompleted = objectives.filter(
-        (o: any) => o.isBonus && o.completed,
+        (o) => o.isBonus && o.completed,
       ).length;
 
       const performance: PerformanceMetrics = {

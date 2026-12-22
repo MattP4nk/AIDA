@@ -22,6 +22,7 @@ import type { AvatarInfo } from "./auth";
 import type { CommandReply, CommandResult, GameState, TerminalTab } from "./game";
 import type { StateDelta } from "./socket";
 import type { NotificationCategory, NotificationPriority } from "./notification";
+import type { MissionObjective } from "./mission";
 
 /** A Date on the server, an ISO string by the time the client sees it. */
 export type Stamp = Date | string;
@@ -206,13 +207,8 @@ export interface ServerToClientEvents {
     difficulty: string | number;
     rewards: unknown;
   }) => void;
-  "mission:objective:updated": (data: {
-    missionId: string;
-    objectiveId: string;
-    /** A count, a flag or a text answer, by objective kind. */
-    progress: number | boolean | string;
-    completed: boolean;
-  }) => void;
+  /** The objective in the same shape as `GameState.missions[].objectives[]`. */
+  "mission:objective:updated": (data: { missionId: string; objective: MissionObjective }) => void;
   "mission:completed": (data: { missionId: string; title: string; rewards: unknown }) => void;
   "mission:expired": (data: { missionId: string }) => void;
   // `player:levelup`, `rewards:xp_granted`, `rewards:credits_granted` DELETED

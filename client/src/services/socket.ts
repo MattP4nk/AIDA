@@ -1,5 +1,6 @@
 import { io, type Socket } from "socket.io-client";
 import type { ClientToServerEvents, ServerToClientEvents } from "../../../shared/types/socketEvents";
+import type { MissionInfo } from "../../../shared/types/mission";
 import {
   toNotificationCategory,
   type NotificationCategory,
@@ -69,7 +70,7 @@ export const playerLevel = derived(playerState, ($s) => $s?.player?.level ?? 1);
 export const playerExperience = derived(playerState, ($s) => $s?.player?.experience ?? 0);
 export const playerSkills = derived(playerState, ($s) => $s?.player?.skills ?? {});
 export const playerInventory = derived(playerState, ($s) => $s?.inventory ?? []);
-export const playerMissions = derived(playerState, ($s) => $s?.missions ?? []);
+export const playerMissions = derived(playerState, ($s): MissionInfo[] => $s?.missions ?? []);
 
 // Resource/process stores (updated by server push)
 export const playerResources = writable<{
@@ -777,14 +778,19 @@ class SocketService {
 
     // ==================== MISSION EVENTS ====================
 
+    // Said only "Objective progress updated" — the payload carried a bare
+    // `progress` that could be a count, a flag or text, and no description.
+    // It now carries the objective in the state slice's shape (2026-12-22).
     this.on("mission:objective:updated", async (data) => {
+      const o = data.objective;
       const ns = await getNotifService();
       if (ns) {
+        const count = o.required > 1 ? ` (${o.progress}/${o.required})` : "";
         ns.add({
           category: "mission",
-          title: "Objective Progress",
-          message: `${data.completed ? "Objective completed!" : "Objective progress updated"}`,
-          priority: data.completed ? "high" : "normal",
+          title: o.completed ? "Objective Complete" : "Objective Progress",
+          message: `${o.description || "Objective"}${count}`,
+          priority: o.completed ? "high" : "normal",
           data,
         });
       }

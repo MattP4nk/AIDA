@@ -1,18 +1,25 @@
-// Mission Types
+// Mission Types — the WIRE shapes. The server's stored shape is
+// `StoredObjective` / `StoredPlayerMission` (server/src/repositories/
+// playerMissionRepository.ts); `server/src/utils/missionWire.ts` is the ONE
+// place that turns one into the other, for the `missions` state slice and the
+// `mission:objective:updated` event alike.
 
-import type { FactionReputation } from "./faction";
-
+/**
+ * One mission as the player's client holds it (`GameState.missions`).
+ */
 export interface MissionInfo {
   id: string;
   title: string;
   description: string;
   type: string;
-  status: MissionStatus;
+  status: `${MissionStatus}`;
   difficulty: number;
   objectives: MissionObjective[];
   reward: MissionReward;
+  /** SECONDS — utils/missionTime.ts is the only conversion point. */
   timeLimit?: number;
-  expiresAt?: Date;
+  /** A Date on the server, an ISO string by the time the client sees it. */
+  expiresAt?: Date | string;
 }
 
 /**
@@ -42,87 +49,45 @@ export enum MissionStatus {
   EXPIRED = "expired",
 }
 
+/**
+ * One objective, as a COUNT — the only shape a client can render.
+ *
+ * Until 2026-12-22 "progress" meant two different things on the wire. The
+ * state slice sent `progress`/`required` as numbers (and also leaked the raw
+ * `current`/`metadata` through a spread, with `target` stringified), while
+ * `mission:objective:updated` sent `progress` = the raw stored `current` — a
+ * count, a flag, or a text answer. Storage keeps all three kinds; the wire
+ * reduces each to a count: a did-it-happen objective is 0 or 1 out of 1.
+ */
 export interface MissionObjective {
   id: string;
-  description: string;
+  /** The semantic kind, e.g. "hack_stealth". Free-form: see missionObjectiveTypes.ts. */
   type: string;
-  target?: string;
+  description: string;
   progress: number;
   required: number;
   completed: boolean;
-  metadata?: MissionObjectiveMetadata;
+  /** A bonus objective does not gate completion (utils/missionCompletion.ts). */
+  isBonus?: boolean;
 }
 
-export interface MissionObjectiveMetadata {
-  fileId?: string;
-  serverId?: string;
-  requiredAccessLevel?: number;
-  requiredFiles?: string[];
-  targetUsers?: string[];
-  timeLimit?: number;
-  stealthRequired?: boolean;
-}
-
+/**
+ * The reward the mission ADVERTISES. The payout can differ: grantRewards
+ * scales it by performance.
+ *
+ * Was `{credits, experience, items?, reputation?: Partial<FactionReputation>,
+ * unlocks?}`. Every writer (missionGenerator, storyMissionService,
+ * tutorialService) and every reader (missionCommands, the payout) uses `xp`;
+ * `experience` was never written. Reputation is a number in some generators
+ * and an object in templates, so it is not on the wire until something shows it.
+ */
 export interface MissionReward {
+  xp: number;
   credits: number;
-  experience: number;
   items?: string[];
-  reputation?: Partial<FactionReputation>;
-  unlocks?: string[];
 }
 
-// Mission Tracking Types
-export interface MissionProgress {
-  missionId: string;
-  userId: string;
-  objectives: ObjectiveProgress[];
-  filesAccessed: string[];
-  serversCompromised: string[];
-  startedAt: Date;
-  lastUpdated: Date;
-}
-
-export interface ObjectiveProgress {
-  objectiveId: string;
-  type: MissionObjectiveType;
-  current: number;
-  required: number;
-  completed: boolean;
-  completedAt?: Date;
-}
-
-export enum MissionObjectiveType {
-  HACK = "hack",
-  HACK_TARGET = "hack_target",
-  HACK_STEALTH = "hack_stealth",
-  HACK_METHOD = "hack_method",
-  GAIN_ACCESS = "gain_access",
-  STEAL = "steal",
-  STEAL_COUNT = "steal_count",
-  UPLOAD_FILE = "upload_file",
-  DELETE_FILE = "delete_file",
-  MESSAGE = "message",
-  CONTACT_PLAYER = "contact_player",
-  FORUM_POST = "forum_post",
-  FORUM_REPLY = "forum_reply",
-  FORUM_INTERACTION = "forum_interaction",
-  EXPLORE = "explore",
-  CONNECT_SERVER = "connect_server",
-  DISCOVER_SERVER_TYPE = "discover_server_type",
-  SKILL_LEVEL = "skill_level",
-  GAIN_XP = "gain_xp",
-  EARN_CREDITS = "earn_credits",
-  SPEND_CREDITS = "spend_credits",
-  JOIN_FACTION = "join_faction",
-  FACTION_REPUTATION = "faction_reputation",
-  FACTION_MISSION = "faction_mission",
-  INFILTRATE_NETWORK = "infiltrate_network",
-  TRACE_CONNECTION = "trace_connection",
-  EXFILTRATE_DATA = "exfiltrate_data",
-  DOWNLOAD_FILE = "download_file",
-  DECODE_CONTENT = "decode_content",
-  DEFEND_HOME = "defend_home",
-  CLAIM_BOUNTY = "claim_bounty",
-  SURVIVE_TRACE = "survive_trace",
-  SCAN_SUBNET = "scan_subnet",
-}
+// `MissionObjectiveMetadata`, `MissionProgress`, `ObjectiveProgress` and the
+// `MissionObjectiveType` enum DELETED 2026-12-22 — zero users each. The enum
+// was a stale copy of the map in server/src/services/missionObjectiveTypes.ts,
+// and the metadata holds target entity ids the client has no use for.

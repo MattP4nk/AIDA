@@ -476,7 +476,15 @@ export class PlayerMissionRepository extends EventEmitter {
     missionId: string,
     objectiveId: string,
     delta: number,
-  ): Promise<{ current: number; target: number; completed: boolean } | null> {
+  ): Promise<{
+    id: string;
+    type: string;
+    description: string | null;
+    isBonus: boolean;
+    current: number;
+    target: number;
+    completed: boolean;
+  } | null> {
     if (!Number.isFinite(delta)) {
       throw new Error(`incrementObjective: delta must be finite, got ${delta}`);
     }
@@ -501,7 +509,15 @@ export class PlayerMissionRepository extends EventEmitter {
     // `verify-phase3-d3-mission-lock.ts`.
     return this.withUserLock(userId, async () => {
       const rows = await this.prisma.$queryRaw<
-        { current_count: number; target_count: number; completed: boolean }[]
+        {
+          objective_id: string;
+          type: string;
+          description: string | null;
+          is_bonus: boolean;
+          current_count: number;
+          target_count: number;
+          completed: boolean;
+        }[]
       >`
         UPDATE player_mission_objectives o
            SET current_count = o.current_count + ${Math.trunc(delta)},
@@ -514,14 +530,21 @@ export class PlayerMissionRepository extends EventEmitter {
            AND pm.status     = 'active'
            AND o.objective_id = ${objectiveId}
            AND o.target_count IS NOT NULL
-        RETURNING o.current_count, o.target_count, o.completed
+        RETURNING o.objective_id, o.type, o.description, o.is_bonus,
+                  o.current_count, o.target_count, o.completed
       `;
 
       const row = rows[0];
       if (!row) return null;
       // Raw SQL, so it never touches writeMission — announce it here.
       this.announceMissions(userId);
+      // Everything `mission:objective:updated` needs, from the same statement,
+      // so the event never reads the objective back outside the lock.
       return {
+        id: row.objective_id,
+        type: row.type,
+        description: row.description,
+        isBonus: row.is_bonus,
         current: row.current_count,
         target: row.target_count,
         completed: row.completed,

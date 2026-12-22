@@ -11,6 +11,7 @@ import {
   TerminalTab,
 } from "../types/game";
 import { SESSION_TIMEOUT_MS } from "../config/constants";
+import { toWireMission } from "../utils/missionWire";
 import {
   MAX_SESSIONS as MAX_SESSIONS_LIMIT,
   SESSION_IDLE_TIMEOUT_MIN,
@@ -47,32 +48,9 @@ const SLICE_REFRESH_DEBOUNCE_MS = 50;
  */
 type StateSlice = "inventory" | "credits" | "missions";
 
-/**
- * The ONE definition of the `missions` slice's wire shape.
- *
- * Same reasoning as `toStateInventory` below: the moment a delta and the full
- * state each build their own version of a path, the store's shape flips
- * mid-session and `applyStateDelta` reports it as applied either way.
- */
-function toStateMissions(rows: any[]): any[] {
-  return rows.map((m) => ({
-    id: m.missionId,
-    title: m.title || "Unknown Mission",
-    description: m.description || "Loading...",
-    type: m.type || "hack",
-    status: m.status,
-    difficulty: m.difficulty || 1,
-    objectives: (m.objectives ?? []).map((o: any) => ({
-      ...o,
-      progress: typeof o.current === "number" ? o.current : 0,
-      required: typeof o.target === "number" ? o.target : 1,
-      target: o.target?.toString(),
-    })),
-    reward: m.reward || { credits: 0, experience: 0 },
-    timeLimit: m.timeLimit,
-    ...(m.expiresAt ? { expiresAt: m.expiresAt } : {}),
-  }));
-}
+// The `missions` slice's wire shape is `toWireMission` (utils/missionWire.ts),
+// shared with `mission:objective:updated` since 2026-12-22. Same reasoning as
+// `toStateInventory` below: two producers for one shape drift apart.
 
 /**
  * The ONE definition of the `inventory` slice's wire shape.
@@ -376,7 +354,7 @@ class GameStateManager {
         }
         if (slices.has("missions")) {
           const missions = await this.missionService.getPlayerMissions(userId);
-          await this.broadcastStateDelta(userId, "missions", toStateMissions(missions));
+          await this.broadcastStateDelta(userId, "missions", missions.map(toWireMission));
         }
         return true;
       },
@@ -764,7 +742,7 @@ class GameStateManager {
           player: playerInfo,
           currentServer,
           inventory: toStateInventory(inventoryItems),
-          missions: toStateMissions(playerMissions),
+          missions: playerMissions.map(toWireMission),
           stats: {
             totalPlayTime: 0,
             commandsExecuted: user.progress?.commandsExecuted ?? 0,
