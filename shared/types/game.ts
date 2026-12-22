@@ -1,3 +1,4 @@
+import type { CommandData } from "./commandData";
 // Core Game Types
 
 import type { FactionReputation } from "./faction";
@@ -39,7 +40,8 @@ export interface CommandResult {
   success: boolean;
   output: string | string[];
   exitCode?: number;
-  data?: any; // any: required for downstream compatibility
+  /** The structured part of the answer — see ./commandData.ts. Was `any`. */
+  data?: CommandData;
   error?: string;
   timestamp: Date;
   executionTime?: number;

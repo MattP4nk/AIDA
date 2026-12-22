@@ -72,21 +72,52 @@ async function main() {
   // The headline D9 query (missionService.ts:1431). An index that exists but is
   // never chosen is not a fix — ask the planner. Small tables are seq-scanned by
   // choice, so disable seqscan to prove the index is USABLE for this predicate.
-  const plan = await prisma.$transaction(async (tx) => {
-    await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
-    return tx.$queryRawUnsafe<{ "QUERY PLAN": string }[]>(
-      `EXPLAIN SELECT * FROM missions
-       WHERE status = 'available' AND difficulty BETWEEN 1 AND 5
-       ORDER BY difficulty ASC`,
-    );
-  });
-  const planText = plan.map((r) => r["QUERY PLAN"]).join(" ");
+  //
+  // The plan used to be asked against whatever rows the dev DB held. On a fresh
+  // DB mid-suite (2026-12-22) harness rows skewed the statistics and Postgres 18
+  // (skip scan) picked another index, so the check measured ambient data, not
+  // the schema. It now plans against its OWN rows — a realistic spread, ANALYZEd
+  // — inside a transaction that is always rolled back. A bitmap scan on the
+  // index is as much "uses it" as an index scan.
+  class RolledBack extends Error {}
+  const missionsBefore = await prisma.mission.count();
+  let planText = "";
+  let controlText = "";
+  try {
+    await prisma.$transaction(async (tx) => {
+      const statuses = ["available", "available", "active", "completed", "failed"];
+      for (let i = 0; i < 200; i++) {
+        await tx.$executeRawUnsafe(
+          `INSERT INTO missions (id, title, description, type, difficulty, reward, objectives, status, created_at)
+           VALUES ($1, 'plan fixture', 'plan fixture', 'recon', $2, '{}', '[]', $3, now())`,
+          `__d9plan_${process.pid}_${i}`, 1 + (i % 10), statuses[i % statuses.length],
+        );
+      }
+      await tx.$executeRawUnsafe("ANALYZE missions");
+      await tx.$executeRawUnsafe("SET LOCAL enable_seqscan = off");
+      const explain = async (sql: string) =>
+        (await tx.$queryRawUnsafe<{ "QUERY PLAN": string }[]>(`EXPLAIN ${sql}`)).map((r) => r["QUERY PLAN"]).join(" ");
+      planText = await explain(
+        `SELECT * FROM missions WHERE status = 'available' AND difficulty BETWEEN 1 AND 5 ORDER BY difficulty ASC`,
+      );
+      // CONTROL: a predicate the index cannot serve must NOT name it, or the
+      // positive check below could be satisfied by any plan.
+      controlText = await explain(`SELECT * FROM missions WHERE title = 'nothing' ORDER BY created_at`);
+      throw new RolledBack();
+    });
+  } catch (e) {
+    if (!(e instanceof RolledBack)) throw e;
+  }
   if (!planText) throw new Error("EXPLAIN returned 0 rows — vacuous");
   check(
     "planner uses missions_status_difficulty_idx for the D9 headline query",
-    planText.includes("missions_status_difficulty_idx"),
-    planText.replace(/\s+/g, " ").slice(0, 120),
+    /(Index Scan|Bitmap Index Scan) (using|on) missions_status_difficulty_idx/.test(planText),
+    planText.replace(/\s+/g, " ").slice(0, 200),
   );
+  check("CONTROL: an unrelated predicate does not name the index",
+    !!controlText && !controlText.includes("missions_status_difficulty_idx"), controlText.replace(/\s+/g, " ").slice(0, 120));
+  check("the plan fixture rolled back (mission count unchanged)",
+    (await prisma.mission.count()) === missionsBefore, `${missionsBefore} before`);
 
   // ---------------------------------------------------------------- D10
   console.log("\nD10 — missing foreign keys");

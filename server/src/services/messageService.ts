@@ -39,6 +39,7 @@ import {
 } from "../utils/tokenConsumption";
 import { generateAvatar, getCompactAvatar } from "../utils/asciiAvatars";
 import type { AvatarInfo } from "../../../shared/types";
+import type { MessageData, MessageType } from "../../../shared/types/commandData";
 import { moderateBeforePublish } from "../utils/moderationGate";
 import { getSystemUserId } from "../utils/systemUser";
 import { activeMuteMessage } from "../utils/mute";
@@ -46,27 +47,9 @@ import { resolveIdOrPrefix } from "../utils/idPrefix";
 
 // ==================== TYPES ====================
 
-export interface MessageData {
-  id: string;
-  senderId: string;
-  senderUsername?: string;
-  recipientId: string;
-  recipientUsername?: string;
-  subject: string;
-  content: string;
-  timestamp: Date;
-  isRead: boolean;
-  isEncrypted: boolean;
-  encryptionLevel?: number;
-  messageType: MessageType;
-}
+export type { MessageData } from "../../../shared/types/commandData";
 
-export type MessageType =
-  | "private"
-  | "system"
-  | "mission"
-  | "alert"
-  | "faction";
+export type { MessageType } from "../../../shared/types/commandData";
 
 export interface SendMessageOptions {
   subject?: string;
@@ -97,17 +80,7 @@ export interface EncryptionResult {
   key: string;
 }
 
-export interface ChatContact {
-  userId: string;
-  username: string;
-  isOnline: boolean;
-  unreadCount: number;
-  lastMessage: string;
-  lastMessageTime: Date;
-  isContact: boolean;
-  factionId: string | null;
-  avatar: AvatarInfo;
-}
+export type { ChatContact } from "../../../shared/types/commandData";
 
 // ==================== MESSAGE SERVICE CLASS ====================
 

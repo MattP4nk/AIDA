@@ -22,6 +22,7 @@ import { safeExecute } from "../utils/safeExecute";
 import type { ContentDraftService } from "./contentDraftService";
 import { stripPromptBoundaries } from "../utils/aiPromptSanitizer";
 import { CONTENT_DRAFT_SERVICE, PLAYER_MISSION_REPOSITORY } from "../di/tokens";
+import { SYSTEM_USERNAME } from "../utils/systemUserData";
 // ═══════════════════════════════════════════════════════════════
 // Tool Definitions
 // ═══════════════════════════════════════════════════════════════
@@ -643,9 +644,10 @@ export const TOOLS: ToolDefinition[] = [
       const { getService } = await import("../di/container");
       const draftService = getService<ContentDraftService>(CONTENT_DRAFT_SERVICE);
 
-      // Get a valid author ID (use first NPC user)
+      // Get a valid author ID (use first NPC user). SYSTEM is an npc too
+      // (utils/systemUserData.ts) but is not a forum persona.
       const npc = await _prisma.user.findFirst({
-        where: { role: "npc" },
+        where: { role: "npc", username: { not: SYSTEM_USERNAME } },
         select: { id: true },
       });
 

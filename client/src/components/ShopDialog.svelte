@@ -1,6 +1,9 @@
 <script lang="ts">
     import { onMount } from "svelte";
     import { terminalService } from "../services/terminal";
+    import { outputText } from "../services/commandResult";
+    // The shop's wire shape (`shop` command); this file kept its own copy.
+    import type { ShopItemView as ShopItem } from "../../../shared/types/commandData";
     import {
         playerCredits as storeCredits,
         playerLevel as storeLevel,
@@ -9,28 +12,6 @@
 
     export let visible = false;
     export let onClose: () => void;
-
-    interface ShopItem {
-        id: string;
-        name: string;
-        description: string;
-        category: string;
-        price: number;
-        requiredLevel: number;
-        requiredSkills?: { [key: string]: number };
-        effects?: {
-            hackingBonus?: number;
-            stealthBonus?: number;
-            speedBonus?: number;
-            detectionReduction?: number;
-            successRateIncrease?: number;
-            xpMultiplier?: number;
-            creditsMultiplier?: number;
-        };
-        rarity: string;
-        isConsumable: boolean;
-        maxStack: number;
-    }
 
     let items: ShopItem[] = [];
     let filteredItems: ShopItem[] = [];
@@ -162,11 +143,6 @@
             console.error("Purchase failed:", error);
             showMessage("Purchase failed", "error");
         }
-    }
-
-    /** A command's output as one message (it arrives as lines). */
-    function outputText(output: string | string[]): string {
-        return Array.isArray(output) ? output.join("\n") : output;
     }
 
     function showMessage(msg: string, type: "success" | "error" | "info") {

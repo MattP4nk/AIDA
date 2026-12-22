@@ -361,7 +361,7 @@ export class ChatService {
 
       // Sort by last message time (most recent first)
       contacts.sort(
-        (a, b) => b.lastMessageTime.getTime() - a.lastMessageTime.getTime(),
+        (a, b) => new Date(b.lastMessageTime).getTime() - new Date(a.lastMessageTime).getTime(),
       );
 
       return {

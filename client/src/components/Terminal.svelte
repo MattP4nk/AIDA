@@ -2,7 +2,7 @@
     import { onMount, onDestroy, tick } from "svelte";
     import { get } from "svelte/store";
     import { terminalService } from "../services/terminal";
-    import type { CommandResult } from "../../../shared/types";
+    import type { CommandResult, CommandData } from "../../../shared/types";
     import { ReservedPID } from "../../../shared/types";
     import { apiClient } from "../services/api";
     // New ASCII Dialog system
@@ -265,7 +265,8 @@
         | "shop"
         | "equipment"
         | "message" = "none";
-    let dialogData: any = null;
+    /** Only ForumDialog takes data: the command that was typed. */
+    let dialogData: { command: string[] } | null = null;
 
     // Notification panel state
     let showNotifications = false;
@@ -786,7 +787,9 @@
 
             // Check if command wants to open a dialog
             if (result && result.openDialog) {
-                openDialog(result.openDialog, result.data);
+                // Each dialog loads its own data; the result's `data` was passed
+                // as initialData, which no dialog's reads matched.
+                openDialog(result.openDialog);
             }
 
             // Start, advance or clear a connection / hack / file challenge.
@@ -958,30 +961,21 @@
 
     // ==================== CONTEXT UPDATES ====================
 
-    function updateContextFromData(data: any) {
-        // Update terminal context from server response data
-        if (data.user) {
-            username = data.user.username || data.user.name || username;
-        }
-
-        if (data.server) {
-            currentServer = data.server.ip || data.server.name || currentServer;
-        }
-
-        if (data.directory) {
-            currentDir =
-                data.directory.path || data.directory.name || currentDir;
-        }
+    /** The prompt, from `status` (user), connect/disconnect (server, directory). */
+    function updateContextFromData(data: CommandData) {
+        if (data.user) username = data.user.username || username;
+        if (data.server) currentServer = data.server.ip || data.server.name || currentServer;
+        if (data.directory) currentDir = data.directory.path || currentDir;
     }
 
     // ==================== DIALOG MANAGEMENT ====================
 
     function openDialog(
         type: "mail" | "chat" | "forum" | "shop" | "equipment" | "message",
-        data?: any,
+        data?: { command: string[] },
     ) {
         activeDialog = type;
-        dialogData = data;
+        dialogData = data ?? null;
         // Blur terminal background
         if (terminalElement) {
             terminalElement.classList.add("dialog-active");
@@ -1001,15 +995,15 @@
     // ==================== NOTIFICATION HANDLERS ====================
 
     function handleNotificationPanelClick(event: CustomEvent): void {
-        const { category, data } = event.detail;
+        const { category } = event.detail;
         showNotifications = false;
-        if (category === "chat") openDialog("chat", data);
-        else if (category === "mail") openDialog("mail", data);
-        else if (category === "forum") openDialog("forum", data);
+        if (category === "chat") openDialog("chat");
+        else if (category === "mail") openDialog("mail");
+        else if (category === "forum") openDialog("forum");
     }
 
     function handleToastClick(event: CustomEvent): void {
-        const { category, data, command } = event.detail;
+        const { category, command } = event.detail;
 
         // If toast has an action command, fill input
         if (command) {
@@ -1019,9 +1013,9 @@
         }
 
         // Otherwise open appropriate dialog
-        if (category === "chat") openDialog("chat", data);
-        else if (category === "mail") openDialog("mail", data);
-        else if (category === "forum") openDialog("forum", data);
+        if (category === "chat") openDialog("chat");
+        else if (category === "mail") openDialog("mail");
+        else if (category === "forum") openDialog("forum");
     }
 
     // ==================== NOTIFICATION SYSTEM ====================
@@ -1045,13 +1039,13 @@
                 !latestMessage.subject || latestMessage.subject.trim() === "";
 
             if (isChat) {
-                openDialog("chat", null);
+                openDialog("chat");
             } else {
-                openDialog("mail", null);
+                openDialog("mail");
             }
         } else {
             // Default to mail if no messages
-            openDialog("mail", null);
+            openDialog("mail");
         }
 
         clearNotifications();
@@ -1658,17 +1652,9 @@
 
 <!-- ASCII Dialogs -->
 {#if activeDialog === "mail"}
-    <MailDialog
-        visible={true}
-        initialData={dialogData}
-        on:close={closeDialog}
-    />
+    <MailDialog visible={true} on:close={closeDialog} />
 {:else if activeDialog === "chat"}
-    <ChatDialog
-        visible={true}
-        initialData={dialogData}
-        on:close={closeDialog}
-    />
+    <ChatDialog visible={true} on:close={closeDialog} />
 {:else if activeDialog === "forum"}
     <ForumDialog
         visible={true}

@@ -269,8 +269,10 @@ Each was re-verified against source on 2026-09-24; the verdict is marked.
 - **`prisma generate` rewrites `node_modules/@prisma/client`, which `tsx watch` does not
   watch.** After a schema change, restart the dev server or you get `Unknown argument`
   errors that look exactly like code regressions.
-- **`npm run db:reset` is destructive** (`db push --force-reset` + seed). Never point it
-  at the dev database — it has real accounts.
+- **`npm run db:reset` is destructive** (`db push --force-reset` + seed). As of 2026-12-22 the
+  maintainer declared all dev-DB data test data and the dev DB was reset with it (MD1); it is
+  sanctioned there now, and the fresh-DB suite is the seed's test. Still stop the dev server
+  first (it caches DB state in memory) and restart it after. Never against anything else.
 - **The client build now REQUIRES `VITE_API_URL`** — but only for
   `mode === "production"` ([vite.config.ts:13](client/vite.config.ts:13)). The dev
   fallback `http://localhost:3001/api` is still live in

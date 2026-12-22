@@ -47,6 +47,9 @@
         close();
         break;
       case "Tab":
+        // A field that handles Tab itself (MailDialog's TO: completion)
+        // prevents the default; the focus trap must not move focus anyway.
+        if (event.defaultPrevented) break;
         event.preventDefault();
         handleTabKey(event.shiftKey);
         break;

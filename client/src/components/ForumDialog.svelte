@@ -6,7 +6,8 @@
     // ==================== PROPS ====================
 
     export let visible: boolean = false;
-    export let initialData: any = null;
+    /** The command typed in the terminal (commandResult.ts DIALOG_COMMANDS). */
+    export let initialData: { command?: string[] } | null = null;
 
     // ==================== EVENTS ====================
 
@@ -43,13 +44,13 @@
     // ==================== LIFECYCLE ====================
 
     onMount(() => {
-        if (initialData?.forumId && initialData?.postId) {
-            runCommand(`forum read ${initialData.forumId} ${initialData.postId}`);
-            nav.forumId = initialData.forumId;
-            nav.postId = initialData.postId;
-        } else if (initialData?.forumId) {
-            runCommand(`forum access ${initialData.forumId}`);
-            nav.forumId = initialData.forumId;
+        // Run what was typed: `forum read 3 abc` opens on that post. This
+        // looked for `forumId` / `postId`, which nothing sent — the terminal
+        // passes `{ command }` — so every forum command opened the index
+        // (2026-12-22). runCommand sets the navigation from the command.
+        const typed = initialData?.command;
+        if (typed && typed.length > 1) {
+            runCommand(["forum", ...typed.slice(1)].join(" "));
         } else {
             runCommand("forum");
         }

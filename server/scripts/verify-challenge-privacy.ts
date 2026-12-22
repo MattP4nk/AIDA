@@ -140,7 +140,11 @@ async function main() {
     console.log("\nCP-5 — the paths not driven here, in source");
     const hackSrc = stripComments(readFileSync("src/services/commandModules/hackCommands.ts", "utf8"));
     const netSrc = stripComments(readFileSync("src/services/commandModules/networkCommands.ts", "utf8"));
-    check("hack start wraps its challenge", /challenge:\s*result\.challenge\s*&&\s*publicChallenge\(result\.challenge\)/.test(hackSrc));
+    // A conditional spread since 2026-12-22 (CommandResult.data typing): the
+    // key is omitted rather than sent as `undefined`.
+    check("hack start wraps its challenge",
+      /result\.challenge\s*\?\s*\{\s*challenge:\s*publicChallenge\(result\.challenge\)\s*\}/.test(hackSrc) &&
+        !/challenge:\s*result\.challenge\b/.test(hackSrc));
     check("connect wraps its challenge", /connectionChallenge:\s*publicChallenge\(challenge\)/.test(netSrc));
     const raw = [hackSrc, netSrc].flatMap((s) => s.match(/\b(nextChallenge|connectionChallenge):\s*(?!publicChallenge\()[a-z][\w.]*/g) ?? []);
     check("no other client-bound challenge key is assigned a raw value", raw.length === 0, raw.join(" | "));

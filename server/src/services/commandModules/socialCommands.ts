@@ -1,3 +1,4 @@
+import type { MessageData } from "../../../../shared/types/commandData";
 import { Command, CommandResult } from "../../../../shared/types";
 import { CommandModule, CommandContext } from "./interface";
 import { successResult, errorResult } from "./helpers";
@@ -27,6 +28,11 @@ export class SocialCommandsModule implements CommandModule {
   public category = "social";
   public commands: Set<string> = new Set([
     "msg",
+    // Synonyms of msg. The client always opened the chat dialog for these
+    // and dropped any text typed after them; with arguments they now come
+    // here (client commandResult.ts SEND_WITH_ARGS, 2026-12-22).
+    "dm",
+    "message",
     "mail",
     "inbox",
     "forum",
@@ -41,6 +47,8 @@ export class SocialCommandsModule implements CommandModule {
   ): Promise<CommandResult> {
     switch (command.command) {
       case "msg":
+      case "dm":
+      case "message":
         return await this.handleMsg(command, context);
       case "mail":
         return await this.handleMail(command, context);
@@ -192,7 +200,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `${personaGlyph} Message sent to ${personaName} (1 token consumed). They will reply shortly.`,
-          data: { messageId: tokenResult.messageId },
           timestamp: new Date(),
         };
       }
@@ -215,7 +222,7 @@ export class SocialCommandsModule implements CommandModule {
       output: result.success
         ? `${recipientGlyph} ${result.message}`
         : result.message,
-      data: result.data,
+      ...(result.success && result.data?.message ? { data: { message: result.data.message as MessageData } } : {}),
       timestamp: new Date(),
     };
   }
@@ -256,7 +263,7 @@ export class SocialCommandsModule implements CommandModule {
       return {
         success: true,
         output: render(list("SENT MESSAGES", items, 50)).split("\n"),
-        data: result.data,
+        data: { messages: result.data.messages as MessageData[] },
         timestamp: new Date(),
       };
     }
@@ -271,6 +278,24 @@ export class SocialCommandsModule implements CommandModule {
       const result = await messageService.markAsRead(messageId, userId);
 
       return result.success ? successResult(result.message) : errorResult(result.message);
+    }
+
+    // The recipient's (or sender's) own decryption, with the stored key.
+    // MailDialog's decrypt button ran `crack <id>` — the THIRD-PARTY attack,
+    // which only starts a background process and never returns the body — so
+    // it always reported failure. `requestDecryption` existed for this and
+    // had zero callers (2026-12-22).
+    if (subCommand === "decrypt") {
+      const messageId = command.args[1];
+      if (!messageId) {
+        return errorResult("Usage: mail decrypt <messageId>");
+      }
+      const result = await messagesSvc().requestDecryption(messageId, userId);
+      const content: unknown = result.data?.content;
+      if (!result.success || typeof content !== "string") {
+        return errorResult(result.message || "Failed to decrypt message");
+      }
+      return { success: true, output: content, data: { content }, timestamp: new Date() };
     }
 
     if (subCommand === "delete") {
@@ -382,7 +407,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `${personaGlyph} Mail sent to ${personaName} (1 token consumed). They will reply shortly.`,
-          data: { messageId: tokenResult.messageId },
           timestamp: new Date(),
         };
       }
@@ -405,7 +429,6 @@ export class SocialCommandsModule implements CommandModule {
       output: result.success
         ? `${mailGlyph} ${result.message}`
         : result.message,
-      data: result.data,
       timestamp: new Date(),
     };
   }
@@ -435,7 +458,7 @@ export class SocialCommandsModule implements CommandModule {
     return {
       success: true,
       output: render(list("INBOX", items, 50)).split("\n"),
-      data: result.data,
+      data: { messages: result.data.messages as MessageData[] },
       openDialog: "mail",
       timestamp: new Date(),
     };
@@ -540,7 +563,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { forums },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -572,7 +594,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { scanResult: result },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -653,7 +674,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { access },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -673,7 +693,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Successfully registered on forum as '${handle}'`,
-          data: { forumId, handle },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -718,7 +737,6 @@ export class SocialCommandsModule implements CommandModule {
             `Title: ${post.title}`,
             `Post ID: ${post.id}`,
           ],
-          data: { post },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -775,7 +793,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { post },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -810,7 +827,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { posts },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -826,7 +842,7 @@ export class SocialCommandsModule implements CommandModule {
           return errorResult("Usage: forum reply <forumId> <postId> <content>");
         }
 
-        const reply = await forumService.createReply(
+        await forumService.createReply(
           userId,
           forumId,
           postId,
@@ -836,7 +852,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Reply posted successfully`,
-          data: { reply },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -870,7 +885,6 @@ export class SocialCommandsModule implements CommandModule {
           return {
             success: true,
             output: `✓ Vote recorded. Reply now has ${result.newVoteCount} votes`,
-            data: { vote: result },
             openDialog: "forum",
             timestamp: new Date(),
           };
@@ -898,7 +912,6 @@ export class SocialCommandsModule implements CommandModule {
           return {
             success: true,
             output: `✓ Vote recorded. Post now has ${result.newVoteCount} votes`,
-            data: { vote: result },
             openDialog: "forum",
             timestamp: new Date(),
           };
@@ -933,11 +946,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: {
-            posts: result.posts,
-            total: result.total,
-            hasMore: result.hasMore,
-          },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -953,7 +961,7 @@ export class SocialCommandsModule implements CommandModule {
           return errorResult("Usage: forum report <forumId> <postId> <reason>");
         }
 
-        const report = await forumService.moderation.reportContent(
+        await forumService.moderation.reportContent(
           userId,
           forumId,
           postId,
@@ -964,7 +972,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Report submitted`,
-          data: { report },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -998,11 +1005,6 @@ export class SocialCommandsModule implements CommandModule {
           return {
             success: true,
             output: render(output).split("\n"),
-            data: {
-              reports: result.reports,
-              total: result.total,
-              hasMore: result.hasMore,
-            },
             openDialog: "forum",
             timestamp: new Date(),
           };
@@ -1024,7 +1026,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { reports },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -1044,7 +1045,7 @@ export class SocialCommandsModule implements CommandModule {
           return errorResult("Usage: forum resolve <forumId> <reportId> dismiss|action");
         }
 
-        const report = await forumService.moderation.resolveReport(
+        await forumService.moderation.resolveReport(
           userId,
           forumId,
           reportId,
@@ -1054,7 +1055,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Report resolved`,
-          data: { report },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -1074,7 +1074,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Post ${post.isPinned ? "pinned" : "unpinned"}`,
-          data: { post },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -1094,7 +1093,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Thread ${(post as any).isLocked ? "locked" : "unlocked"}`,
-          data: { post },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -1167,7 +1165,7 @@ export class SocialCommandsModule implements CommandModule {
           return errorResult("Usage: forum edit <forumId> <postId> <content>");
         }
 
-        const post = await forumService.moderation.editPost(
+        await forumService.moderation.editPost(
           userId,
           forumId,
           postId,
@@ -1177,7 +1175,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Post updated`,
-          data: { post },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -1212,11 +1209,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: {
-            members: result.members,
-            total: result.total,
-            hasMore: result.hasMore,
-          },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -1255,7 +1247,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { member },
           openDialog: "forum",
           timestamp: new Date(),
         };
@@ -1372,7 +1363,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          data: { proxies },
           timestamp: new Date(),
         };
       }
@@ -1406,7 +1396,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(lines).split("\n"),
-          data: { connection },
           timestamp: new Date(),
         };
       }
@@ -1436,7 +1425,6 @@ export class SocialCommandsModule implements CommandModule {
           return {
             success: true,
             output: render(lines).split("\n"),
-            data: { status },
             timestamp: new Date(),
           };
         }
@@ -1460,7 +1448,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(lines).split("\n"),
-          data: { status },
           timestamp: new Date(),
         };
       }

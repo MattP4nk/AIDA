@@ -303,7 +303,9 @@ export class PlayerInfoCommandsModule implements CommandModule {
     return {
       success: true,
       output,
-      data: { user, progress: user.progress },
+      // The prompt reads the username; this sent the whole user record and
+      // the progress row, which nothing read.
+      data: { user: { username: user.username } },
       timestamp: new Date(),
     };
   }
@@ -354,7 +356,6 @@ export class PlayerInfoCommandsModule implements CommandModule {
     return {
       success: true,
       output,
-      data: { skills: progress },
       timestamp: new Date(),
     };
   }
@@ -377,7 +378,6 @@ export class PlayerInfoCommandsModule implements CommandModule {
             48,
           ),
         ),
-        data: { players: [], count: 0 },
         timestamp: new Date(),
       };
     }
@@ -396,7 +396,6 @@ export class PlayerInfoCommandsModule implements CommandModule {
     return {
       success: true,
       output,
-      data: { players, count: players.length },
       timestamp: new Date(),
     };
   }
@@ -423,10 +422,6 @@ export class PlayerInfoCommandsModule implements CommandModule {
     return {
       success: true,
       output,
-      data: {
-        serverId: connection.serverId,
-        serverName: connection.server.name,
-      },
       timestamp: new Date(),
     };
   }

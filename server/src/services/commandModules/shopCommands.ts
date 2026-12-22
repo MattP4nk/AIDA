@@ -239,7 +239,10 @@ export class ShopCommandsModule implements CommandModule {
     return {
       success: true,
       output,
-      data: { inventory, bonuses },
+      // EquipmentDialog reads the inventory from `scripts`; its bonuses come
+      // from `equipment` (full CombinedBonuses). These were the partial
+      // effects sum, under the same key.
+      data: { inventory },
       timestamp: new Date(),
     };
   }
@@ -368,7 +371,6 @@ export class ShopCommandsModule implements CommandModule {
     return {
       success: result.success,
       output: result.message,
-      data: result,
       timestamp: new Date(),
     };
   }
@@ -396,7 +398,6 @@ export class ShopCommandsModule implements CommandModule {
     return {
       success: result.success,
       output: result.message,
-      data: result,
       timestamp: new Date(),
     };
   }
@@ -417,7 +418,6 @@ export class ShopCommandsModule implements CommandModule {
     return {
       success: result.success,
       output: result.message,
-      data: result.effects,
       timestamp: new Date(),
     };
   }
@@ -451,7 +451,6 @@ export class ShopCommandsModule implements CommandModule {
     return {
       success: result.success,
       output: result.message,
-      data: result.effects,
       timestamp: new Date(),
     };
   }

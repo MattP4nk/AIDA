@@ -41,15 +41,8 @@ export interface EquipmentResult {
 /**
  * Combined bonuses from all equipped items
  */
-export interface CombinedBonuses {
-  hackingBonus: number;
-  stealthBonus: number;
-  speedBonus: number;
-  detectionReduction: number;
-  successRateIncrease: number;
-  xpMultiplier: number;
-  creditsMultiplier: number;
-}
+import type { CombinedBonuses } from "../../../shared/types/commandData";
+export type { CombinedBonuses };
 
 /**
  * Service for managing player equipment.

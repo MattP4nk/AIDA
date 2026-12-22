@@ -1,54 +1,17 @@
 <script lang="ts">
+    // Wire shapes of `scripts` and `equipment` (shared/types/commandData.ts);
+    // this file kept local copies, one of which typed a date as a Date.
+    import type {
+        ShopItemView as ShopItem,
+        InventoryEntryView as InventoryItem,
+        EquippedSlots as Equipment,
+        CombinedBonuses as Bonuses,
+    } from "../../../shared/types/commandData";
     import { onMount } from "svelte";
     import { terminalService } from "../services/terminal";
 
     export let visible = false;
     export let onClose: () => void;
-
-    interface ShopItem {
-        id: string;
-        name: string;
-        description: string;
-        category: string;
-        price: number;
-        requiredLevel: number;
-        effects?: {
-            hackingBonus?: number;
-            stealthBonus?: number;
-            speedBonus?: number;
-            detectionReduction?: number;
-            successRateIncrease?: number;
-            xpMultiplier?: number;
-            creditsMultiplier?: number;
-        };
-        rarity: string;
-        isConsumable: boolean;
-    }
-
-    interface InventoryItem {
-        itemId: string;
-        item: ShopItem;
-        quantity: number;
-        acquiredAt: Date;
-    }
-
-    interface Equipment {
-        TOOL?: string;
-        SOFTWARE?: string;
-        EXPLOIT?: string;
-        DEFENSE?: string;
-        UPGRADE?: string;
-    }
-
-    interface Bonuses {
-        hackingBonus: number;
-        stealthBonus: number;
-        speedBonus: number;
-        detectionReduction: number;
-        successRateIncrease: number;
-        xpMultiplier: number;
-        creditsMultiplier: number;
-    }
 
     let inventory: InventoryItem[] = [];
     let equipment: Equipment = {};

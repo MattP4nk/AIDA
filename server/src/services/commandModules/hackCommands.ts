@@ -459,10 +459,9 @@ export class HackCommandsModule implements CommandModule {
         ? result.output.join("\n")
         : result.output || "Exploit ready. Security challenge initiated.",
                 data: {
-                  sessionId: result.session?.id,
+                  ...(result.session ? { sessionId: result.session.id, totalLayers: result.session.totalLayers } : {}),
                   targetIp,
-                  challenge: result.challenge && publicChallenge(result.challenge),
-                  totalLayers: result.session?.totalLayers,
+                  ...(result.challenge ? { challenge: publicChallenge(result.challenge) } : {}),
                 },
                 suggestedCommand: cbSubmitCmds[cbChallengeType] || "crack.submit",
                 soundEvent: "alert",
@@ -568,7 +567,9 @@ export class HackCommandsModule implements CommandModule {
       ],
       data: {
         ...(result.nextChallenge ? { nextChallenge: publicChallenge(result.nextChallenge) } : {}),
-        ...(result.finalResult ? { ...result.finalResult, hackResolved: true } : {}),
+        // Only the flag: the client clears the hack panel on it and reads
+        // nothing else. The whole HackResult used to be spread in, unchecked.
+        ...(result.finalResult ? { hackResolved: true } : {}),
       },
       timestamp: new Date(),
     };
@@ -600,7 +601,9 @@ export class HackCommandsModule implements CommandModule {
       ],
       data: {
         ...(result.nextChallenge ? { nextChallenge: publicChallenge(result.nextChallenge) } : {}),
-        ...(result.finalResult ? { ...result.finalResult, hackResolved: true } : {}),
+        // Only the flag: the client clears the hack panel on it and reads
+        // nothing else. The whole HackResult used to be spread in, unchecked.
+        ...(result.finalResult ? { hackResolved: true } : {}),
       },
       timestamp: new Date(),
     };
@@ -632,7 +635,9 @@ export class HackCommandsModule implements CommandModule {
       ],
       data: {
         ...(result.nextChallenge ? { nextChallenge: publicChallenge(result.nextChallenge) } : {}),
-        ...(result.finalResult ? { ...result.finalResult, hackResolved: true } : {}),
+        // Only the flag: the client clears the hack panel on it and reads
+        // nothing else. The whole HackResult used to be spread in, unchecked.
+        ...(result.finalResult ? { hackResolved: true } : {}),
       },
       timestamp: new Date(),
     };
@@ -673,7 +678,6 @@ export class HackCommandsModule implements CommandModule {
     return {
       success: result.success,
       output: result.output || ["Hack session aborted."],
-      data: result.result,
       timestamp: new Date(),
     };
   }

@@ -3899,8 +3899,8 @@ Write them per-refactor, immediately before touching the code:
         message TWICE — REST and socket), `hack:attempt`/`hack:result` (`gameState.attemptHack`
         POSTed to `/hack/attempt`), 27 `apiClient` methods, gameState's whole file-system section,
         five unused types in `shared/types/socket.ts`, `validateMessageInput`, the message limiter.
-        **Still open:** `CommandResult.data` (reply and push) is `any` — typing the challenge/
-        session payloads is its own wire-format job. `forum:new-post`/`-reply` are still
+        **Still open:** ~~`CommandResult.data` (reply and push) is `any`~~ CLOSED 2026-12-22 (see
+        "CommandResult.data TYPED" below). `forum:new-post`/`-reply` are still
         ORPHANED BY ROOM (sent to `forum:<id>`, which nothing joins) — needs a decision on who
         may join a forum's room. Inherited from A2: `MissionObjective`'s `progress`/`required`
         vs `current`.
@@ -3931,6 +3931,37 @@ Write them per-refactor, immediately before touching the code:
         **Open question:** the `missions` slice (full state + a delta on every mission change) has
         ZERO client readers — `playerMissions` is exported and unread; missions are shown only by
         commands. Keep it for a planned missions HUD, or delete the slice and its delta?
+      - [x] **`CommandResult.data` TYPED (2026-12-22).** It was `any` from ~80 producers to a
+        dozen client readers. `shared/types/commandData.ts` is the contract, written from the
+        READERS (applyChallengeState, the prompt, Shop/Equipment/Mail/Chat dialogs); every key is
+        optional and a literal carrying an unread key is a compile error. `PublicChallenge`,
+        `MessageData`/`MessageType`/`ChatContact`, `ItemEffects`, `CombinedBonuses` moved to it
+        from the server and are re-exported where they were. NOT a security boundary — TS accepts
+        a wider object, so `publicChallenge()` is still what strips answers.
+        **Typing it surfaced four dead user flows, all since v1.0:**
+        1. The chat dialog never had contacts: it read `initialData.contacts`, and from the
+           terminal `initialData` was `{ command }`. It now runs `chat` itself.
+        2. `msg <user> <text>` typed in the terminal opened the chat dialog and sent NOTHING (the
+           dialog never read the command). `msg|message|dm` with arguments now go to the server;
+           `dm`/`message` were not server commands at all and are now msg synonyms.
+        3. Every `forum …` command opened the forum index (ForumDialog read `forumId`/`postId`,
+           never sent). It now runs the typed command.
+        4. MailDialog's decrypt ran `crack <id>` — the third-party attack, which starts a process
+           and never returns a body — so decrypting your own mail always failed. New
+           `mail decrypt <id>` calls `requestDecryption`, which had zero callers.
+        Also deleted ~35 unread payloads (every forum body, votes, reports, proxies, a whole
+        `HackResult` spread into hack replies, the full user+progress record on `status`) and the
+        `initialData` props of Mail/ChatDialog. MailDialog's "[TAB for contacts]" had no handler
+        and an always-empty list; it now loads the chat dialog's list (`chat`: accepted contacts
+        first, then conversation partners) and TAB completes/cycles the TO: field. That needed
+        `AsciiDialog`'s window-level focus trap to skip a Tab a field already `preventDefault`ed. Golden master re-recorded for
+        exactly two `dataKeys` (status −progress, skills −skills); outputs byte-identical.
+        Pinned by `verify-command-data` (33; negative control against HEAD: 10 red — all four
+        `any` passthroughs, every routing/wiring fix, the decrypt path).
+        **Remaining trust points:** `MessageOperationResult.data` in messageService is still
+        `any`, so socialCommands casts `as MessageData` in three places — typing the service's
+        result is the next step. The server's `openDialog: "forum"` on forum results is
+        unreachable (the terminal intercepts `forum` before the server sees it).
       - [x] **Notification taxonomy CONVERGED (2026-12-22).** There were THREE vocabularies, not
         two: shared `NotificationType` (severity), the server's persisted `category` (untyped
         strings), the client's `type` (source). Findings:
@@ -4544,10 +4575,12 @@ Write them per-refactor, immediately before touching the code:
         in the same second were byte-identical (`iat` is 1-second, HMAC deterministic,
         `userSession.token` @unique) — login right after register 409'd, and a same-second refresh
         signed the user out. Every token now carries a random `jwtid`.
-      - [ ] **Open question — session TTL.** `SESSION_TTL_MS` (24h, was 3 literals) is not derived
+      - [x] **CLOSED (verified 2026-12-22): session expiry is read from the token's own `exp`**
+        (`authService.ts` ~:93-104), so it follows `JWT_EXPIRES_IN`. Original entry: `SESSION_TTL_MS` (24h, was 3 literals) is not derived
         from `config.JWT_EXPIRES_IN`; deriving it changes behaviour if the deployed .env differs,
         which cannot be checked here.
-      - [ ] **Logout sets `isOnline: false`** even when the user has other active sessions.
+      - [x] **Logout sets `isOnline: false`** even when the user has other active sessions. —
+        FIXED (verified 2026-12-22): only when `liveSocketCount(userId) === 0` (`authService.ts` ~:453).
       - [ ] Registration's `playerProgress.create` is still one of CLAUDE.md §3's direct writes —
         now in one service, the natural place to route it through PlayerProgressRepository.
 - [x] **A8 (index.ts) DONE — 367ec80, 894e546.** Re-verified against source 2026-10-07:
@@ -4615,6 +4648,123 @@ regressions — this phase is behaviour-preserving by definition.
 ---
 
 ## Phase 8 — Feature completion & improvement
+
+### Maintainer decisions 2026-12-22 (answers to the end-of-Phase-7 questions)
+
+- [x] **MD1 — Reset the dev DB clean. DONE 2026-12-22** (`npm run db:reset`, dev server stopped first and restarted after; seed: 34+4 servers, 6 forums, 5 personas, 9 key fragments).
+      **The first fresh-DB suite run found two real defects, both fixed:**
+      1. **The seed never created the SYSTEM user**, so a fresh world minted it mid-game
+         (`check-fixture-leaks`: "left behind: SYSTEM"). It was also created as an ACTIVE
+         `player`, so `role: { not: "npc" }` player queries (admin players, the AI's
+         `get_players`) listed it. Now one definition (`utils/systemUserData.ts`: inactive
+         `npc`) used by the runtime upsert and the seed; the AI forum-post tool's unordered
+         `findFirst({ role: "npc" })` excludes it. Pinned by `verify-system-user` (9; the
+         lazily-created row it replaced fails 2).
+      2. **`verify-phase3-schema`'s D9 plan check measured ambient data.** With harness rows
+         ANALYZEd mid-run, Postgres 18 (skip scan) chose another index. The check now plans
+         against its own 200 rows in an always-rolled-back transaction, accepts a bitmap scan
+         on the index, has a control predicate, and asserts the mission count is unchanged.
+         Negative control (`lower(status)` predicate) goes red. All data in it is test data (maintainer, 2026-12-22), so
+      `npm run db:reset` is now sanctioned for the dev DB. This also settles the 11,429 audit rows
+      whose `ip_address` held a server id / "local": they go with the reset. CLAUDE.md's "it has
+      real accounts" warning is updated accordingly.
+- [ ] **MD2 — Forum live rooms: join by ACCESS.** There is no forum join command, so a player
+      joins `forum:<id>` when `forum access <id>` succeeds (all of that user's sockets —
+      `io.in(user:<id>).socketsJoin`). Leave on losing access.
+- [ ] **MD3 — One victim alert per detected hack:** the critical security alert survives; the
+      attacker is named only when the evidence is high.
+- [ ] **MD4 — KEEP the `missions` state slice.** All UI and HUDs will be updated; it gets a reader
+      then. Not dead code — a planned consumer.
+- [ ] **MD5 — Dialog auto-open:** mail must NOT open the mail dialog automatically; an incoming
+      CHAT message SHOULD open the chat dialog. Delete the unreachable server `openDialog` on
+      forum/chat results as part of this.
+- [ ] **MD6 (= U5) — `whois` credits: gate behind a skill.** Defence-based; when the target is
+      extra hard, a minigame. Holding evidence or traces of that player's hacking makes it easier.
+- [ ] **MD7 (= A6) — capacity.** Maintainer asked how many concurrent players one instance holds.
+      Not measured — needs a load test (N socket clients, realistic command mix; p95 latency,
+      event-loop lag, DB pool wait, AI queue depth). See the AI-lane finding below; that is the
+      first limit to bite.
+- [ ] **MD8 — Skill economy: relative awards, failures included.** Failing a hard target teaches
+      (+1), failing an easy one does not; missions compare `difficulty * 10` with the named skill.
+- [ ] **MD9 — Deploy target / CI images:** decide after all changes are finished.
+- [ ] **GEN — CONTENT GENERATION CONTROL for a shared world (raised 2026-12-22).** Most players
+      share one world, so content should be generated once per world object, not once per
+      player or per process. What exists today, verified in source:
+      - **Server enrichment is re-run after every restart.** Tier 1 (static) is idempotent by file
+        count, but Tier 2 AI enrichment is gated ONLY by the in-memory `aiEnrichedServers` Set
+        (`serverContentService.ts` ~:159/:201/:282). Every restart re-enriches every server that
+        is visited again. Persist it (an `enrichedAt` column on the server).
+      - **Every player's first visit enqueues URGENT** (`networkCommands.ts` handleConnect,
+        `isFirstVisit` is per PLAYER), and `scan` enqueues every discovered server. Enqueue
+        dedups only pending jobs; with the persisted flag, an enriched server should never enqueue.
+      - **Mission infrastructure is generated per player** (`generateMissionFilesWithAI`,
+        `generatedForUserId`). Prefer shared targets with per-player planted files.
+      Control to build:
+      - **GEN1 — a world-level generation budget:** a per-hour cap per content kind (server prose,
+        mission files, forum posts, persona actions, dungeons), visible on the admin health
+        endpoint; over budget → static/template content, never an error.
+      - **GEN2 — priority classes on the generation lane:** a player waiting (connect, mission
+        accept) > ambient world (forums, personas) > pre-warm (scan). Ambient yields first.
+      - **GEN3 — generate once, reuse:** persisted enrichment flag; content-hash reuse for
+        repeated prompts; seeded/static pools first, AI as enrichment, never the only source.
+      - **Verify:** a restart does not re-enrich; N players connecting to one server cause one
+        generation; an exhausted budget degrades to static content.
+- [ ] **SEED — the seed, for generation and interaction (raised 2026-12-22).** The seed
+      (`prisma/seed.ts`, ~3000 lines) builds NPC users, factions, personas, the topology, Tier 1
+      static content, forums, persona posts, shop, censorship rules, config and key fragments.
+      Make it carry more of the world so less must be generated live, and give new players a way
+      to find each other:
+      - **SEED1 — pre-authored content pools** the generators draw from before calling the AI:
+        server file sets per role, mission briefings/targets, forum thread starters, NPC mail.
+      - **SEED2 — a starter social space.** A new player's `forum scan` found 1 forum, with 5 others
+        locked behind Level 2-4 (observed 2026-12-22). Seed a level-1 public forum/hub and
+        starter threads, so players meet before they can hack each other.
+      - **SEED3 — interaction hooks:** faction recruitment boards, co-op-friendly starter targets,
+        seeded NPC contacts that answer `msg`, so a fresh world has someone to talk to.
+      - **SEED4 — the seed stays idempotent and fast**, with the fresh-DB suite as its test: after
+        `npm run db:reset` the full `npm run verify` must pass.
+- [x] **AI MODEL REPLACED 2026-12-22: `AI_MODEL=deepseek-v4.1-flash`** (maintainer). Probed:
+      ~0.6-1.2s per moderation verdict and per short JSON generation. **Turning the AI back on
+      exposed three defects, all fixed the same day:**
+      1. **Moderation blocked gameplay.** The prompt ("flag … personal information, exploits")
+         did not know it was a hacking game: in-game passwords, access keys and "crack the vault"
+         were judged unsafe and HIDDEN. One game-aware `MODERATION_SYSTEM_PROMPT` in aiService
+         (was two copies: delivery + re-check) flags only real-world harm. Manual eval
+         `scripts/eval-moderation.ts` (live model, NOT in the suite): 9/9; the old prompt failed
+         the 3 gameplay cases.
+      2. **The Architect had no account** until it first acted (minted mid-suite). The seed now
+         resolves every persona's account with the runtime `resolveAiPersonaUserId`.
+      3. (SYSTEM, see MD1.) `verify-system-user` covers both: 12/12 after a reset with the new
+         seed; 6 red after a reset with the HEAD seed (dev server stopped for both).
+- [x] **(was) AI IS DOWN: `nemotron-3-nano:30b` is RETIRED on Ollama Cloud (found 2026-12-22).**
+      Every call returns `410 Gone`; ollama.com/api/tags lists only `nemotron-3-super` and
+      `nemotron-3-ultra` of that family. Everything runs on fallbacks: static content, and every
+      moderation `unavailable` -> published + re-check + eventually the admin review queue. The
+      maintainer must change `AI_MODEL` in `server/.env` (unreadable here). Do this before MOD/GEN;
+      MOD2's moderation model is a second choice from the same list. Consider: the 410 should be a
+      loud health signal (admin health endpoint), not a debug line per call.
+- [ ] **MOD — AI MODERATION: TRIAGE + OWN LANE (decided 2026-12-22, options 1 + 2).**
+      Today every chat message, mail, forum post and reply is one full model call
+      (`aiService.moderate` via `utils/moderationGate.ts`) through the SAME two slots
+      (`MAX_CONCURRENT_REQUESTS = 2`, queue 30) that serve NPC replies and content generation.
+      A `msg` took 2-3s in the browser; under chat load it starves generation, and a wait past
+      `MODERATION_DELIVERY_TIMEOUT_MS` (10s) publishes unmoderated AND queues a re-check — a
+      second call.
+      - **MOD1 — local triage first.** A cheap, synchronous classifier decides `clean` /
+        `suspicious`; only `suspicious` content reaches the model. Signals: URLs/IPs/emails/phone
+        numbers (PII), censorship-rule near-misses, length, repetition/flooding, encoding tricks
+        (base64, zero-width chars, homoglyphs). Short plain chat never costs a call. Forum posts
+        (public, persistent) may use a lower bar than 1:1 chat.
+      - **MOD2 — a dedicated moderation lane.** Its own slot pool and its own small model
+        (configurable `AI_MODERATION_MODEL`), so moderation never queues behind generation and
+        generation never waits on chat. The re-check queue moves to this lane too.
+      - **Keep the S7 policy intact:** safe → publish; unsafe → hide before delivery; unavailable
+        → publish + re-check, escalate to the admin review queue if abandoned. Triage `clean` is
+        a new, documented outcome, not a silent fail-open — count it.
+      - **Verify:** a harness proving clean chat makes zero AI calls, suspicious content makes
+        exactly one on the moderation lane, and a saturated generation lane does not delay a
+        moderated message. Negative-control by routing moderation back to the shared lane.
+
 
 - [ ] **HACK ALERTS NEVER REACH THE VICTIM (found 2026-09-24, A3 orphan audit).**
       In a hacking game, a player is never told they were hacked. The whole client side already

@@ -8,14 +8,9 @@
  * reads only type, displayText, hints and timeLimit. This is a WHITELIST:
  * a field added to a challenge later stays server-side until added here.
  */
-export interface PublicChallenge {
-  type: string;
-  difficulty: number;
-  displayText: string[];
-  hints: string[];
-  timeLimit: number;
-  maxAttempts: number;
-}
+// The type lives in shared/types/commandData.ts — it is the wire contract.
+import type { PublicChallenge } from "../../../shared/types/commandData";
+export type { PublicChallenge };
 
 export function publicChallenge(c: PublicChallenge): PublicChallenge {
   return {

@@ -1,0 +1,247 @@
+/**
+ * `CommandResult.data` is typed, and what it carries is what its readers read.
+ *
+ * It was `any` from ~80 producers to a dozen client readers (2026-12-22).
+ * Typing it against the READERS (shared/types/commandData.ts) turned up:
+ *   - the chat dialog never had contacts: it read `initialData.contacts`,
+ *     and from the terminal `initialData` was always `{ command }`;
+ *   - `msg <user> <text>` typed in the terminal opened the chat dialog and
+ *     sent nothing — the dialog never read the command it was given;
+ *   - every `forum …` command opened the forum index (it looked for
+ *     `forumId`/`postId`, which nothing sent);
+ *   - MailDialog's decrypt ran `crack <id>`, the third-party attack, which
+ *     never returns the body — it always failed; `requestDecryption`, the
+ *     recipient's own path, had zero callers;
+ *   - ~35 payloads no client read (forum bodies, votes, reports, the full
+ *     user record on `status`, a whole HackResult spread into hack replies).
+ *
+ * CD-1 proves at the TYPE level that no producer hands `data` an `any`.
+ * CD-3 drives the real wire with three players. Needs the dev server.
+ */
+import "reflect-metadata";
+import { PrismaClient } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import ts from "typescript";
+import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
+import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { runSocketCommand, replyText, type SocketCommandReply } from "./lib/socket-command";
+import { stripComments } from "./lib/strip-comments";
+
+const prisma = new PrismaClient();
+const BASE = "http://localhost:3001";
+let pass = 0, fail = 0;
+function check(n: string, ok: boolean, d = "") {
+  if (ok) { pass++; console.log(`  [PASS] ${n}${d ? ` — ${d}` : ""}`); }
+  else { fail++; console.log(`  [FAIL] ${n}${d ? ` — ${d}` : ""}`); }
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const here = (rel: string) => new URL(rel, import.meta.url).pathname;
+
+/** The keys `CommandData` declares, read from the shared file itself. */
+function declaredKeys(): Set<string> {
+  const file = here("../../shared/types/commandData.ts");
+  const src = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+  const keys = new Set<string>();
+  src.forEachChild((n) => {
+    if (ts.isInterfaceDeclaration(n) && n.name.text === "CommandData") {
+      for (const m of n.members) if (m.name) keys.add(m.name.getText(src));
+    }
+  });
+  return keys;
+}
+
+async function main() {
+  console.log("\n=== CommandResult.data — typed, and read ===");
+  const KEYS = declaredKeys();
+  check("PRECONDITION: CommandData declares keys", KEYS.size > 10, `${KEYS.size} keys`);
+
+  // ── CD-1 no producer passes `any` ──────────────────────────────────
+  console.log("\nCD-1 — every `data` a command returns has a real type");
+  {
+    const cfgPath = here("../tsconfig.json");
+    const cfg = ts.getParsedCommandLineOfConfigFile(cfgPath, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} })!;
+    const program = ts.createProgram(cfg.fileNames, cfg.options);
+    const checker = program.getTypeChecker();
+    const dir = here("../src/services/commandModules/");
+    const files = [...readdirSync(dir).filter((f) => f.endsWith(".ts")).map((f) => dir + f), here("../src/services/commandProcessor.ts")];
+    let sites = 0;
+    const anyAt: string[] = [];
+    const isAny = (t: ts.Type): boolean =>
+      (t.flags & ts.TypeFlags.Any) !== 0 || (t.isUnion() && t.types.some(isAny));
+    for (const f of files) {
+      const sf = program.getSourceFile(f);
+      if (!sf) { anyAt.push(`${f}: not in program`); continue; }
+      const visit = (n: ts.Node) => {
+        if (ts.isObjectLiteralExpression(n)) {
+          const names = n.properties.map((p) => p.name?.getText(sf));
+          const isResult = names.includes("success") || names.includes("output");
+          if (isResult) {
+            for (const p of n.properties) {
+              if (ts.isPropertyAssignment(p) && p.name.getText(sf) === "data") {
+                sites++;
+                if (isAny(checker.getTypeAtLocation(p.initializer))) {
+                  anyAt.push(`${f.split("/").pop()}:${sf.getLineAndCharacterOfPosition(p.getStart()).line + 1}`);
+                }
+              }
+            }
+          }
+        }
+        // `...(cond ? { data: x } : {})` and similar: any `data:` whose value is `any`
+        if (ts.isPropertyAssignment(n) && n.name.getText(sf) === "data" && ts.isObjectLiteralExpression(n.parent)) {
+          const names = n.parent.properties.map((p) => p.name?.getText(sf));
+          if (!names.includes("success") && !names.includes("output") && isAny(checker.getTypeAtLocation(n.initializer))) {
+            const ctx = checker.getContextualType(n.parent);
+            if (ctx && checker.typeToString(ctx).includes("CommandData")) {
+              anyAt.push(`${f.split("/").pop()}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1} (spread)`);
+            }
+          }
+        }
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+    }
+    check("PRECONDITION: the scan found the producers", sites > 30, `${sites} result literals with data`);
+    check("none of them is `any`", anyAt.length === 0, anyAt.join(", ") || `${sites} checked`);
+
+    const shared = stripComments(readFileSync(here("../../shared/types/game.ts"), "utf8"), "game.ts");
+    check("CommandResult.data is CommandData", /data\?:\s*CommandData;/.test(shared));
+    const cd = stripComments(readFileSync(here("../../shared/types/commandData.ts"), "utf8"), "commandData.ts");
+    check("and the contract itself has no `any`", !/\bany\b/.test(cd));
+  }
+
+  // ── CD-2 what the terminal does with a dialog command ──────────────
+  console.log("\nCD-2 — dialog routing");
+  {
+    // The client is ESM and shared/types' `export *` does not survive the CJS
+    // interop, so the module is transpiled here with its imports stubbed —
+    // `resolveDialogCommand` uses none of them.
+    const clientSrc = readFileSync(here("../../client/src/services/commandResult.ts"), "utf8")
+      .replace(/^import [^;]+;$/gm, "");
+    const js = ts.transpileModule(`const ReservedPID: any = {};\n${clientSrc}`, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const { resolveDialogCommand } = (await import(
+      `data:text/javascript;base64,${Buffer.from(js).toString("base64")}`
+    )) as typeof import("../../client/src/services/commandResult");
+    check("`msg bob hello` goes to the SERVER", resolveDialogCommand("msg bob hello") === null,
+      JSON.stringify(resolveDialogCommand("msg bob hello")));
+    check("`dm bob hi` too", resolveDialogCommand("dm bob hi") === null);
+    check("bare `msg` opens the chat dialog", resolveDialogCommand("msg")?.dialog === "chat");
+    check("`chat` opens the chat dialog", resolveDialogCommand("chat")?.dialog === "chat");
+    const forum = resolveDialogCommand("forum read f1 p2");
+    check("`forum read f1 p2` opens the forum WITH the command",
+      forum?.dialog === "forum" && forum.data?.command.join(" ") === "forum read f1 p2", JSON.stringify(forum));
+
+    const strip = (rel: string) => stripComments(readFileSync(here(rel), "utf8"), rel);
+    const chat = strip("../../client/src/components/ChatDialog.svelte");
+    const mail = strip("../../client/src/components/MailDialog.svelte");
+    const forumSrc = strip("../../client/src/components/ForumDialog.svelte");
+    check("ChatDialog loads its contacts with `chat`", /executeCommand\("chat"\)/.test(chat));
+    check("ChatDialog no longer reads initialData", !/initialData/.test(chat));
+    check("MailDialog decrypts with `mail decrypt`, not `crack`",
+      /mail decrypt \$\{messageId\}/.test(mail) && !/`crack \$\{messageId\}`/.test(mail));
+    check("MailDialog loads the same contacts with `chat`", /executeCommand\("chat"\)/.test(mail));
+    check("and completes TO: from them on TAB",
+      /on:keydown=\{completeRecipient\}/.test(mail) && /event\.key !== "Tab"/.test(mail) && /event\.preventDefault\(\)/.test(mail));
+    const dialog = strip("../../client/src/components/AsciiDialog.svelte");
+    check("the dialog focus trap leaves a Tab a field already handled",
+      /case "Tab":\s*if \(event\.defaultPrevented\) break;/.test(dialog));
+    check("ForumDialog runs the typed command", /initialData\?\.command/.test(forumSrc) && !/initialData\?\.forumId/.test(forumSrc));
+  }
+
+  // ── CD-3 the real wire ─────────────────────────────────────────────
+  console.log("\nCD-3 — three players over the socket");
+  const tag = `cd${Date.now().toString(36)}`;
+  const sockets: Array<{ disconnect(): unknown }> = [];
+  try {
+    const register = async (name: string) => {
+      const r = await fetch(`${BASE}/api/auth/register`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: name, email: `${name}@fixture.invalid`, password: randomUUID() + "Aa1!" }),
+      });
+      const body: any = await r.json().catch(() => null);
+      if (!body?.token) throw new Error(`register ${name}: ${r.status}`);
+      const s = ioClient(BASE, { auth: { token: body.token }, transports: ["websocket"] });
+      sockets.push(s);
+      await new Promise<void>((res, rej) => {
+        s.once("connect_error", rej);
+        s.once("connect", () => s.emit("authenticated", (a: any) => (a?.success ? res() : rej(new Error(JSON.stringify(a))))));
+      });
+      return { id: body.user.id as string, name, s };
+    };
+    const a = await register(`${tag}a`);
+    const b = await register(`${tag}b`);
+    const c = await register(`${tag}c`);
+    const run = async (who: { s: any }, cmd: string, ...args: string[]): Promise<SocketCommandReply> => {
+      await sleep(400); // under the socket's 20-per-10s limit
+      return runSocketCommand(who.s, cmd, { args });
+    };
+    const undeclared = (r: SocketCommandReply) =>
+      r.data ? Object.keys(r.data).filter((k) => !KEYS.has(k)) : [];
+
+    // Chat: `msg` answers with the message it sent (ChatDialog echoes it).
+    const chatText = `cd-chat-${tag}`;
+    const sent = await run(a, "msg", b.name, chatText);
+    check("`msg` succeeds", sent.success === true, replyText(sent).slice(0, 80));
+    const m = sent.data?.message;
+    check("and answers with the sent message", !!m?.id && m.content === chatText && m.senderId === a.id,
+      JSON.stringify(m ? { id: !!m.id, content: m.content } : null));
+    check("its data carries only declared keys", undeclared(sent).length === 0, undeclared(sent).join(","));
+    // `dm` / `message` are server synonyms of msg (the client routes them
+    // here when they have arguments); before 2026-12-22 they were unknown.
+    const viaDm = await run(a, "dm", b.name, `${chatText}-dm`);
+    check("`dm <user> <text>` sends too", viaDm.success === true && viaDm.data?.message?.content === `${chatText}-dm`,
+      replyText(viaDm).slice(0, 60));
+
+    // Mail, encrypted. Encryption needs cryptography >= 10 (level = skill/10);
+    // a fresh player has less, so the fixture sender is given some — on its
+    // OWN progress row, deleted with it.
+    await prisma.playerProgress.update({ where: { userId: a.id }, data: { cryptography: 30 } });
+    const secret = `cd-secret-${tag}`;
+    const mailed = await run(a, "mail", b.name, `subj-${tag}`, secret, "--encrypt");
+    check("an encrypted `mail` succeeds", mailed.success === true, replyText(mailed).slice(0, 80));
+
+    const inbox = await run(b, "inbox");
+    const inMail = inbox.data?.messages?.find((x) => x.subject === `subj-${tag}`);
+    check("the recipient's `inbox` lists it", !!inMail, `${inbox.data?.messages?.length ?? 0} messages`);
+    check("encrypted: the inbox carries ciphertext, not the plaintext",
+      !!inMail && inMail.isEncrypted === true && inMail.content !== secret,
+      JSON.stringify(inMail ? { isEncrypted: inMail.isEncrypted } : null));
+
+    const dec = await run(b, "mail", "decrypt", inMail?.id ?? "none");
+    check("the recipient's `mail decrypt` returns the body", dec.success === true && dec.data?.content === secret,
+      `success=${dec.success} content=${JSON.stringify(dec.data?.content)?.slice(0, 40)}`);
+
+    const thief = await run(c, "mail", "decrypt", inMail?.id ?? "none");
+    check("a third player's `mail decrypt` is refused", thief.success === false && thief.data?.content === undefined,
+      replyText(thief).slice(0, 60));
+    check("CONTROL: and its output does not contain the body", !replyText(thief).includes(secret));
+
+    const chat = await run(b, "chat");
+    check("the recipient's `chat` lists the sender as a contact",
+      !!chat.data?.contacts?.some((x) => x.userId === a.id), `${chat.data?.contacts?.length ?? 0} contacts`);
+
+    const status = await run(a, "status");
+    check("`status` sends only the username", JSON.stringify(status.data) === JSON.stringify({ user: { username: a.name } }),
+      JSON.stringify(status.data)?.slice(0, 80));
+
+    for (const [name, r] of [["inbox", inbox], ["mail decrypt", dec], ["chat", chat], ["status", status]] as const) {
+      check(`\`${name}\` data carries only declared keys`, undeclared(r).length === 0, undeclared(r).join(","));
+    }
+  } finally {
+    for (const s of sockets) s.disconnect();
+    await deleteRegisteredUsers(prisma).catch((e: unknown) => { fail++; console.log(`  [FAIL] cleanup — fixture users: ${(e as Error).message}`); });
+  }
+
+  console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);
+  await prisma.$disconnect();
+  process.stdout.write("", () => process.exit(fail > 0 ? 1 : 0));
+}
+
+main().catch(async (e) => {
+  console.error(e);
+  await deleteRegisteredUsers(prisma).catch(() => undefined);
+  await prisma.$disconnect();
+  process.exit(1);
+});

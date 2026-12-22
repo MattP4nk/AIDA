@@ -31,7 +31,6 @@
   },
   "04:playerInfoCommands:status": {
     "dataKeys": [
-      "progress",
       "user"
     ],
     "output": "╔══════════════════════════════════════════════╗\n║ [◉_◉] PLAYER STATUS                          ║\n╠══════════════════════════════════════════════╣\n║   Username:           <subject>             ║\n║   Home IP:            <ip>                   ║\n║   Level:              1                      ║\n║   Experience:         0                      ║\n║   Credits:            $1000                  ║\n║   Faction:            None                   ║\n╠══════════════════════════════════════════════╣\n║ FACTION STANDINGS                            ║\n╠══════════════════════════════════════════════╣\n║   CyberCorp:          0                      ║\n║   dotHackers:         0                      ║\n║   The Garrison:       0                      ║\n╠══════════════════════════════════════════════╣\n║ STORY PROGRESS                               ║\n╠══════════════════════════════════════════════╣\n║   Explore the network. The truth is out ther ║\n╚══════════════════════════════════════════════╝",
@@ -39,9 +38,7 @@
     "success": true
   },
   "05:playerInfoCommands:skills": {
-    "dataKeys": [
-      "skills"
-    ],
+    "dataKeys": null,
     "output": "╔══════════════════════════════════════════════╗\n║ PLAYER SKILLS                                ║\n╠══════════════════════════════════════════════╣\n║   Hacking:            [█░░░░░░░░░] <pct>  10/1 ║\n║   Networking:         [█░░░░░░░░░] <pct>  10/1 ║\n║   Cryptography:       [█░░░░░░░░░] <pct>   5/10 ║\n║   Stealth:            [█░░░░░░░░░] <pct>  10/1 ║\n║   Social Eng:         [█░░░░░░░░░] <pct>   5/10 ║\n║   Forensics:          [█░░░░░░░░░] <pct>   5/10 ║\n╚══════════════════════════════════════════════╝",
     "outputType": "string",
     "success": true

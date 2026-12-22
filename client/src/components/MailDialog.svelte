@@ -3,16 +3,20 @@
     import { createEventDispatcher } from "svelte";
     import AsciiDialog from "./AsciiDialog.svelte";
     import { terminalService } from "../services/terminal";
+    import { outputText } from "../services/commandResult";
     import { newMailNotifications, readReceipts } from "../services/socketStores";
     import { applyReceipts } from "../services/readReceipts";
     import { get } from "svelte/store";
     import { currentUser } from "../stores/gameState";
     import { notificationService } from "../services/notifications";
+    import type { ChatContact, MessageData } from "../../../shared/types/commandData";
 
     // ==================== PROPS ====================
 
     export let visible: boolean = false;
-    export let initialData: any = null;
+    // `initialData` DELETED 2026-12-22: this dialog read `messages` and
+    // `contacts` from it, which nothing ever put there. It loads its own mail
+    // with `inbox` / `mail sent`.
 
     // ==================== EVENTS ====================
 
@@ -20,33 +24,10 @@
 
     // ==================== TYPES ====================
 
-    interface Message {
-        id: string;
-        senderId: string;
-        senderUsername?: string;
-        recipientId: string;
-        recipientUsername?: string;
-        subject: string;
-        content: string;
-        timestamp: Date;
-        isRead: boolean;
-        isEncrypted: boolean;
-        encryptionLevel?: number;
-        messageType: string;
-        avatar?: {
-            glyph: string;
-            color: string;
-            compact?: string[];
-        };
-        decryptedContent?: string;
-    }
+    /** A mail as `inbox` / `mail sent` send it, plus the body once decrypted here. */
+    type Message = MessageData & { decryptedContent?: string };
 
-    interface Contact {
-        id: string;
-        handle: string;
-        name?: string;
-        status: string;
-    }
+
 
     // ==================== STATE ====================
 
@@ -67,7 +48,6 @@
     let messages: Message[] = [];
     let selectedMessage: Message | null = null;
     let selectedIndex: number = 0;
-    let contacts: Contact[] = [];
 
     // Compose form
     let composeRecipient: string = "";
@@ -82,6 +62,49 @@
 
     // Input refs for auto-focus
     let recipientInput: HTMLInputElement;
+
+    // ==================== CONTACTS (TO: completion) ====================
+    // The same list the chat dialog shows: `chat` answers with accepted
+    // contacts plus everyone you have a conversation with. Accepted contacts
+    // are offered first. (This dialog read them from `initialData`, which
+    // nothing filled, so TAB did nothing — restored 2026-12-22.)
+    let contacts: ChatContact[] = [];
+    /** What the player had typed when TAB cycling began; null when not cycling. */
+    let tabPrefix: string | null = null;
+    let tabIndex = -1;
+
+    async function loadContacts() {
+        try {
+            const response = await terminalService.executeCommand("chat");
+            const list = response.success ? response.data?.contacts ?? [] : [];
+            contacts = [...list.filter((c) => c.isContact), ...list.filter((c) => !c.isContact)];
+        } catch (err) {
+            console.error("Failed to load contacts:", err);
+        }
+    }
+
+    $: recipientMatches = contacts.filter((c) =>
+        c.username.toLowerCase().startsWith((tabPrefix ?? composeRecipient).trim().toLowerCase()),
+    );
+
+    function completeRecipient(event: KeyboardEvent) {
+        if (event.key !== "Tab" || event.shiftKey) return;
+        if (tabPrefix === null) {
+            tabPrefix = composeRecipient.trim();
+            tabIndex = -1;
+        }
+        const matches = recipientMatches;
+        if (matches.length === 0) return; // let TAB move focus as usual
+        event.preventDefault();
+        tabIndex = (tabIndex + 1) % matches.length;
+        composeRecipient = matches[tabIndex]!.username;
+    }
+
+    function pickRecipient(username: string) {
+        composeRecipient = username;
+        tabPrefix = null;
+        recipientInput?.focus();
+    }
     let bodyTextarea: HTMLTextAreaElement;
 
     // Real-time mail subscription
@@ -152,8 +175,7 @@
             const response = await terminalService.executeCommand(command);
 
             if (response.success && response.data) {
-                messages =
-                    response.data.messages || initialData?.messages || [];
+                messages = response.data.messages ?? [];
                 // Sort by timestamp, newest first
                 messages.sort(
                     (a, b) =>
@@ -174,15 +196,6 @@
         mailboxType = mailboxType === "inbox" ? "sent" : "inbox";
         selectedIndex = 0;
         loadMessages();
-    }
-
-    async function loadContacts() {
-        try {
-            // Try to get contacts from initial data or fetch them
-            contacts = initialData?.contacts || [];
-        } catch (err) {
-            console.error("Failed to load contacts:", err);
-        }
     }
 
     async function sendMessage() {
@@ -301,9 +314,11 @@
     async function decryptMessage(messageId: string) {
         decrypting = new Set([...decrypting, messageId]);
         try {
-            // For authorized recipients, use requestDecryption
+            // The recipient's own decryption, with the stored key. This ran
+            // `crack <id>` — the third-party attack, which only starts a
+            // background process and returns no body — so it always failed.
             const response = await terminalService.executeCommand(
-                `crack ${messageId}`,
+                `mail decrypt ${messageId}`,
             );
             if (response.success && response.data?.content) {
                 // Update the message content
@@ -319,7 +334,9 @@
                     };
                 }
             } else {
-                error = response.data?.message || "Failed to decrypt message";
+                // Read `data.message` as an error string; that key is a SENT
+                // message. The reason is the command's output.
+                error = outputText(response.output) || "Failed to decrypt message";
             }
         } catch (err) {
             error = "Decryption failed";
@@ -782,12 +799,29 @@
                             id="recipient"
                             type="text"
                             bind:value={composeRecipient}
+                            on:keydown={completeRecipient}
+                            on:input={() => (tabPrefix = null)}
                             placeholder="username"
                             class="compose-input"
                             autocomplete="off"
                         />
-                        <span class="compose-hint">[TAB for contacts]</span>
+                        <span class="compose-hint">
+                            {contacts.length > 0 ? "[TAB for contacts]" : "[no contacts yet]"}
+                        </span>
                     </div>
+                    {#if contacts.length > 0 && recipientMatches.length > 0 && (tabPrefix !== null || composeRecipient.trim() !== "")}
+                        <div class="compose-row compose-contacts">
+                            {#each recipientMatches.slice(0, 8) as c (c.userId)}
+                                <button
+                                    type="button"
+                                    class="contact-chip"
+                                    class:selected={c.username === composeRecipient}
+                                    class:accepted={c.isContact}
+                                    on:click={() => pickRecipient(c.username)}
+                                >{c.isContact ? "★ " : ""}{c.username}</button>
+                            {/each}
+                        </div>
+                    {/if}
 
                     <div class="compose-divider">{"─".repeat(74)}</div>
 
@@ -1096,6 +1130,37 @@
         padding: 0.5em;
     }
 
+    .compose-hint {
+        color: #006600;
+        font-size: 0.85em;
+        white-space: nowrap;
+    }
+
+    .compose-row.compose-contacts {
+        flex-wrap: wrap;
+        gap: 6px;
+        padding-left: 11ch;
+    }
+
+    .contact-chip {
+        background: transparent;
+        border: 1px solid #004400;
+        color: #00aa00;
+        font: inherit;
+        font-size: 0.85em;
+        padding: 0 6px;
+        cursor: pointer;
+    }
+
+    .contact-chip.accepted {
+        color: #00ff00;
+    }
+
+    .contact-chip.selected {
+        border-color: #00ff00;
+        background: #002200;
+    }
+
     .compose-row {
         display: flex;
         gap: 1ch;
@@ -1129,11 +1194,6 @@
 
     .compose-input::placeholder {
         color: #004400;
-    }
-
-    .compose-hint {
-        color: #006600;
-        font-size: 0.85em;
     }
 
     .compose-divider {

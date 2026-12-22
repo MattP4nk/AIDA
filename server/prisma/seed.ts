@@ -2,6 +2,7 @@ import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { assignNpcOwnership } from "./npcOwnership";
 import { reconcileShopItems } from "./reconcileShopItems";
+import { systemUserCreateData } from "../src/utils/systemUserData";
 
 const prisma = new PrismaClient();
 
@@ -564,6 +565,12 @@ async function main() {
   console.log(
     "  [OK] Created 4 NPC users (Commander Steele, gh0st, Director Chen, AIDA)",
   );
+
+  // SYSTEM authors system mail and files automated moderation reports. It was
+  // only ever created lazily, so a fresh world minted it mid-game — found by
+  // the first fresh-DB suite run (2026-12-22).
+  await prisma.user.create({ data: systemUserCreateData() });
+  console.log("  [OK] Created SYSTEM user");
 
   // ============================================================
   // SECTION 2: FACTIONS
@@ -2983,6 +2990,22 @@ and the program is still running.
         ? `, ${npcOwnership.stillOwnerless} STILL OWNERLESS (see warnings above)`
         : ""),
   );
+
+  // Every persona gets its account NOW, through the runtime's own resolver, so
+  // no persona mints one mid-game. The four faction NPCs above already carry
+  // their persona's email (npcOwnership adopts it) and resolve to themselves;
+  // The Architect had no account until it first acted — found by the first
+  // fresh-DB suite run with a working model (2026-12-22).
+  console.log("\nResolving AI persona accounts...");
+  const { resolveAiPersonaUserId } = await import("../src/utils/aiUserIdentity");
+  const { db: appDb } = await import("../src/database/client");
+  try {
+    const personas = await prisma.aIPersona.findMany({ select: { id: true, name: true } });
+    for (const persona of personas) await resolveAiPersonaUserId(persona.id);
+    console.log(`  [OK] ${personas.length} persona accounts resolved`);
+  } finally {
+    await appDb.client.$disconnect();
+  }
 
   console.log("\n" + "=".repeat(60));
   console.log("Database seeded successfully!");

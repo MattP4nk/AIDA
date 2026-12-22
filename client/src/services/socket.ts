@@ -857,20 +857,21 @@ class SocketService {
       });
 
       // Check if this is a hack session start (contains session data with challenge)
-      if (data.data?.sessionId && data.data?.targetIp) {
+      const hack = data.data;
+      if (hack?.sessionId && hack.targetIp) {
         activeHackSession.set({
           active: true,
-          targetIp: data.data.targetIp,
+          targetIp: hack.targetIp,
           currentLayer: 0,
-          totalLayers: data.data.totalLayers,
-          challenge: data.data.challenge,
+          totalLayers: hack.totalLayers,
+          challenge: hack.challenge,
         });
 
         // Register as process in ProcessBar for live countdown
-        const hackTimeLimit = data.data.challenge?.timeLimit || 60;
+        const hackTimeLimit = hack.challenge?.timeLimit || 60;
         activeProcesses.update(procs => [
           ...procs.filter((p: any) => p.pid !== ReservedPID.HACK_CHALLENGE),
-          { pid: ReservedPID.HACK_CHALLENGE, type: "hack_challenge", description: `Hack challenge — ${data.data.targetIp}`, progress: 0, eta: hackTimeLimit },
+          { pid: ReservedPID.HACK_CHALLENGE, type: "hack_challenge", description: `Hack challenge — ${hack.targetIp}`, progress: 0, eta: hackTimeLimit },
         ]);
       }
 

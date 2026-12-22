@@ -3,6 +3,7 @@
     import { createEventDispatcher } from "svelte";
     import AsciiDialog from "./AsciiDialog.svelte";
     import { terminalService } from "../services/terminal";
+    import { outputText } from "../services/commandResult";
     import {
         socketService,
         liveMessages,
@@ -10,11 +11,15 @@
         typingUsers as typingUsersStore,
     } from "../services/socket";
     import { currentUser } from "../stores/gameState";
+    import type { ChatContact, MessageData } from "../../../shared/types/commandData";
 
     // ==================== PROPS ====================
 
     export let visible: boolean = false;
-    export let initialData: any = null;
+    // `initialData` DELETED 2026-12-22: this dialog read `contacts` and
+    // `recentMessages` from it, which nothing ever put there (from the terminal
+    // it was `{ command }`), so the contact list was always empty. It now
+    // loads its own by running `chat`.
 
     // ==================== EVENTS ====================
 
@@ -173,27 +178,22 @@
         error = "";
 
         try {
-            // Load from initial data or fetch
-            const contactsData = initialData?.contacts || [];
-
-            contacts = contactsData.map((c: any) => ({
-                id: c.id || c.userId,
-                username: c.username || c.handle || "Unknown",
-                handle: c.handle,
-                isOnline: c.isOnline || false,
-                lastSeen: c.lastSeen ? new Date(c.lastSeen) : undefined,
-                unreadCount: c.unreadCount || 0,
-                lastMessage: c.lastMessage || c.lastMessagePreview || "",
-                factionId: c.factionId || null,
-                avatar: c.avatar || null,
-            }));
-
-            // Load recent messages for each contact
-            if (initialData?.recentMessages) {
-                initialData.recentMessages.forEach((msg: any) => {
-                    addMessageToHistory(msg);
-                });
+            // The `chat` command answers with the conversation list.
+            const response = await terminalService.executeCommand("chat");
+            const contactsData: ChatContact[] = response.success ? response.data?.contacts ?? [] : [];
+            if (!response.success) {
+                error = outputText(response.output) || "Failed to load contacts";
             }
+
+            contacts = contactsData.map((c) => ({
+                id: c.userId,
+                username: c.username,
+                isOnline: c.isOnline,
+                unreadCount: c.unreadCount,
+                lastMessage: c.lastMessage,
+                factionId: c.factionId,
+                avatar: c.avatar,
+            }));
         } catch (err) {
             error = "Failed to load contacts";
             console.error(err);
@@ -211,16 +211,16 @@
 
             if (response.success && response.data?.messages) {
                 const history: ChatMessage[] = response.data.messages.map(
-                    (msg: any) => ({
+                    (msg: MessageData) => ({
                         ...msg,
                         senderUsername:
-                            msg.senderUsername === "Unknown"
+                            !msg.senderUsername || msg.senderUsername === "Unknown"
                                 ? msg.senderId === userId
                                     ? username
                                     : selectedContact?.username || "Contact"
                                 : msg.senderUsername,
                         recipientUsername:
-                            msg.recipientUsername === "Unknown"
+                            !msg.recipientUsername || msg.recipientUsername === "Unknown"
                                 ? msg.recipientId === userId
                                     ? username
                                     : selectedContact?.username || "Contact"
@@ -287,9 +287,9 @@
                 const newMessage: ChatMessage = {
                     id: serverMessage.id,
                     senderId: serverMessage.senderId,
-                    senderUsername: serverMessage.senderUsername,
+                    senderUsername: serverMessage.senderUsername ?? username,
                     recipientId: serverMessage.recipientId,
-                    recipientUsername: serverMessage.recipientUsername,
+                    recipientUsername: serverMessage.recipientUsername ?? selectedContact.username,
                     content: serverMessage.content,
                     timestamp: new Date(serverMessage.timestamp),
                     isRead: serverMessage.isRead,
@@ -302,9 +302,12 @@
                 chatHistory = chatHistory;
 
                 scrollToBottom();
-            } else {
-                error = "Failed to send message";
+            } else if (!response.success) {
+                error = outputText(response.output) || "Failed to send message";
             }
+            // A success with no message body is a message to an AI persona:
+            // sent, and the reply arrives as a live message. This branch used
+            // to report "Failed to send message" for it.
         } catch (err) {
             error = "Failed to send message";
             console.error(err);

@@ -351,7 +351,6 @@ export class MissionCommandsModule implements CommandModule {
     return {
       success: true,
       output: render(lines),
-      data: missions,
       timestamp: new Date(),
     };
   }
@@ -730,7 +729,6 @@ export class MissionCommandsModule implements CommandModule {
     return {
       success: true,
       output: render(lines),
-      data: missions,
       timestamp: new Date(),
     };
   }

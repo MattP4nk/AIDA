@@ -52,7 +52,11 @@ async function main() {
     const cases: Array<[string, string | null, boolean]> = [
       ["shop", "shop", false], ["SHOP", "shop", false],
       ["inventory", "equipment", false], ["equipment", "equipment", false], ["gear", "equipment", false], ["scripts", "equipment", false],
-      ["msg alice hi", "chat", true], ["message", "chat", true], ["chat", "chat", true], ["dm bob", "chat", true],
+      // msg/message/dm WITH arguments go to the server since 2026-12-22: the
+      // chat dialog never read the command, so `msg alice hi` sent nothing.
+      // Bare, they open the dialog, which loads its own contacts.
+      ["msg alice hi", null, false], ["message", "chat", false], ["chat", "chat", false], ["dm bob", null, false],
+      ["MSG", "chat", false], ["chat alice", "chat", false],
       ["mail", "mail", false], ["inbox", "mail", false], ["messages", "mail", false],
       ["forum list", "forum", true], ["forums", "forum", true],
       ["scan", null, false], ["connect 10.0.0.1", null, false], ["shopping", null, false], ["  mail  ", "mail", false],
@@ -65,7 +69,7 @@ async function main() {
       if (dialog === null) return r !== null;
       return !r || r.dialog !== dialog || (passes ? JSON.stringify(r.data?.command) !== JSON.stringify(cmd.trim().split(/\s+/)) : r.data !== undefined);
     });
-    check(`all ${cases.length} routes behave as the five original if-blocks did`, bad.length === 0, bad.map((b) => b[0]).join(", "));
+    check(`all ${cases.length} routes behave as specified`, bad.length === 0, bad.map((b) => b[0]).join(", "));
   }
 
   console.log("\nTS-2 — challenge state from an HTTP result");

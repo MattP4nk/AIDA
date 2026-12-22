@@ -9,6 +9,7 @@
  */
 import type { Writable } from "svelte/store";
 import { ReservedPID } from "../../../shared/types";
+import type { CommandData } from "../../../shared/types/commandData";
 
 // ── Commands that open a dialog instead of going to the server ────────────
 
@@ -17,7 +18,7 @@ export type DialogName = "shop" | "equipment" | "chat" | "mail" | "forum";
 
 interface DialogRoute {
   dialog: DialogName;
-  /** chat and forum receive the parsed command; the others open bare. */
+  /** forum receives the parsed command and runs it; the others open bare. */
   passCommand: boolean;
 }
 
@@ -27,10 +28,12 @@ const DIALOG_COMMANDS: Record<string, DialogRoute> = {
   equipment: { dialog: "equipment", passCommand: false },
   gear: { dialog: "equipment", passCommand: false },
   scripts: { dialog: "equipment", passCommand: false },
-  msg: { dialog: "chat", passCommand: true },
-  message: { dialog: "chat", passCommand: true },
-  chat: { dialog: "chat", passCommand: true },
-  dm: { dialog: "chat", passCommand: true },
+  // `msg <user> <text>` goes to the SERVER (see SEND_WITH_ARGS); bare, it
+  // opens the dialog. The dialog loads its own contacts by running `chat`.
+  msg: { dialog: "chat", passCommand: false },
+  message: { dialog: "chat", passCommand: false },
+  chat: { dialog: "chat", passCommand: false },
+  dm: { dialog: "chat", passCommand: false },
   mail: { dialog: "mail", passCommand: false },
   inbox: { dialog: "mail", passCommand: false },
   messages: { dialog: "mail", passCommand: false },
@@ -43,6 +46,15 @@ const DIALOG_COMMANDS: Record<string, DialogRoute> = {
  * near-identical `if` blocks in handleSubmit, each repeating the same
  * three-line exit.
  */
+/**
+ * Commands that SEND something when given arguments. Since v1.0 every one of
+ * these opened the chat dialog with `{ command }`, which the dialog never
+ * read — so `msg bob hello` typed in the terminal was silently dropped
+ * (found 2026-12-22). With arguments they now run on the server like any
+ * other command.
+ */
+const SEND_WITH_ARGS = new Set(["msg", "message", "dm"]);
+
 export function resolveDialogCommand(
   command: string,
 ): { dialog: DialogName; data?: { command: string[] } } | null {
@@ -52,8 +64,14 @@ export function resolveDialogCommand(
   // terminal blurred behind a dialog that never opened.
   const name = cmdParts[0]!.toLowerCase();
   if (!Object.prototype.hasOwnProperty.call(DIALOG_COMMANDS, name)) return null;
+  if (SEND_WITH_ARGS.has(name) && cmdParts.length > 1) return null;
   const route = DIALOG_COMMANDS[name]!;
   return route.passCommand ? { dialog: route.dialog, data: { command: cmdParts } } : { dialog: route.dialog };
+}
+
+/** A command's output as one message (it arrives as lines). */
+export function outputText(output: string | string[]): string {
+  return Array.isArray(output) ? output.join("\n") : output;
 }
 
 // ── Challenge state carried on a command result (reply or push) ───────────
@@ -73,7 +91,7 @@ export interface ChallengeStores {
  * `const { activeProcesses } = await import("../services/socket")` five
  * times, re-importing a store Terminal.svelte already imported statically.
  */
-export function applyChallengeState(data: any, stores: ChallengeStores): void {
+export function applyChallengeState(data: CommandData | undefined, stores: ChallengeStores): void {
   const { activeProcesses, activeConnectionSession, activeHackSession, activeFileChallenge } = stores;
 
   // Connection challenge start

@@ -11,3 +11,4 @@ export * from "./game";
 export * from "./auth";
 export * from "./socket";
 export * from "./notification";
+export * from "./commandData";

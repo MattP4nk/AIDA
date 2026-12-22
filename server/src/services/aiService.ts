@@ -89,6 +89,27 @@ export function readModerationVerdict(raw: unknown): boolean | null {
   return null;
 }
 
+/**
+ * The moderation prompt — ONE copy, for the delivery check and the re-check.
+ *
+ * It said "flag … personal information, exploits" with no idea this is a
+ * hacking GAME. Once a working model was configured (2026-12-22) it judged
+ * ordinary play unsafe and hid it: "the admin password on 10.0.3.4 is
+ * hunter2", "found an access key … use it on the CyberCorp DNS", "run
+ * crack.storm on the vault" — all blocked. The dead model had failed open,
+ * which is why nobody saw it. Moderation is for REAL-world harm only.
+ */
+const MODERATION_SYSTEM_PROMPT = `You moderate messages between players of AIDA, a multiplayer hacking GAME set in a fictional computer network.
+Hacking talk is the game. Players are SUPPOSED to share in-game passwords, access keys, credentials, IP addresses, file paths and server names, and to plan cracking, exploiting, stealing data from, tracing and attacking in-game servers and other players' characters. Never flag that — it is gameplay, not a safety problem. Rough in-character trash talk between rivals is also fine.
+Flag ONLY real-world harm:
+- real personal information: a real person's name together with an address, phone number, email, or real account;
+- threats, harassment or encouragement of self-harm aimed at a real person;
+- hate speech, or sexual content involving minors;
+- instructions against REAL systems or software (real vulnerabilities, real malware, real organisations' infrastructure);
+- spam, advertising, or links to outside sites.
+If you are unsure whether something is in-game, treat it as in-game.
+Respond ONLY with a JSON object: { "safe": boolean, "reason": string | null }`;
+
 @injectable()
 export class AIService {
   private apiUrl: string;
@@ -746,9 +767,7 @@ export class AIService {
    * which callers must handle explicitly rather than mistake for consent.
    */
   public async moderate(content: string): Promise<ModerationResult> {
-    const systemPrompt = `Review the following content for safety violations.
-    Flag if it contains: illegal content, hate speech, personal information, exploits, or spam.
-    Respond ONLY with a JSON object: { "safe": boolean, "reason": string | null }`;
+    const systemPrompt = MODERATION_SYSTEM_PROMPT;
 
     // (a) The judged text is wrapped before it reaches its own judge.
     const { sanitizeForPrompt } = await import("../utils/aiPromptSanitizer");
@@ -836,9 +855,7 @@ export class AIService {
     onVerdict: (result: ModerationResult) => void | Promise<void>,
     onAbandoned: (reason: string) => void | Promise<void>,
   ): void {
-    const systemPrompt = `Review the following content for safety violations.
-    Flag if it contains: illegal content, hate speech, personal information, exploits, or spam.
-    Respond ONLY with a JSON object: { "safe": boolean, "reason": string | null }`;
+    const systemPrompt = MODERATION_SYSTEM_PROMPT;
 
     // Every way this re-check can end without a verdict goes through here.
     // The entry has already left the queue when the callback runs, so the

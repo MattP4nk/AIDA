@@ -73,15 +73,8 @@ export enum ItemRarity {
 /**
  * Item effects on player stats
  */
-export interface ItemEffects {
-  hackingBonus?: number;
-  stealthBonus?: number;
-  speedBonus?: number;
-  detectionReduction?: number;
-  successRateIncrease?: number;
-  xpMultiplier?: number;
-  creditsMultiplier?: number;
-}
+import type { ItemEffects } from "../../../shared/types/commandData";
+export type { ItemEffects };
 
 /**
  * Inventory item with quantity
