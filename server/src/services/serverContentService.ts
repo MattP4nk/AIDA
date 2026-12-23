@@ -33,6 +33,7 @@ import {
 } from "../config/gameBalance";
 import { sanitizeForPrompt } from "../utils/aiPromptSanitizer";
 import { withAiPriority } from "../utils/aiPriority";
+import { withAiKind } from "../utils/generationBudget";
 import { resolveNpcOwnerId } from "../../prisma/npcOwnership";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
@@ -202,22 +203,99 @@ export class ServerContentService {
   }
 
   /**
-   * GEN3b: keep at most CONTENT_MAX_AI_FILES_PER_SERVER generated files; the
-   * oldest rotate out (like old logs), so a server visited for months does not
-   * grow without bound. Static and seeded files, protected files and anything
-   * not generated are never touched.
+   * GEN3b: keep at most CONTENT_MAX_AI_FILES_PER_SERVER generated files in
+   * place; the oldest move to /var/archive on the same server, like rotated
+   * logs. Nothing is deleted — maintainer decision 2026-12-23: a file a
+   * player found, or a mission or post points at, must stay reachable. Static
+   * and seeded files, protected files and anything not generated are never
+   * touched; files already archived do not count against the cap.
    */
-  private async rotateGeneratedFiles(serverId: string): Promise<number> {
+  private async archiveOldGeneratedFiles(serverId: string): Promise<number> {
+    const archive = await this.findArchiveDir(serverId);
     const generated = await this.prisma.fileSystemNode.findMany({
-      where: { serverId, type: "file", aiGeneratedAt: { not: null }, isProtected: false },
+      where: {
+        serverId, type: "file", aiGeneratedAt: { not: null }, isProtected: false,
+        ...(archive ? { NOT: { parentId: archive.id } } : {}),
+      },
       orderBy: [{ aiGeneratedAt: "desc" }, { id: "desc" }],
+      select: { id: true, name: true, parentId: true, metadata: true },
+    });
+    const old = generated.slice(CONTENT_MAX_AI_FILES_PER_SERVER);
+    if (old.length === 0) return 0;
+    const archiveId = archive?.id ?? (await this.ensureArchiveDir(serverId));
+    if (!archiveId) return 0;
+
+    // Paths, to name each archived file after where it lived.
+    const nodes = await this.prisma.fileSystemNode.findMany({
+      where: { serverId, type: "directory" },
+      select: { id: true, name: true, parentId: true },
+    });
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const dirPath = (id: string | null): string => {
+      const parts: string[] = [];
+      for (let cur = id ? byId.get(id) : undefined; cur && cur.parentId; cur = cur.parentId ? byId.get(cur.parentId) : undefined) {
+        parts.unshift(cur.name);
+      }
+      return "/" + parts.join("/");
+    };
+
+    let moved = 0;
+    const archivedAt = new Date().toISOString();
+    for (const file of old) {
+      const from = `${dirPath(file.parentId).replace(/\/$/, "")}/${file.name}`;
+      // "/data/logs/ops.log" -> "data_logs_ops.log": the name says where it was.
+      const base = from.slice(1).replace(/\//g, "_");
+      const meta = file.metadata && typeof file.metadata === "object" && !Array.isArray(file.metadata) ? file.metadata : {};
+      for (let n = 0; n < 50; n++) {
+        const name = n === 0 ? base : `${base}.${n}`;
+        try {
+          await this.prisma.fileSystemNode.update({
+            where: { id: file.id },
+            data: { parentId: archiveId, name, metadata: { ...meta, archivedFrom: from, archivedAt } },
+          });
+          moved++;
+          break;
+        } catch (err) {
+          // A file of that name is already archived: try the next suffix.
+          if ((err as { code?: string }).code === "P2002") continue;
+          this.logger.warn({ err, serverId, fileId: file.id }, "Tier 2: archiving a generated file failed");
+          break;
+        }
+      }
+    }
+    this.logger.info({ serverId, archived: moved }, "Tier 2: oldest generated files moved to /var/archive");
+    return moved;
+  }
+
+  private async findArchiveDir(serverId: string): Promise<{ id: string } | null> {
+    const root = await this.prisma.fileSystemNode.findFirst({ where: { serverId, parentId: null, type: "directory" } });
+    if (!root) return null;
+    const v = await this.prisma.fileSystemNode.findFirst({ where: { serverId, parentId: root.id, name: "var", type: "directory" } });
+    if (!v) return null;
+    return this.prisma.fileSystemNode.findFirst({
+      where: { serverId, parentId: v.id, name: "archive", type: "directory" },
       select: { id: true },
     });
-    const old = generated.slice(CONTENT_MAX_AI_FILES_PER_SERVER).map((f) => f.id);
-    if (old.length === 0) return 0;
-    const { count } = await this.prisma.fileSystemNode.deleteMany({ where: { id: { in: old } } });
-    this.logger.info({ serverId, rotated: count }, "Tier 2: oldest generated files rotated out");
-    return count;
+  }
+
+  /** /var/archive, created if missing (upserts: concurrent rounds agree on one). */
+  private async ensureArchiveDir(serverId: string): Promise<string | null> {
+    const root = await this.prisma.fileSystemNode.findFirst({ where: { serverId, parentId: null, type: "directory" } });
+    if (!root) return null;
+    let parentId = root.id;
+    for (const name of ["var", "archive"]) {
+      const dir = await this.prisma.fileSystemNode.upsert({
+        where: { serverId_parentId_name: { serverId, parentId, name } },
+        update: {},
+        create: {
+          serverId, parentId, name, type: "directory", content: null,
+          permissions: { owner: 15, faction: 5, others: 5 }, size: 0,
+        },
+      });
+      if (dir.type !== "directory") return null; // a FILE named var/archive: leave it be
+      parentId = dir.id;
+    }
+    return parentId;
   }
 
   /** GEN3: record when AI content last landed on this server. */
@@ -410,26 +488,26 @@ export class ServerContentService {
         const ambientPrompt = buildAmbientPrompt(networkCtx);
         const sId = serverId;
         const ownerId = server.ownerId || "system";
-        this.aiService.queueForRetry(ambientPrompt, AMBIENT_SYSTEM_PROMPT, async (response: string) => {
+        withAiKind("server_content", () => this.aiService!.queueForRetry(ambientPrompt, AMBIENT_SYSTEM_PROMPT, async (response: string) => {
           try {
             const retryPlan = validateOrRetry(response, validateContentPlan);
             if (retryPlan) {
               await this.applyContentPlan(sId, ownerId, retryPlan, { aiGenerated: true });
-              await this.rotateGeneratedFiles(sId);
+              await this.archiveOldGeneratedFiles(sId);
               await this.markEnriched(sId);
               this.logger.info({ serverId: sId, files: retryPlan.files.length }, "Tier 2 retry: AI content applied from queue");
             }
           } catch (err) {
             this.logger.warn({ err, serverId: sId }, "Tier 2 retry: applying the queued AI content failed");
           }
-        });
+        }));
       }
       return;
     }
 
     // Apply AI-generated content on top of existing Tier 1 content
     await this.applyContentPlan(serverId, server.ownerId || "system", aiPlan, { aiGenerated: true });
-    await this.rotateGeneratedFiles(serverId);
+    await this.archiveOldGeneratedFiles(serverId);
     await this.markEnriched(serverId);
 
     this.logger.info(
@@ -941,17 +1019,17 @@ export class ServerContentService {
       let responseText: string | null = null;
       try {
         responseText = await runAgentLoop(
-          aiService, this.prisma, fullSystemPrompt, agentPrompt, this.logger, 6,
+          "server_content", aiService, this.prisma, fullSystemPrompt, agentPrompt, this.logger, 6,
         );
       } catch { /* fall through */ }
 
       // Fallback: direct call without agent loop if agent fails
       if (!responseText) {
-        const directResult = await aiService.generateResponse(
+        const directResult = await withAiKind("server_content", () => aiService.generateResponse(
           userPrompt,
           fullSystemPrompt,
           '{ "directories": [{"path": "/..."}], "files": [{"path": "/...", "content": "string (100-3000 chars)", "isHidden": false}] }',
-        );
+        ));
         if (!directResult.success) {
           this.logger.debug({ error: directResult.error }, "AI content plan generation returned error");
           return null;
@@ -1643,10 +1721,11 @@ export class ServerContentService {
       serverName,
     );
 
-    const result = await aiService.generateResponse(
+    // GEN1: files planted for a mission are the mission's cost.
+    const result = await withAiKind("missions", () => aiService.generateResponse(
       prompt,
       MISSION_FILES_SYSTEM_PROMPT,
-    );
+    ));
 
     if (!result.success) return [];
 

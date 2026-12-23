@@ -23,6 +23,7 @@ import type { AIService } from "./aiService";
 import type { MessageService } from "./messageService";
 import { db } from "../database/client";
 import { safeExecute } from "../utils/safeExecute";
+import { withAiKind } from "../utils/generationBudget";
 
 /**
  * Delay profiles, in seconds. Ranges rather than constants so two players
@@ -269,10 +270,12 @@ export class PersonaMailQueueService {
 
     if (!body && item.prompt) {
       try {
-        const result = await this.aiService.generateOrThrow(
-          item.prompt,
+        // GEN1: a persona's mail. Over budget this throws like any failure,
+        // and the item is deferred to a later tick below.
+        const result = await withAiKind("persona", () => this.aiService.generateOrThrow(
+          item.prompt!,
           item.systemPrompt ?? undefined,
-        );
+        ));
         body = (result?.response ?? "").trim();
       } catch (err) {
         const attempts = item.attempts + 1;

@@ -291,6 +291,7 @@ export class NpcReactionService {
     ].join("\n");
 
     const generated = await safeAI<string>({
+      kind: "persona",
       aiService: this.aiService,
       prompt,
       systemPrompt: persona.systemPrompt,

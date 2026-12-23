@@ -230,6 +230,7 @@ Routine hacks or mission completions usually don't.`;
     };
 
     const parsed = await safeAI<ReactiveAction>({
+      kind: "story",
       aiService: this.aiService,
       prompt,
       systemPrompt: "You are The Architect — the omniscient game master of AIDA. Respond with a single JSON action. Be cryptic and in-character.",
@@ -475,7 +476,7 @@ Routine hacks or mission completions usually don't.`;
       const { runAgentLoop } = await import("./aiAgentTools");
       const agentPrompt = prompt + `\n\nYour final response MUST be JSON in this format:\n${expectedFormat}`;
       responseText = await runAgentLoop(
-        this.aiService, db.client as any, systemPrompt, agentPrompt, this.logger, 6,
+        "story", this.aiService, db.client as any, systemPrompt, agentPrompt, this.logger, 6,
       );
     } catch { /* fall through to direct call */ }
 
@@ -490,6 +491,7 @@ Routine hacks or mission completions usually don't.`;
       };
 
       const result = await safeAI<ArchitectEvaluation>({
+        kind: "story",
         aiService: this.aiService,
         prompt,
         systemPrompt,

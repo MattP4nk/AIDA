@@ -17,6 +17,7 @@ import type { Logger } from "pino";
 import { PRISMA_CLIENT, LOGGER, AI_SERVICE } from "../di/tokens";
 import type { ContentDraftService } from "./contentDraftService";
 import type { AIService } from "./aiService";
+import { withAiKind } from "../utils/generationBudget";
 
 // IP address regex: matches standard dotted-quad IPs
 const IP_REGEX = /\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/g;
@@ -175,7 +176,7 @@ Use IPs in ranges: 172.16.x.x (corporate), 192.168.x.x (government), 169.254.x.x
     let agentResponse: string | null = null;
     try {
       agentResponse = await runAgentLoop(
-        this.aiService, this.prisma, systemPrompt, chainPrompt, this.logger, 4,
+        "missions", this.aiService, this.prisma, systemPrompt, chainPrompt, this.logger, 4,
       );
     } catch { /* fall through to template */ }
 
@@ -428,10 +429,10 @@ Use IPs in ranges: 172.16.x.x (corporate), 192.168.x.x (government), 169.254.x.x
 
     const name = await safeExecute({
       fn: async () => {
-        const result = await this.aiService.generateOrThrow(
+        const result = await withAiKind("server_content", () => this.aiService.generateOrThrow(
           `Generate a short server name (2-4 words) for a ${topo.type} server in the ${topo.zone} zone at IP ${ipAddress}. ` +
           `Context: ${contextHint.substring(0, 200)}. Respond with ONLY the name, nothing else.`,
-        );
+        ));
         const trimmed = result.response.trim().replace(/['"]/g, "");
         if (trimmed.length > 0 && trimmed.length < 40) return trimmed;
         return defaultName;

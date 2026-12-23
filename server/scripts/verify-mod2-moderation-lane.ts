@@ -79,6 +79,13 @@ async function main() {
 
   const cache = new CacheService(quietLogger);
   const ai: any = new AIService(quietLogger, cache);
+  // GEN1: this harness is about lanes, not the world budget — its generation
+  // calls carry no kind and would hit the small `unclassified` cap. The budget
+  // has its own harness (verify-gen1-generation-budget).
+  {
+    const { GenerationBudget, GENERATION_KINDS } = await import("../src/utils/generationBudget");
+    ai.budget = new GenerationBudget(Object.fromEntries(GENERATION_KINDS.map((k) => [k, 1e9])) as any);
+  }
   ai.stopRetryQueue(); // the harness drives the loops by hand
   const genModel: string = ai.laneModel.generation;
   let uniq = 0;

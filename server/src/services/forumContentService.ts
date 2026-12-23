@@ -245,6 +245,7 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
 
     const forumId = forum.id;
     const posts = await safeAI({
+      kind: "forum",
       aiService,
       prompt: userPrompt,
       systemPrompt: enrichedSystemPrompt,
@@ -609,6 +610,7 @@ YOUR POST TITLE: "${stripPromptBoundaries(post.title, 200)}"`;
       const enrichedReplySystemPrompt = await enrichWithTopology(systemPrompt, prisma, this.logger);
 
       const parsed = await safeAI({
+        kind: "forum",
         aiService,
         prompt: userPrompt,
         systemPrompt: enrichedReplySystemPrompt,

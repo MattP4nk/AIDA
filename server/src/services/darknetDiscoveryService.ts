@@ -6,6 +6,7 @@ import { AI_SERVICE, LOGGER, MESSAGE_SERVICE } from "../di/tokens";
 import { AIService } from "./aiService";
 import { MessageService } from "./messageService";
 import { validateOrRetry, validateMessageOutput } from "../utils/aiOutputValidator";
+import { withAiKind } from "../utils/generationBudget";
 
 /** Skill thresholds for discovery via skill check */
 const SKILL_THRESHOLD = { hacking: 60, stealth: 50 };
@@ -192,11 +193,12 @@ export default class DarkNetDiscoveryService {
 Send them a cryptic, intriguing recruitment message (2-3 sentences). Be mysterious and philosophical.
 Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
 
-        const result = await this.aiService.generateResponse(
+        // GEN1: dark-network content, charged to the dungeon budget.
+        const result = await withAiKind("dungeon", () => this.aiService.generateResponse(
           prompt,
           aidaPersona.systemPrompt,
           '{ "subject": "string", "content": "string (cryptic AIDA recruitment message)" }',
-        );
+        ));
         if (!result.success) {
           this.logger.warn({ error: result.error }, "AI recruitment message generation failed — using static message");
           await this.messageService.sendAIMessage(
@@ -209,15 +211,15 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
           // Queue for retry — when AI comes back, send the real AI recruitment DM
           const aidaId = aidaPersona.id;
           const msgSvc = this.messageService;
-          this.aiService.queueForRetry(prompt, aidaPersona.systemPrompt, async (response) => {
+          withAiKind("dungeon", () => this.aiService.queueForRetry(prompt, aidaPersona.systemPrompt, async (response) => {
             const msg = validateOrRetry(response, validateMessageOutput);
             if (msg) {
               await msgSvc.sendAIMessage(aidaId, userId, msg.subject, msg.content);
             }
-          });
+          }));
         }
         if (result.success) {
-          const msg = validateOrRetry(result.response, validateMessageOutput, this.aiService, {
+          const msg = withAiKind("dungeon", () => validateOrRetry(result.response, validateMessageOutput, this.aiService, {
             prompt,
             systemPrompt: aidaPersona.systemPrompt,
             expectedFormat: '{ "subject": "string", "content": "string (min 5 chars)" }',
@@ -227,7 +229,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
                 await this.messageService.sendAIMessage(aidaPersona.id, userId, retryMsg.subject, retryMsg.content);
               }
             },
-          });
+          }));
           if (msg) {
             await this.messageService.sendAIMessage(
               aidaPersona.id,

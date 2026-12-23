@@ -6,12 +6,14 @@ import crypto from "crypto";
 import { safeExecute } from "../utils/safeExecute";
 import { AI_PRIORITY_RANK, currentAiPriority, withAiPriority } from "../utils/aiPriority";
 import {
+  AI_GENERATION_BUDGET_PER_HOUR,
   MODERATION_REVIEW_PROBABILITY,
   MODERATION_TRIAGE_AUDIT_RATE,
   MODERATION_UNSAFE_PROBABILITY,
 } from "../config/gameBalance";
 import type { TriageResult, TriageSignal } from "../utils/moderationTriage";
 import { SlotPool } from "../utils/slotPool";
+import { GenerationBudget, currentAiKind, withAiKind, type GenerationKind } from "../utils/generationBudget";
 
 /**
  * MOD2: which AI lane a request runs on. Each lane has its own slot pool and
@@ -75,6 +77,12 @@ interface QueuedRequest {
    * handed to `onSuccess` exactly like a model's response text.
    */
   run?: () => Promise<{ success: boolean; response: string; error?: string }>;
+  /**
+   * GEN1: the kind of content this retry generates, captured when it was
+   * queued (the caller's withAiKind), so the retry is charged to the same
+   * budget and waits for it rather than for the queue's head.
+   */
+  kind: GenerationKind;
 }
 
 /**
@@ -299,6 +307,14 @@ export class AIService {
 
   /** R14c: when a fallback was last served, and for what. */
   private lastFallback: { at: string; context: string } | null = null;
+
+  /** GEN1: the world's generation budget, per content kind, per rolling hour. */
+  public readonly budget = new GenerationBudget(AI_GENERATION_BUDGET_PER_HOUR);
+  /**
+   * GEN1: where generation arrived with no kind. Each is a call site that
+   * forgot withAiKind — shown on /health and warned once, not absorbed.
+   */
+  private unclassifiedCallers = new Set<string>();
 
   /**
    * S7: single place where a queued request is given up on.
@@ -648,6 +664,17 @@ export class AIService {
       return cached;
     }
 
+    // GEN1: the world's budget for this kind of content. Checked before a
+    // slot is taken — an over-budget request must not queue ahead of work
+    // that can run — and spent once a slot is held (below). A cache hit
+    // above is free. Moderation is never budgeted.
+    const kind = lane === "generation" ? currentAiKind() : null;
+    if (kind === "unclassified") this.noteUnclassified();
+    if (kind && !this.budget.allows(kind)) {
+      this.budget.noteDenied(kind);
+      return { success: false, response: "", error: `AI budget for ${kind} is spent for this hour` };
+    }
+
     // Throttle concurrent requests to avoid rate limiting — per lane (MOD2).
     // Acquiring is inside the try: a full queue or a slot timeout is a failed
     // request like any other, reported as success=false. It used to throw out
@@ -660,6 +687,11 @@ export class AIService {
     try {
       await pool.acquire(rank);
       acquired = true;
+      // Spent here, not at the check: others of this kind may have spent the
+      // last unit while this request waited for its slot.
+      if (kind && !this.budget.take(kind)) {
+        return { success: false, response: "", error: `AI budget for ${kind} is spent for this hour` };
+      }
       const result = await this.retryOperation(async (attemptTimeoutMs) => {
         const messages: OllamaChatMessage[] = [];
 
@@ -812,6 +844,7 @@ export class AIService {
       onSuccess,
       attempts: 0,
       createdAt: Date.now(),
+      kind: currentAiKind(),
       ...(onAbandoned ? { critical: true, onAbandoned } : {}),
       ...(run ? { run } : {}),
     });
@@ -899,7 +932,12 @@ export class AIService {
     // the head on overflow. Holding the entry itself, rather than an index
     // into a mutating array, is what makes the removal correct.
     // MOD2: this lane's first entry, not the queue's.
-    const idx = this.retryQueue.findIndex((r) => AIService.laneOf(r) === lane);
+    // GEN1: on generation, the first whose kind still has budget. A kind that
+    // has spent its hour keeps its entries (and their attempts) until it has
+    // budget again, without holding up the other kinds behind it.
+    const idx = this.retryQueue.findIndex(
+      (r) => AIService.laneOf(r) === lane && (lane === "moderation" || this.budget.allows(r.kind)),
+    );
     if (idx < 0) return;
     const req = this.retryQueue.splice(idx, 1)[0]!;
     if (lane === "moderation") this.inFlightRecheck = req;
@@ -914,7 +952,7 @@ export class AIService {
     try {
       const result = req.run
         ? await req.run()
-        : await this.generateResponse(req.prompt, req.systemPrompt, retryFormat, lane);
+        : await withAiKind(req.kind, () => this.generateResponse(req.prompt, req.systemPrompt, retryFormat, lane));
 
       if (result.success) {
         // Already removed above — nothing to shift.
@@ -1351,12 +1389,19 @@ export class AIService {
     this.lastFallback = { at: new Date().toISOString(), context };
   }
 
-  public async summarize(content: string): Promise<string> {
-    const systemPrompt =
-      "Summarize the following text concisely, retaining key facts and entities.";
-    const result = await this.generateResponse(content, systemPrompt);
-    if (!result.success) return content; // fallback to original content
-    return result.response;
+  /**
+   * GEN1: name the call site that generated without a kind — the first stack
+   * frame outside the AI plumbing — once per site.
+   */
+  private noteUnclassified(): void {
+    const frames = (new Error().stack ?? "").split("\n").slice(1).map((l) => l.trim());
+    const site =
+      frames.find((f) => !/aiService|safeExecute|aiAgentTools|generationBudget|node:|node_modules/.test(f)) ??
+      frames[0] ??
+      "unknown";
+    if (this.unclassifiedCallers.has(site) || this.unclassifiedCallers.size >= 20) return;
+    this.unclassifiedCallers.add(site);
+    this.logger.warn({ site }, "AI generation with no content kind — wrap the call in withAiKind");
   }
 
   public async checkHealth(): Promise<boolean> {
@@ -1404,6 +1449,13 @@ export class AIService {
           ]),
         ),
         yielded: this.lanes.generation.yielded,
+      },
+      // GEN1: per kind, generated this rolling hour against its cap, and how
+      // many requests were refused (served static) since boot.
+      generationBudget: {
+        windowMinutes: 60,
+        kinds: this.budget.snapshot(),
+        unclassifiedCallers: [...this.unclassifiedCallers],
       },
       moderationLane: {
         model: this.laneModel.moderation,

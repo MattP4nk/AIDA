@@ -128,6 +128,13 @@ async function main() {
   }) as any;
   const cache = new CacheService(quiet);
   const ai: any = new AIService(quiet, cache);
+  // GEN1: this harness is about lanes, not the world budget — its generation
+  // calls carry no kind and would hit the small `unclassified` cap. The budget
+  // has its own harness (verify-gen1-generation-budget).
+  {
+    const { GenerationBudget, GENERATION_KINDS } = await import("../src/utils/generationBudget");
+    ai.budget = new GenerationBudget(Object.fromEntries(GENERATION_KINDS.map((k) => [k, 1e9])) as any);
+  }
   ai.stopRetryQueue();
   let uniq = 0;
   const gen = (label: string) => ai.generateResponse(`${label} ${++uniq} ${Date.now()}`, "You write files.");
@@ -233,7 +240,7 @@ async function main() {
       /withAiPriority\("interactive", \(\) => missionGenerator\.generateMissionsForPlayer\(/.test(missions));
     check("an NPC's reply to a player's mail is interactive",
       /withAiPriority\("interactive", \(\) =>\s*this\.generatePersonaReply\(/.test(messages));
-    check("key.contact is interactive", /withAiPriority\("interactive", \(\) =>\s*aiService\.generateResponse\(/.test(fragments));
+    check("key.contact is interactive", /withAiPriority\("interactive", \(\) =>\s*withAiKind\("dialogue", \(\) =>\s*aiService\.generateResponse\(/.test(fragments));
     check("AI-drafted server names are background",
       /withAiPriority\("background", \(\) => this\.generateServerDraft\(/.test(refs));
   }

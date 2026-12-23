@@ -178,6 +178,7 @@ Respond ONLY with JSON:
         const enrichedSystemPrompt = await enrichWithTopology(leader.systemPrompt, this.prisma, this.logger);
 
         const validated = await safeAI({
+          kind: "missions",
           aiService: this.aiService,
           prompt: flavorPrompt,
           systemPrompt: enrichedSystemPrompt,

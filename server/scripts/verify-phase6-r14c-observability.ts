@@ -63,6 +63,7 @@ async function main() {
     };
 
     const result = await safeAI({
+      kind: "forum",
       aiService: deadAI,
       prompt: "anything",
       validate: (p: any) => p,
@@ -99,6 +100,7 @@ async function main() {
       noteFallbackServed: (ctx: string) => ai.noteFallbackServed(ctx),
     };
     const result = await safeAI({
+      kind: "forum",
       aiService: liveAI,
       prompt: "anything",
       validate: (p: any) => (p && p.ok ? p : null),

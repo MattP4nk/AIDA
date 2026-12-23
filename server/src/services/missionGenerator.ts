@@ -528,6 +528,7 @@ Format as JSON:
       const pLevel = playerLevel;
 
       const aiMission = await safeAI<{ title: string; description: string; type: string; objectives: any[] } | null>({
+        kind: "missions",
         aiService: this.aiService,
         prompt,
         systemPrompt: enrichedSystemPrompt,

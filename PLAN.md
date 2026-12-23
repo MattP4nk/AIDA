@@ -4873,6 +4873,42 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       - **GEN1 — a world-level generation budget:** a per-hour cap per content kind (server prose,
         mission files, forum posts, persona actions, dungeons), visible on the admin health
         endpoint; over budget → static/template content, never an error.
+        - **DONE 2026-12-23.** `utils/generationBudget.ts`: kinds `server_content`, `missions`,
+          `forum`, `persona`, `dialogue`, `dungeon`, `story`, `unclassified`; caps per ROLLING hour
+          in `gameBalance.AI_GENERATION_BUDGET_PER_HOUR` (120/120/40/60/120/20/20/10 — defaults,
+          tune freely). In memory: a restart starts a fresh hour.
+          - **Enforced in one place**, `AIService.generateResponse`, generation lane only: checked
+            after the cache (a hit is free) and BEFORE a slot (an over-budget request never queues),
+            spent once the slot is held (two waiters cannot both spend the last unit). Over budget →
+            `success:false` "AI budget for <kind> is spent for this hour"; every caller already falls
+            back to static. Moderation is never budgeted.
+          - **The kind is set where the AI is called** (what is produced), by AsyncLocalStorage:
+            `safeAI` and `runAgentLoop` take a REQUIRED `kind` (26 safeAI sites, 5 agent loops: the
+            compiler enforces it); the 8 direct `generateResponse`/`generateOrThrow`/`queueForRetry`
+            sites sit inside `withAiKind`. A Tier 2 round can run up to 12 calls (two 6-round agent
+            loops), hence server_content 120.
+          - **Retries** capture the kind when queued and run under it; the generation retry loop
+            takes the first entry whose kind has budget, so a spent kind's entries wait (attempts
+            untouched) without blocking the others.
+          - **Unclassified is loud:** charged to its own small cap, its call site (first stack
+            frame outside the plumbing) listed on `/health` and warned once.
+          - `/health` → `ai.generationBudget { windowMinutes, kinds: {used, cap, denied}, unclassifiedCallers }`.
+          - Deleted `AIService.summarize` — zero callers anywhere; it would have been an
+            unclassified path.
+          - Mapping (judgement — change freely): mission offers/flavour/investigation chains/planted
+            mission files → missions; Tier 2 files, server names → server_content; every forum post
+            (incl. persona and war posts) → forum; persona decisions, persona mail, welcome/
+            departure/promotion, NPC intrusion warnings → persona; NPC replies to a player's mail,
+            key.contact → dialogue; riddles, dark-net lore, DarkNet recruitment → dungeon; arcs,
+            steps, Architect, AIDA clues → story.
+          - Verified: `verify-gen1-generation-budget` 31/0 (three runs), incl. a TypeScript-AST scan
+            that every AI call in src/ is inside withAiKind (14 sites; its own `x.f!()` blind spot
+            was found and fixed before trusting it). 14 controls red then restored (incl. this
+            scan, with one call site unwrapped).
+          - Lane harnesses (mod2, gen2) now give their private AIService an unlimited budget: they
+            flood the lane with kind-less calls and hit the `unclassified` cap (10) — the budget
+            working, not a lane bug. Live check after a full suite run: dev /health showed
+            persona 14, missions 6, server_content 3 spent, and `unclassifiedCallers: []`.
       - **GEN2 — priority classes on the generation lane:** a player waiting (connect, mission
         accept) > ambient world (forums, personas) > pre-warm (scan). Ambient yields first.
         - **DONE 2026-12-23.** `utils/aiPriority.ts`: `interactive` > `ambient` (default) >
@@ -4941,17 +4977,21 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
             `sanitizeForPrompt` — players can write files on servers. A refresh is also told
             "TIME HAS PASSED … write NEW files showing what happened since".
           - **Bounded:** `FileSystemNode.aiGeneratedAt` (db:push) stamps Tier 2 files;
-            `rotateGeneratedFiles` keeps the newest `CONTENT_MAX_AI_FILES_PER_SERVER` (30) per
-            server — the oldest rotate out like logs. Static, seeded, protected and player files are
-            never touched.
+            `archiveOldGeneratedFiles` keeps the newest `CONTENT_MAX_AI_FILES_PER_SERVER` (30) in
+            place per server and MOVES the oldest to `/var/archive` on the same server — named after
+            where they lived (`/data/logs/ops.log` -> `data_logs_ops.log`, `.1`/`.2` on a clash),
+            `metadata.archivedFrom`/`archivedAt` recorded, content intact. **Nothing is deleted** —
+            maintainer decision 2026-12-23 ("Let's go with archiving"; it first shipped deleting).
+            Archived files do not count against the cap. Static, seeded, protected and player files
+            are never touched.
           - Verified: `verify-gen3-enrich-once` 45/0 (G-7 added). 10 negative controls red then
             restored. A control that widened the rotation's delete filter was attempted, blocked,
             and dropped — CLAUDE.md forbids hand-editing a destructive query to negative-control it.
             The protected/static exclusion is held by its positive check only.
-          - **Open for the maintainer:** the cadence (12 h), the cap (30) and rotation-by-deletion
-            are defaults I chose; old generated files are DELETED when they rotate out. Say if
-            they should be kept (archived) instead, or if a rotated file can be referenced by a
-            mission or post.
+          - Archive verified: G-7 grew to 49 checks; controls "archived counted again" and "no
+            collision suffix" red then restored. A control turning the move into a delete was
+            blocked as destructive and dropped: "NOTHING is deleted" is held by its positive check.
+          - **Open for the maintainer:** the cadence (12 h) and the in-place cap (30) are defaults.
           - **Still open in GEN3:** content-hash reuse for repeated prompts, static pools first
             (with SEED1), and mission infrastructure generated per player (`generatedForUserId`).
       - **Verify:** a restart does not re-enrich; N players connecting to one server cause one

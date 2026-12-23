@@ -718,6 +718,7 @@ Respond ONLY with JSON:
       const riddleInstanceId = instanceId;
       const riddle = await safeAI({
         aiService: this.aiService,
+        kind: "dungeon",
         prompt,
         systemPrompt: enrichedSystemPrompt,
         expectedFormat: '{ "title": "string", "content": "string (forum riddle with disguised gateway IP and passkey)" }',
@@ -1360,6 +1361,7 @@ Respond ONLY with JSON:
 
         const loreResult = await safeAI({
           aiService: this.aiService,
+          kind: "dungeon",
           prompt,
           systemPrompt: enrichedLoreSystemPrompt,
           expectedFormat: '{ "files": [{"name": "string", "content": "string"}] }',

@@ -122,6 +122,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const msgSvc = this.messageService;
 
       const msg = await safeAI({
+        kind: "persona",
         aiService: this.aiService,
         prompt,
         systemPrompt: enrichedSystemPrompt,
@@ -168,6 +169,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const msgSvc = this.messageService;
 
       const msg = await safeAI({
+        kind: "persona",
         aiService: this.aiService,
         prompt,
         systemPrompt: enrichedSystemPrompt,
@@ -217,6 +219,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const msgSvc = this.messageService;
 
       const msg = await safeAI({
+        kind: "persona",
         aiService: this.aiService,
         prompt,
         systemPrompt: enrichedSystemPrompt,
@@ -266,6 +269,7 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
       const prismaRef = this.prisma;
 
       const validated = await safeAI<{ title: string; content: string } | null>({
+        kind: "forum",
         aiService: this.aiService,
         prompt,
         systemPrompt: enrichedSystemPrompt,
@@ -507,6 +511,7 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
           const prismaRef = this.prisma;
 
           const validated = await safeAI<{ title: string; content: string } | null>({
+            kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: warSystemPrompt,
@@ -552,6 +557,7 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
           const prismaRef = this.prisma;
 
           const validated = await safeAI<{ title: string; content: string } | null>({
+            kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: defSystemPrompt,
@@ -632,6 +638,7 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
           const prismaRef = this.prisma;
 
           const validated = await safeAI<{ title: string; content: string } | null>({
+            kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: winSystemPrompt,
@@ -676,6 +683,7 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
           const prismaRef = this.prisma;
 
           const validated = await safeAI<{ title: string; content: string } | null>({
+            kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: loseSystemPrompt,
@@ -910,6 +918,7 @@ Respond ONLY with JSON: { "content": "..." }`
         const clueType = type;
 
         const validated = await safeAI({
+          kind: "story",
           aiService: this.aiService,
           prompt,
           systemPrompt: clueSystemPrompt,

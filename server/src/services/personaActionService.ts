@@ -193,7 +193,7 @@ Respond ONLY with JSON:
       // Try agent loop first, then fall back to safeAI
       let responseText: string | null = null;
       try {
-        responseText = await runAgentLoop(this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6);
+        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6);
       } catch { /* fall through to safeAI */ }
 
       // If agent loop produced a response, validate it directly
@@ -223,6 +223,7 @@ Respond ONLY with JSON:
       // Agent loop failed or invalid — use safeAI with generateOrThrow
       const prismaRef = this.prisma;
       const decision = await safeAI<ValidatedDecision | null>({
+        kind: "persona",
         aiService: this.aiService,
         prompt,
         systemPrompt: persona.systemPrompt,
@@ -337,7 +338,7 @@ Respond ONLY with JSON:
       // Try agent loop first, then fall back to safeAI
       let responseText: string | null = null;
       try {
-        responseText = await runAgentLoop(this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6);
+        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6);
       } catch { /* fall through to safeAI */ }
 
       const knowledgeIds = knowledge.map(k => k.id);
@@ -365,6 +366,7 @@ Respond ONLY with JSON:
       // Agent loop failed or invalid — use safeAI with generateOrThrow
       const prismaRef = this.prisma;
       const decision = await safeAI<ValidatedDecision | null>({
+        kind: "persona",
         aiService: this.aiService,
         prompt,
         systemPrompt: persona.systemPrompt,
@@ -519,6 +521,7 @@ Respond ONLY with JSON: { "title": "...", "description": "..." }`;
               const personaId = action.persona.id;
 
               const validated = await safeAI({
+                kind: "missions",
                 aiService: this.aiService,
                 prompt: flavorPrompt,
                 systemPrompt: action.persona.systemPrompt,
@@ -620,6 +623,7 @@ Generate a  message to recruit, warn, or inform the player. Respond ONLY with JS
 
           try {
             const messageData = await safeAI({
+              kind: "persona",
               aiService: this.aiService,
               prompt: messagePrompt,
               systemPrompt: action.persona.systemPrompt,
@@ -677,6 +681,7 @@ Generate a post for underground hacking forums. Stay in character. Respond ONLY 
             };
 
             const postData = await safeAI({
+              kind: "forum",
               aiService: this.aiService,
               prompt: forumPrompt,
               systemPrompt: action.persona.systemPrompt,

@@ -599,6 +599,7 @@ For failureBranch: use a step number to skip ahead, "adapt" to create an alterna
     };
 
     const validated = await safeAI<ArcPlanWithRaw | null>({
+      kind: "story",
       aiService: this.aiService,
       prompt,
       systemPrompt: enrichedSystemPrompt,
@@ -687,6 +688,7 @@ Write a mission briefing for this step. Respond with JSON:
     const enrichedSystemPrompt = await enrichWithTopology(persona.systemPrompt, db.client, this.logger);
 
     const validated = await safeAI<{ title: string; description: string } | null>({
+      kind: "story",
       aiService: this.aiService,
       prompt,
       systemPrompt: enrichedSystemPrompt,
@@ -752,6 +754,7 @@ Create an adapted follow-up step that accounts for the failure. Respond with JSO
     };
 
     const validated = await safeAI<{ templateId: string; title: string; narrativeBrief: string } | null>({
+      kind: "story",
       aiService: this.aiService,
       prompt,
       systemPrompt: enrichedSystemPrompt,

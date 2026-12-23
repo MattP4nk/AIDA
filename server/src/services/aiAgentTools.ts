@@ -23,6 +23,7 @@ import type { ContentDraftService } from "./contentDraftService";
 import { stripPromptBoundaries } from "../utils/aiPromptSanitizer";
 import { CONTENT_DRAFT_SERVICE, PLAYER_MISSION_REPOSITORY } from "../di/tokens";
 import { SYSTEM_USERNAME } from "../utils/systemUserData";
+import { withAiKind, type GenerationKind } from "../utils/generationBudget";
 // ═══════════════════════════════════════════════════════════════
 // Tool Definitions
 // ═══════════════════════════════════════════════════════════════
@@ -769,6 +770,8 @@ export function budgetConversation(
  * @returns The AI's final response string, or null on failure
  */
 export async function runAgentLoop(
+  /** GEN1: the content kind every round is charged to. */
+  kind: GenerationKind,
   aiService: AIService,
   prisma: PrismaClient,
   systemPrompt: string,
@@ -797,10 +800,11 @@ export async function runAgentLoop(
   for (let round = 0; round < maxRounds; round++) {
     const result = await safeExecute({
       fn: async () => {
-        const aiResult = await aiService.generateOrThrow(
+        // GEN1: each round is one generation, charged to the caller's kind.
+        const aiResult = await withAiKind(kind, () => aiService.generateOrThrow(
           budgetConversation(conversationHistory, userPrompt),
           fullSystemPrompt,
-        );
+        ));
         return aiResult;
       },
       context: `AI agent round ${round}`,

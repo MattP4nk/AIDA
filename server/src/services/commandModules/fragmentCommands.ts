@@ -13,6 +13,7 @@ import {
 import { ai, fragments, servers, users } from "./deps";
 import logger from "../../logger";
 import { bandForChance, skillAward, skillAwardLine } from "../../utils/skillAward";
+import { withAiKind } from "../../utils/generationBudget";
 
 
 export class FragmentCommandsModule implements CommandModule {
@@ -791,10 +792,13 @@ export class FragmentCommandsModule implements CommandModule {
 
       const { sanitizeForPrompt } = await import("../../utils/aiPromptSanitizer");
       // GEN2: the player is at the prompt waiting for AIDA's answer.
+      // GEN1: AIDA answering a player — the dialogue budget.
       const result = await withAiPriority("interactive", () =>
-        aiService.generateResponse(
-          `A player says to you through a Key fragment:\n${sanitizeForPrompt(message)}`,
-          systemPrompt,
+        withAiKind("dialogue", () =>
+          aiService.generateResponse(
+            `A player says to you through a Key fragment:\n${sanitizeForPrompt(message)}`,
+            systemPrompt,
+          ),
         ),
       );
 

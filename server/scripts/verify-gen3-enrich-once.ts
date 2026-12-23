@@ -28,8 +28,9 @@
  *        CONTENT_REFRESH_HOURS is refreshed — at background priority, with
  *        its existing files (sanitized) in the prompt and told time passed;
  *        a revisit asks for it without waiting; an empty attempt waits the
- *        retry window; generated files are stamped and capped (oldest out,
- *        static and protected files untouched)
+ *        retry window; generated files are stamped and capped (the oldest
+ *        move to /var/archive, never deleted; static and protected files
+ *        untouched)
  *
  * The AI is a stub on ServerContentService.generatePlanFromAI and
  * AIService.queueForRetry. Private fixture servers, deleted by id in
@@ -277,13 +278,14 @@ async function main() {
         !content.wantsEnrichment({ id: "y", aiEnrichedAt: null }, now + (CONTENT_ENRICHMENT_RETRY_MINUTES - 1) * 60_000));
       check("and allows it after", content.wantsEnrichment({ id: "y", aiEnrichedAt: null }, now + CONTENT_ENRICHMENT_RETRY_MINUTES * 60_000));
 
-      // The cap.
+      // The cap: the oldest move to /var/archive, nothing is deleted.
       const s5 = await mkServer("cap");
       const r5 = await prisma.fileSystemNode.create({ data: { serverId: s5.id, name: "/", type: "directory" } });
+      const logs = await prisma.fileSystemNode.create({ data: { serverId: s5.id, parentId: r5.id, name: "logs", type: "directory" } });
       const total = CONTENT_MAX_AI_FILES_PER_SERVER + 5;
       await prisma.fileSystemNode.createMany({
         data: Array.from({ length: total }, (_, i) => ({
-          serverId: s5.id, parentId: r5.id, name: `gen_${String(i).padStart(2, "0")}.txt`, type: "file", content: "g",
+          serverId: s5.id, parentId: logs.id, name: `gen_${String(i).padStart(2, "0")}.txt`, type: "file", content: `g${i}`,
           aiGeneratedAt: new Date(Date.now() - (total - i) * 60_000), // gen_00 oldest
         })),
       });
@@ -293,13 +295,36 @@ async function main() {
           { serverId: s5.id, parentId: r5.id, name: "kept_protected.txt", type: "file", content: "p", isProtected: true, aiGeneratedAt: new Date(0) },
         ],
       });
-      const rotated = await content.rotateGeneratedFiles(s5.id);
-      const left = await prisma.fileSystemNode.findMany({ where: { serverId: s5.id, type: "file" }, select: { name: true } });
-      const names = new Set(left.map((f) => f.name));
-      check(`the oldest generated files rotate out, ${CONTENT_MAX_AI_FILES_PER_SERVER} kept`,
-        rotated === 5 && !names.has("gen_00.txt") && !names.has("gen_04.txt") && names.has("gen_05.txt") && names.has(`gen_${total - 1}.txt`),
-        `${rotated} rotated`);
-      check("static and protected files are untouched", names.has("static.txt") && names.has("kept_protected.txt"));
+      const filesBefore = await prisma.fileSystemNode.count({ where: { serverId: s5.id, type: "file" } });
+      const archived = await content.archiveOldGeneratedFiles(s5.id);
+      const all = await prisma.fileSystemNode.findMany({
+        where: { serverId: s5.id, type: "file" }, select: { name: true, parentId: true, content: true, metadata: true },
+      });
+      const inLogs = new Set(all.filter((f) => f.parentId === logs.id).map((f) => f.name));
+      const archiveDir = await prisma.fileSystemNode.findFirst({ where: { serverId: s5.id, name: "archive", type: "directory" } });
+      const varDir = archiveDir?.parentId ? await prisma.fileSystemNode.findUnique({ where: { id: archiveDir.parentId } }) : null;
+      const inArchive = all.filter((f) => archiveDir && f.parentId === archiveDir.id);
+      check(`the oldest generated files leave their directory, ${CONTENT_MAX_AI_FILES_PER_SERVER} stay`,
+        archived === 5 && !inLogs.has("gen_00.txt") && !inLogs.has("gen_04.txt") && inLogs.has("gen_05.txt") && inLogs.has(`gen_${total - 1}.txt`),
+        `${archived} archived`);
+      check("NOTHING is deleted (maintainer decision: archive)", all.length === filesBefore, `${filesBefore} -> ${all.length}`);
+      check("they are in /var/archive, named after where they lived, content intact",
+        varDir?.name === "var" && varDir.parentId === r5.id && inArchive.length === 5 &&
+          inArchive.some((f) => f.name === "logs_gen_00.txt" && f.content === "g0" && (f.metadata as any)?.archivedFrom === "/logs/gen_00.txt"),
+        inArchive.map((f) => f.name).join());
+      check("static and protected files are untouched", all.some((f) => f.name === "static.txt" && f.parentId === r5.id)
+        && all.some((f) => f.name === "kept_protected.txt" && f.parentId === r5.id));
+      check("archived files do not count again: a second pass moves nothing", (await content.archiveOldGeneratedFiles(s5.id)) === 0);
+
+      // A name already taken in the archive gets a suffix rather than failing.
+      await prisma.fileSystemNode.create({
+        data: { serverId: s5.id, parentId: logs.id, name: "gen_00.txt", type: "file", content: "second gen_00",
+          aiGeneratedAt: new Date(0) },
+      });
+      const again = await content.archiveOldGeneratedFiles(s5.id);
+      const dup = await prisma.fileSystemNode.findFirst({ where: { serverId: s5.id, parentId: archiveDir?.id ?? "none", name: "logs_gen_00.txt.1" } });
+      check("a second file of the same name is archived beside the first (.1)", again === 1 && dup?.content === "second gen_00",
+        `${again} archived, ${dup?.name}`);
     }
   } finally {
     content.generatePlanFromAI = realPlan;

@@ -46,6 +46,7 @@ import { activeMuteMessage } from "../utils/mute";
 import { resolveIdOrPrefix } from "../utils/idPrefix";
 import { decryptContent } from "../utils/contentCrypto";
 import { withAiPriority } from "../utils/aiPriority";
+import { withAiKind } from "../utils/generationBudget";
 
 // ==================== TYPES ====================
 
@@ -1399,7 +1400,7 @@ export class MessageService {
 
     const replyContent = await safeExecute({
       fn: async () => {
-        const result = await aiService.generateOrThrow(prompt, persona.systemPrompt);
+        const result = await withAiKind("dialogue", () => aiService.generateOrThrow(prompt, persona.systemPrompt));
         return result.response;
       },
       context: "AI persona reply to player message",
@@ -1417,7 +1418,7 @@ export class MessageService {
       const capturedSubject = replySubjectForRetry;
       // No `this` alias needed — the callback below is an arrow function, so
       // `this` is already lexically bound to this method's receiver.
-      aiService.queueForRetry(prompt, persona.systemPrompt, async (response) => {
+      withAiKind("dialogue", () => aiService.queueForRetry(prompt, persona.systemPrompt, async (response) => {
         if (!response || response.trim().length === 0) return;
         // Guard against stale state — verify both player and persona still exist
         const [playerExists, personaExists] = await Promise.all([
@@ -1427,7 +1428,7 @@ export class MessageService {
         if (playerExists && personaExists) {
           await this.sendAIMessage(capturedPersonaId, capturedPlayerId, capturedSubject, response).catch(() => {});
         }
-      });
+      }));
     }
 
     // 5. Send the reply as an AI message (persona → player)

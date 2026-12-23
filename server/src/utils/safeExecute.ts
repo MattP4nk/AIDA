@@ -39,6 +39,7 @@
 
 import { GameError } from "../../../shared/types";
 import { validateOrRetry } from "./aiOutputValidator";
+import { withAiKind, type GenerationKind } from "./generationBudget";
 
 // ═══════════════════════════════════════════════════════════════════
 // Types
@@ -325,6 +326,11 @@ interface AIServiceLike {
 interface SafeAIConfig<TResult> {
   /** AI service instance (needs generateOrThrow) */
   aiService: AIServiceLike;
+  /**
+   * GEN1: what kind of content this generates — the world budget it is
+   * charged to (utils/generationBudget.ts). Required, so no call is unbudgeted.
+   */
+  kind: GenerationKind;
   /** User prompt */
   prompt: string;
   /** System prompt for AI persona */
@@ -373,6 +379,7 @@ interface SafeAIConfig<TResult> {
  * Usage:
  *   const posts = await safeAI({
  *     aiService: this.aiService,
+ *     kind: "forum",
  *     prompt: userPrompt,
  *     systemPrompt: persona.systemPrompt,
  *     expectedFormat: '{ "title": "string", "content": "string" }',
@@ -396,11 +403,13 @@ export async function safeAI<TResult>(config: SafeAIConfig<TResult>): Promise<TR
 
   const result = await safeExecute({
     fn: async () => {
-      const aiResult = await config.aiService.generateOrThrow(
+      // GEN1: charged to this kind's world budget; over it, this throws and
+      // the fallback below is served.
+      const aiResult = await withAiKind(config.kind, () => config.aiService.generateOrThrow(
         config.prompt,
         config.systemPrompt,
         config.expectedFormat,
-      );
+      ));
 
       const validated = validateOrRetry(
         aiResult.response,
@@ -441,7 +450,8 @@ export async function safeAI<TResult>(config: SafeAIConfig<TResult>): Promise<TR
 
   // Queue for retry if AI failed and retry is enabled
   if (result === resolvedFallback && config.retry && config.aiService.queueForRetry) {
-    config.aiService.queueForRetry(
+    // GEN1: the retry is charged to the same kind (captured when queued).
+    withAiKind(config.kind, () => config.aiService.queueForRetry!(
       config.prompt,
       config.systemPrompt,
       config.onRetrySuccess
@@ -453,7 +463,7 @@ export async function safeAI<TResult>(config: SafeAIConfig<TResult>): Promise<TR
           }
         : undefined,
       config.expectedFormat,
-    );
+    ));
   }
 
   return result!;

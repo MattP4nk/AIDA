@@ -736,7 +736,8 @@ export const MODERATION_REVIEW_PROBABILITY = 0.3;
 // A server's AI content is not written once and frozen: a server visited after
 // CONTENT_REFRESH_HOURS gets a new round, written with its existing files as
 // context, so the world keeps moving between visits. Refreshes run at
-// background priority (utils/aiPriority.ts) and are capped per server.
+// background priority (utils/aiPriority.ts); past a per-server cap the oldest
+// generated files move to /var/archive (never deleted).
 
 /** A visited server whose AI content is older than this gets a new round. */
 export const CONTENT_REFRESH_HOURS = 12;
@@ -746,5 +747,25 @@ export const CONTENT_ENRICHMENT_RETRY_MINUTES = 60;
 export const CONTENT_CONTEXT_MAX_FILES = 40;
 /** How much of each existing file the prompt shows. */
 export const CONTENT_CONTEXT_EXCERPT_CHARS = 160;
-/** Generated files kept per server; past it the oldest rotate out. */
+/** Generated files kept in place per server; past it the oldest move to /var/archive. */
 export const CONTENT_MAX_AI_FILES_PER_SERVER = 30;
+
+// ─── World generation budget (GEN1, 2026-12-23) ──────────────────────────────
+//
+// AI responses generated per rolling hour, per kind of content, for the whole
+// world (utils/generationBudget.ts). Over the cap a caller gets its static
+// fallback. Two generation slots at 10-60s a call make roughly 120-700 calls
+// an hour, so the sum stays well under what the lane can serve.
+// `unclassified` is a bug's budget: something called the AI without a kind.
+export const AI_GENERATION_BUDGET_PER_HOUR = {
+  // A server's Tier 2 round runs an agent loop of up to 6 calls, twice (lore
+  // and ambient) on a faction server.
+  server_content: 120,
+  missions: 120,
+  forum: 40,
+  persona: 60,
+  dialogue: 120,
+  dungeon: 20,
+  story: 20,
+  unclassified: 10,
+} as const;
