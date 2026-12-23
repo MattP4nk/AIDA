@@ -523,9 +523,12 @@ export class HackCountermeasureService extends EventEmitter {
           });
 
           if (forum) {
+            // SEED1a: createAIPost(personaId, forumId, ...) — these were
+            // swapped, so it threw "AI Persona not found" and no WANTED post
+            // was ever made.
             await forumService.content.createAIPost(
-              forum.id,
               faction.aiPersonaId,
+              forum.id,
               `WANTED: ${target.username}`,
               `Security breach on ${serverName}. Intruder left ${evidenceLevel}% evidence. Bounty: ${rewardCredits} credits + ${rewardReputation} reputation. Hack their home server to claim. Use 'bounties' for details.`,
             );

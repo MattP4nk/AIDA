@@ -5054,6 +5054,73 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       static content, forums, persona posts, shop, censorship rules, config and key fragments.
       Make it carry more of the world so less must be generated live, and give new players a way
       to find each other:
+      - **SEED1a — the world is reachable, and it grows (DONE 2026-12-23).** A survey of the
+        folder/file/server systems (recorded in PROJECT_KNOWLEDGE `@world_structure_verified`)
+        found the world was not one world. Decisions (maintainer, 2026-12-23): dungeon entry is a
+        **hidden link from the Internet Exchange**; mission targets are **placed in the world**;
+        content pools are **typed data in code**; and — maintainer direction — "when an objective
+        needs a file or server that does not exist we need to create that file and server, and
+        connect it to the network … the networks need to be able to grow organically".
+        Fixed:
+        1. **9 of 45 servers unreachable from the IX** (`connect` needs a direct link): TechCorp
+           Main Server and Underground Hub are now seed-linked to the IX (wan); every dungeon
+           gateway is hidden-linked to the IX at creation, and `ensureActiveDungeon` repairs
+           active instances at boot. NOTE — a hidden link is NOT scan-visible: dungeon servers
+           are private, and `canDiscoverLink` requires `isPublic`, so only the riddle reveals
+           the way in (I said otherwise when asking the question).
+        2. **The keycard passkey was unusable**: `ServerAccessKey` was granted only on download.
+           `connect <ip> <key>` now redeems a typed key (`redeemAccessKey`, `timingSafeEqual`,
+           source `known_key`).
+        3. **World files unreadable**: dungeon/dynamic payloads wrote `{}` permissions, which
+           `canRead` denies to everyone but the creator. `utils/worldFilePermissions.ts`.
+        4. **AIDA clues were invisible** (no parent node, `{7,4,0}`): planted through
+           `FileService.createFileSystem`.
+        5. **Bounty post args swapped** (`createAIPost(forum, persona)`), **welcome/departure/
+           promotion mail sent twice** (`retry:true` + `onRetrySuccess` re-sent) and addressed
+           to the user id, **`forum_post` defaulted to the literal id `"neutral_forum"`**, and
+           the **subnet sweep ranked by `type` and truncated before sorting**.
+        6. **World growth — `services/worldGrowthService.ts`, `materializeServer`**, the one place
+           a server is added at runtime: address in its network's range (or a zone network's
+           /24), role, NPC owner, link to the network's gateway (else the IX), `origin`, queued
+           content; re-entrant (an existing address is returned, P2002 races too). Refuses
+           reserved ranges (player homes 10.x, training 10.10.10.x, specials), anything outside
+           the mapped ranges (`resolveTopologyFromIP` now reports `matched`), and dungeon
+           networks. New column **`GameServer.origin`** (seed|home|mission_target|ai_reference|
+           draft|dungeon|admin; db:push). Caps in gameBalance: `WORLD_GROWTH_REFERENCES_PER_HOUR`
+           12, `WORLD_GROWTH_MAX_SERVERS_PER_NETWORK` 40, `WORLD_GROWTH_NAMED_TARGETS_PER_HOUR` 20.
+           Writers routed through it: mission targets (were unplaced, unlinked → unreachable),
+           approved server drafts, the agent tool `create_server` (built live now, a draft only
+           over the cap), and **AI text that names an address** — `validateAndBackfillReferences`
+           builds it (role read from the words near the IP, `roleFromContext`) instead of filing
+           a draft nobody approved; its companion link draft carried sourceId
+           `"__pending_server__"` and could never be applied (removed). Hooked into generated
+           server files (was `.catch(() => {})`), AI-designed mission text and persona forum
+           posts (`backfillWorldReferences`). Dialogue replies are NOT scanned.
+        7. **The mission control.** `ensureObjectiveTargets` runs after provisioning: every
+           objective in `OBJECTIVE_WORLD_BINDING` ends bound — a file planted (named as the
+           designer asked), a transmission planted, a network bound. `exfiltrate_data` planted
+           no file at all before. The designer may name its target (`target: {name, role}`,
+           reused by name or built) and a file objective's `metadata.fileName`. The GEN3c gate
+           now checks real bindings (`objectiveIsBound`), not the presence of a patch.
+           **Persona missions** used to DROP every objective the faction's knowledge could not
+           fill; now `bindObjectivesToWorld` builds those (provisioning with `keepBound`, for no
+           particular player) and issues nothing if it cannot. `permanentServerWhere` requires
+           an active link, so an unreachable server is never reused as a target.
+        An approved draft that names a `networkId` and no address is placed in that network
+        (`placeInNetwork`); an address always wins.
+        Harness `scripts/verify-seed1a-world-growth.ts` (59 checks); 12 negative controls, all
+        red, restored. One control (unmapped range treated as known) really built 8.8.8.8 and
+        leaked it — deleted by id, and the harness now records every server the growth service
+        builds during a run, expected or not. Suite fallout fixed: `verify-fragment-respawn`'s
+        fixture servers are now linked to the IX (an unreachable server is no longer a respawn
+        target — by design); `verify-gen2-ai-priority` follows the rename to
+        `growReferencedServer`; three doc comments I had stranded and five dynamic
+        `di/tokens` imports were corrected. Held by their positive side only (the controls would need a destructive
+        re-seed or a dungeon regeneration): the seed IX links, the dungeon link, world file
+        permissions — the 2026-12-23 survey measured all three failing before.
+        Open: `exfiltrate_data` binding is held by two layers (the planting set and the
+        control) — removing either alone stays green; admin-created servers (`adminApi/servers`)
+        are not linked automatically (the admin links them).
       - **SEED1 — pre-authored content pools** the generators draw from before calling the AI:
         server file sets per role, mission briefings/targets, forum thread starters, NPC mail.
       - **SEED2 — a starter social space.** A new player's `forum scan` found 1 forum, with 5 others

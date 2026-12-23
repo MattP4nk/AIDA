@@ -5,7 +5,7 @@ import { AIService } from "./aiService";
 import { MessageService } from "./messageService";
 import ForumService from "./forumService";
 import { FactionService } from "./factionService";
-import { LOGGER } from "../di/tokens";
+import { LOGGER, FILE_SERVICE } from "../di/tokens";
 import { PersonaMissionGenService } from "./personaMissionGenService";
 import { PersonaActionService } from "./personaActionService";
 import {
@@ -121,8 +121,8 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const { enrichWithTopology } = await import("./worldTopologyContext");
       const enrichedSystemPrompt = await enrichWithTopology(leader.systemPrompt, this.prisma, this.logger);
 
-      const leaderId = leader.id;
-      const msgSvc = this.messageService;
+      // SEED1a: the fallback addresses the player by NAME (it was given the userId).
+      const playerName = (await this.prisma.user.findUnique({ where: { id: userId }, select: { username: true } }))?.username ?? "operative";
 
       const msg = await safeAI({
         kind: "persona",
@@ -131,13 +131,9 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
         systemPrompt: enrichedSystemPrompt,
         expectedFormat: '{ "subject": "string", "content": "string (min 5 chars)" }',
         validate: validateMessageOutput,
-        fallback: () => ({ subject: "Welcome", content: fallbackWelcomeMessage(factionShort, userId) }),
+        fallback: () => ({ subject: "Welcome", content: fallbackWelcomeMessage(factionShort, playerName) }),
         context: "Welcome message for new faction member",
         logger: this.logger,
-        retry: true,
-        onRetrySuccess: async (result) => {
-          await msgSvc.sendAIMessage(leaderId, userId, result.subject, result.content).catch(() => {});
-        },
       });
 
       await this.messageService.sendAIMessage(leader.id, userId, msg.subject, msg.content);
@@ -168,8 +164,6 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const { enrichWithTopology } = await import("./worldTopologyContext");
       const enrichedSystemPrompt = await enrichWithTopology(leader.systemPrompt, this.prisma, this.logger);
 
-      const leaderId = leader.id;
-      const msgSvc = this.messageService;
 
       const msg = await safeAI({
         kind: "persona",
@@ -181,10 +175,6 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
         fallback: () => ({ subject: "Departure", content: fallbackDepartureMessage(factionShort, userId) }),
         context: "Departure message for leaving faction member",
         logger: this.logger,
-        retry: true,
-        onRetrySuccess: async (result) => {
-          await msgSvc.sendAIMessage(leaderId, userId, result.subject, result.content).catch(() => {});
-        },
       });
 
       await this.messageService.sendAIMessage(leader.id, userId, msg.subject, msg.content);
@@ -218,8 +208,6 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const faction = await this.prisma.faction.findUnique({ where: { id: factionId }, select: { shortName: true } });
       const factionShort = faction?.shortName || "garrison";
 
-      const leaderId = leader.id;
-      const msgSvc = this.messageService;
 
       const msg = await safeAI({
         kind: "persona",
@@ -231,10 +219,6 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
         fallback: () => ({ subject: "Promotion", content: fallbackPromotionMessage(factionShort, newRank) }),
         context: "Promotion acknowledgment message",
         logger: this.logger,
-        retry: true,
-        onRetrySuccess: async (result) => {
-          await msgSvc.sendAIMessage(leaderId, userId, result.subject, result.content).catch(() => {});
-        },
       });
 
       await this.messageService.sendAIMessage(leader.id, userId, msg.subject, msg.content);
@@ -904,17 +888,21 @@ Respond ONLY with JSON: { "content": "..." }`
       } catch { /* fallback to default */ }
     }
 
-    // Plant the clue as a hidden file on the server
-    const file = await this.prisma.fileSystemNode.create({
-      data: {
-        serverId,
-        name: `.clue_${type}_${Date.now().toString(36)}`,
-        type: "file",
-        content,
-        isHidden: true,
-        permissions: { owner: 7, faction: 4, others: 0 },
-      },
+    // Plant the clue as a hidden file in the server's root. SEED1a: it was
+    // written with NO parentId (no path reached it, `ls -a` never listed it)
+    // and permissions others:0 (no player could read it) — every clue the
+    // Game Master and the Architect planted was invisible. Through the system
+    // writer: parented, world-readable, hidden until revealed.
+    const { getService } = await import("../di/container");
+    const files = getService<import("./fileService").FileService>(FILE_SERVICE);
+    const planted = await files.createFileSystem(serverId, `/.clue_${type}_${Date.now().toString(36)}`, content, {
+      createdBy: null,
+      isHidden: true,
     });
+    if (!planted.created) {
+      throw new Error(`AIDA clue not planted on ${serverId}: ${planted.reason}`);
+    }
+    const file = { id: planted.id };
 
     this.logger.info({ type, serverId, fileId: file.id }, "AIDA clue planted");
     return { id: file.id, type, serverId, content };

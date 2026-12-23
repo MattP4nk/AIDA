@@ -45,6 +45,17 @@ interface ServerState {
 }
 
 /**
+ * SEED1a: the order a subnet sweep lists hosts in — network entrances first.
+ * One ranking for the query's cut and the display (they disagreed).
+ */
+const SWEEP_ROLE_ORDER: Record<string, number> = {
+  gateway: 0, router: 1, firewall: 2, dns: 3, workstation: 4, database: 5, email: 6,
+};
+export function sweepRoleRank(role: string | null | undefined): number {
+  return SWEEP_ROLE_ORDER[role ?? ""] ?? 99;
+}
+
+/**
  * Create server data interface
  */
 interface CreateServerData {
@@ -59,6 +70,22 @@ interface CreateServerData {
   encryptionLevel?: number;
   accessRules?: any[];
   maxConnections?: number;
+  /**
+   * SEED1a: where the server sits in the world. Set in the same insert, so
+   * the content job queued below already sees the role (content is keyed by
+   * role) — and the network, for its peers and roster.
+   */
+  role?: string;
+  networkId?: string | null;
+  factionId?: string | null;
+  generatedForUserId?: string | null;
+  /** SEED1a: GameServer.origin — how it came to exist (default "seed"). */
+  origin?: string;
+  securityLevel?: number;
+  firewallLevel?: number;
+  isPublic?: boolean;
+  accessMethod?: string;
+  accessKey?: string | null;
 }
 
 /**
@@ -209,6 +236,16 @@ class ServerService {
             isOnline: true,
             maxConnections: data.maxConnections ?? 10,
             currentConnections: 0,
+            ...(data.role ? { role: data.role } : {}),
+            networkId: data.networkId ?? null,
+            factionId: data.factionId ?? null,
+            generatedForUserId: data.generatedForUserId ?? null,
+            ...(data.origin ? { origin: data.origin } : {}),
+            ...(data.securityLevel !== undefined ? { securityLevel: data.securityLevel } : {}),
+            ...(data.firewallLevel !== undefined ? { firewallLevel: data.firewallLevel } : {}),
+            ...(data.isPublic !== undefined ? { isPublic: data.isPublic } : {}),
+            ...(data.accessMethod ? { accessMethod: data.accessMethod } : {}),
+            ...(data.accessKey !== undefined ? { accessKey: data.accessKey } : {}),
           },
         });
 
@@ -745,9 +782,12 @@ class ServerService {
             encryptionLevel: { lte: maxEncryption },
             OR: [{ isPlayerHome: false }, { ownerId: userId }],
           },
-          orderBy: [{ role: "asc" }, { encryptionLevel: "asc" }],
-          take: 5 + scanLevel * 3,
         });
+        // SEED1a: entrances first, THEN the limit. This ordered by role
+        // alphabetically (database, dns, email, …, gateway) before `take`, so
+        // the network entrances the sweep exists to show were cut first.
+        servers.sort((a, b) => sweepRoleRank(a.role) - sweepRoleRank(b.role) || a.encryptionLevel - b.encryptionLevel);
+        servers.splice(5 + scanLevel * 3);
 
         // Audit log
         await this.auditLog(userId, "SUBNET_SCAN", {

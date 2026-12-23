@@ -77,6 +77,7 @@ import { KeyFragmentService } from "../services/keyFragmentService";
 import { ConnectionChallengeService } from "../services/connectionChallengeService";
 import { ContentDraftService } from "../services/contentDraftService";
 import { ReferenceValidationService } from "../services/referenceValidationService";
+import { WorldGrowthService } from "../services/worldGrowthService";
 import { EpochSchedulerService } from "../services/epochSchedulerService";
 
 import * as TOKENS from "./tokens";
@@ -236,6 +237,7 @@ export function setupContainer(
 
   // Reference Validation (AI content coherence)
   container.registerSingleton(TOKENS.REFERENCE_VALIDATION_SERVICE, ReferenceValidationService);
+  container.registerSingleton(TOKENS.WORLD_GROWTH_SERVICE, WorldGrowthService);
 
   // Epoch Scheduler (timed story events)
   container.registerSingleton(TOKENS.EPOCH_SCHEDULER_SERVICE, EpochSchedulerService);

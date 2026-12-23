@@ -23,6 +23,7 @@
  *   - AI is optional: falls back to static templates when AI is unavailable
  */
 
+import { backfillWorldReferences } from "./referenceValidationService";
 import {
   CONTENT_CONTEXT_EXCERPT_CHARS,
   CONTENT_CONTEXT_MAX_FILES,
@@ -30,24 +31,21 @@ import {
   CONTENT_MAX_AI_FILES_PER_SERVER,
   CONTENT_REFRESH_HOURS,
   MAX_CONTENT_ENCRYPTION_LEVEL,
+  WORLD_GROWTH_NAMED_TARGETS_PER_HOUR,
 } from "../config/gameBalance";
 import { sanitizeForPrompt } from "../utils/aiPromptSanitizer";
 import { withAiPriority } from "../utils/aiPriority";
 import { withAiKind } from "../utils/generationBudget";
-import { resolveNpcOwnerId } from "../../prisma/npcOwnership";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
 import type { Logger } from "pino";
-import { AI_SERVICE, FILE_SERVICE, IP_SERVICE, LOGGER, REFERENCE_VALIDATION_SERVICE, SERVER_SERVICE, SOCKET_IO } from "../di/tokens";
+import { AI_SERVICE, FILE_SERVICE, LOGGER, SOCKET_IO, WORLD_GROWTH_SERVICE } from "../di/tokens";
+import type { WorldGrowthService } from "./worldGrowthService";
 import type { AIService } from "./aiService";
 import { validateOrRetry, validateContentPlan } from "../utils/aiOutputValidator";
 
 import type FileService from "./fileService";
-import type IPService from "./ipService";
-import type { ReferenceValidationService } from "./referenceValidationService";
-import type ServerService from "./serverService";
 import type { GameIO } from "../sockets/types";
-import { IPZone } from "../../../shared/types/network";
 import {
   type PlannedFile,
   type ServerContentPlan,
@@ -69,6 +67,7 @@ import {
   buildMissionFilesPrompt,
 } from "./serverContentPrompts";
 import { permanentServerWhere } from "../utils/permanentServers";
+import { sanitizeObjectiveFileName } from "./missionDesign";
 import { encodedTransmission } from "../utils/decodeTransmission";
 
 /**
@@ -78,6 +77,33 @@ import { encodedTransmission } from "../utils/decodeTransmission";
  */
 function missionTargetEncryption(difficulty: number): number {
   return Math.max(0, Math.min(MAX_CONTENT_ENCRYPTION_LEVEL, Math.round(difficulty / 2)));
+}
+
+/**
+ * SEED1a: a created mission target's role — what kind of machine holds what
+ * the mission is after. Content is keyed by role, so this decides its files.
+ */
+export function missionTargetRole(missionType: string): string {
+  if (missionType === "steal") return "database";
+  if (missionType === "social") return "email";
+  return Math.random() < 0.5 ? "workstation" : "database";
+}
+
+/** SEED1a: objectives that are about one specific file on the target. */
+const FILE_BOUND_OBJECTIVES = new Set(["steal", "delete_file", "download_file", "exfiltrate_data"]);
+const OBJECTIVE_FILE_NAMES = ["ledger_export.db", "personnel_extract.csv", "contract_archive.zip", "board_minutes.enc.txt", "audit_trail.log", "client_list.dat"];
+
+/** The planted path IS the requested file name (or its uniquePath variant). */
+function isPlantedAs(path: string, name: string): boolean {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  if (base === name) return true;
+  const dot = name.lastIndexOf(".");
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  return base.startsWith(`${stem}-`) && base.endsWith(ext) && base.length === stem.length + 5 + ext.length;
+}
+
+function pickRandom<T>(items: readonly T[]): T {
+  return items[Math.floor(Math.random() * items.length)]!;
 }
 
 /** `dir/name.ext` -> `dir/name-<4 chars>.ext`: a free name beside a taken one. */
@@ -112,6 +138,38 @@ export interface MissionProvisionResult {
   plantedFiles: string[];
   /** Their node ids — what `discardProvision` removes if the mission is never saved. */
   plantedFileIds: string[];
+  /** SEED1a: the target server was BUILT for this mission (not reused). */
+  createdTargetServer: boolean;
+}
+
+/**
+ * SEED1a: what each world-bound objective must have bound before it can be
+ * won — the ids its completion hook compares against. An objective type not
+ * listed here can be won without a binding (hack any server, explore N).
+ */
+export const OBJECTIVE_WORLD_BINDING: Readonly<Record<string, readonly string[]>> = {
+  hack_target: ["serverId"],
+  gain_access: ["serverId"],
+  upload_file: ["serverId"],
+  connect_server: ["serverId"],
+  trace_connection: ["serverId"],
+  steal: ["fileId"],
+  delete_file: ["fileId"],
+  download_file: ["fileId"],
+  exfiltrate_data: ["serverId", "fileId"],
+  infiltrate_network: ["networkId"],
+  discover_server_type: ["serverType"],
+  decode_content: ["decodedHash"],
+};
+
+/** SEED1a: every binding the objective needs is a real value (not a "{placeholder}"). */
+export function objectiveIsBound(type: string, metadata: Record<string, unknown> | undefined): boolean {
+  const keys = OBJECTIVE_WORLD_BINDING[type];
+  if (!keys) return true;
+  return keys.every((k) => {
+    const v = metadata?.[k];
+    return typeof v === "string" && v.length > 0 && !v.startsWith("{");
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -736,14 +794,30 @@ export class ServerContentService {
         metadata?: Record<string, unknown>;
       }>;
       factionId?: string;
+      /** SEED1a: an AI-designed mission's own target — reused by name, else built. */
+      targetName?: string;
+      targetRole?: string;
     },
-    userId: string,
+    /** null: a faction-wide mission (persona-issued), made for nobody in particular. */
+    userId: string | null,
+    /**
+     * SEED1a: `keepBound` — bind ONLY the objectives that need a binding and
+     * lack one (OBJECTIVE_WORLD_BINDING). For missions that already bound what
+     * they could from the world (persona missions, from faction knowledge).
+     */
+    opts: { keepBound?: boolean } = {},
   ): Promise<MissionProvisionResult | null> {
     try {
       // Nobody to provision for. Background generation outlived its player
       // (a test account deleted while `missions` was still drafting) and
       // planted files for an account that no longer existed (2026-10-09).
-      if (!(await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true } }))) return null;
+      if (userId !== null && !(await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true } }))) return null;
+
+      const needsWork = (obj: { type: string; metadata?: Record<string, unknown> }): boolean =>
+        !opts.keepBound || (OBJECTIVE_WORLD_BINDING[obj.type] !== undefined && !objectiveIsBound(obj.type, obj.metadata));
+      // What the target is chosen and planted for: with keepBound, only the
+      // objectives still to bind (indices below still address the full list).
+      const scope = opts.keepBound ? { ...mission, objectives: mission.objectives.filter(needsWork) } : mission;
 
       // Objective types that need server/file infrastructure.
       //
@@ -761,7 +835,7 @@ export class ServerContentService {
       // by scripts/verify-mission-provisioning.ts.
       const serverObjectiveTypes = PROVISIONED_OBJECTIVE_TYPES;
 
-      const needsServer = mission.objectives.some((obj) =>
+      const needsServer = scope.objectives.some((obj) =>
         serverObjectiveTypes.has(obj.type),
       );
 
@@ -772,7 +846,7 @@ export class ServerContentService {
 
       // 1. Select or create target server
       const targetServer = await this.selectOrCreateTargetServer(
-        mission,
+        scope,
         userId,
       );
 
@@ -791,7 +865,7 @@ export class ServerContentService {
       const plantedFiles = await this.plantMissionFiles(
         targetServer.id,
         targetServer.ownerId || "system",
-        mission,
+        scope,
         userId,
       );
 
@@ -801,6 +875,7 @@ export class ServerContentService {
       for (let i = 0; i < mission.objectives.length; i++) {
         const obj = mission.objectives[i]!;
         const patch: Record<string, unknown> = {};
+        if (!needsWork(obj)) continue;
 
         switch (obj.type) {
           case "hack_target":
@@ -891,6 +966,14 @@ export class ServerContentService {
         }
       }
 
+      // 5. SEED1a control — maintainer direction: "when an objective needs a
+      //    file or server that does not exist we need to create that file and
+      //    server, and connect it to the network." Whatever the planting above
+      //    did not produce is created now and bound; an objective is left
+      //    unbound only if creating its thing failed (and a designed mission
+      //    is then rejected — missionGenerator.createMission requireProvisioned).
+      await this.ensureObjectiveTargets(mission, targetServer, plantedFiles, objectivePatches, userId, needsWork);
+
       this.logger.info(
         {
           missionTitle: mission.title,
@@ -907,6 +990,7 @@ export class ServerContentService {
         objectives: objectivePatches,
         plantedFiles: plantedFiles.map((f) => f.path),
         plantedFileIds: plantedFiles.map((f) => f.nodeId),
+        createdTargetServer: targetServer.created === true,
       };
     } catch (error) {
       this.logger.error(
@@ -915,6 +999,133 @@ export class ServerContentService {
       );
       return null;
     }
+  }
+
+  /**
+   * SEED1a: every objective that needs something in the world gets it. Runs
+   * after the planting and binding above, and creates what they did not:
+   *   - a file objective (steal/delete/download/exfiltrate) with no file ->
+   *     plant one (named as the designer asked, when it did) and bind it;
+   *   - a decode objective with no transmission -> plant one and bind it;
+   *   - infiltrate_network with no network (the target stands alone) -> bind
+   *     a visible network of the target's zone, entered at its gateway.
+   */
+  private async ensureObjectiveTargets(
+    mission: { title: string; objectives: Array<{ type: string; metadata?: Record<string, unknown> }> },
+    targetServer: { id: string; ipAddress: string; name: string; type: string; ownerId: string | null; networkId?: string | null },
+    planted: PlantedMissionFile[],
+    patches: ProvisionedObjective[],
+    userId: string | null,
+    needsWork: (obj: { type: string; metadata?: Record<string, unknown> }) => boolean,
+  ): Promise<void> {
+    const patchFor = (index: number): Record<string, unknown> => {
+      let p = patches.find((x) => x.index === index);
+      if (!p) { p = { index, metadata: {} }; patches.push(p); }
+      return p.metadata;
+    };
+    const createdBy = targetServer.ownerId;
+    for (let i = 0; i < mission.objectives.length; i++) {
+      const obj = mission.objectives[i]!;
+      if (!needsWork(obj)) continue;
+      // What the objective will hold once the patches are applied.
+      const bound = { ...(obj.metadata ?? {}), ...(patches.find((x) => x.index === i)?.metadata ?? {}) };
+      const isReal = (v: unknown): boolean => typeof v === "string" && v.length > 0 && !v.startsWith("{");
+
+      if (OBJECTIVE_WORLD_BINDING[obj.type]?.includes("serverId") && !isReal(bound.serverId)) {
+        Object.assign(patchFor(i), { serverId: targetServer.id, serverIp: targetServer.ipAddress, serverName: targetServer.name });
+      }
+
+      const wanted = FILE_BOUND_OBJECTIVES.has(obj.type) ? sanitizeObjectiveFileName(obj.metadata?.fileName) : null;
+      // A file the designer NAMED is that file — the generic one the planting
+      // above bound does not stand in for it.
+      const namedMismatch = !!wanted && typeof bound.filePath === "string" && !isPlantedAs(bound.filePath, wanted);
+      if (FILE_BOUND_OBJECTIVES.has(obj.type) && (!isReal(bound.fileId) || namedMismatch)) {
+        // One target file serves every file objective of a mission, as above.
+        let file = planted.find((f) => f.purpose === "objective_target" && (!wanted || isPlantedAs(f.path, wanted)));
+        if (!file) {
+          file = (await this.plantObjectiveFile(targetServer.id, createdBy, userId, mission.title, wanted)) ?? undefined;
+          if (file) planted.push(file);
+        }
+        if (file) Object.assign(patchFor(i), { fileId: file.nodeId, filePath: file.path, serverId: targetServer.id, serverIp: targetServer.ipAddress });
+      }
+
+      if (obj.type === "decode_content" && !isReal(bound.decodedHash)) {
+        let t = planted.find((f) => f.purpose === "decode_target" && f.decode);
+        if (!t) {
+          t = (await this.plantTransmission(targetServer.id, createdBy, userId)) ?? undefined;
+          if (t) planted.push(t);
+        }
+        if (t?.decode) {
+          Object.assign(patchFor(i), {
+            encoding: t.decode.encoding, decodedHash: t.decode.plaintextHash,
+            fileId: t.nodeId, filePath: t.path, serverId: targetServer.id, serverIp: targetServer.ipAddress,
+          });
+        }
+      }
+
+      if (obj.type === "infiltrate_network" && !isReal(bound.networkId)) {
+        const network = await this.prisma.network.findFirst({
+          where: { zone: targetServer.type, isHidden: false, darknetInstance: null, servers: { some: { role: "gateway" } } },
+          select: { id: true, servers: { where: { role: "gateway" }, select: { id: true, ipAddress: true }, take: 1 } },
+        });
+        const gateway = network?.servers[0];
+        if (network && gateway) Object.assign(patchFor(i), { networkId: network.id, serverId: gateway.id, serverIp: gateway.ipAddress });
+      }
+    }
+  }
+
+  /** SEED1a: plant the file a file objective is about, on the target. */
+  private async plantObjectiveFile(
+    serverId: string, createdBy: string | null, userId: string | null, missionTitle: string, name: string | null,
+  ): Promise<PlantedMissionFile | null> {
+    const { getService } = await import("../di/container");
+    const fileService = getService<FileService>(FILE_SERVICE);
+    const base = `/data/${name ?? pickRandom(OBJECTIVE_FILE_NAMES)}`;
+    const content = [
+      `# ${name ?? "classified record"}`,
+      `# retention: restricted   ref: ${Math.random().toString(36).slice(2, 10).toUpperCase()}`,
+      "",
+      `Subject: ${missionTitle}`,
+      `Records: ${200 + Math.floor(Math.random() * 4800)}`,
+      `Checksum: ${Math.random().toString(16).slice(2, 18)}`,
+      "",
+      "-- do not copy off this host --",
+    ].join("\n");
+    let path = base;
+    const opts = { createdBy, encrypt: false, generatedForUserId: userId };
+    let result = await fileService.createFileSystem(serverId, path, content, opts);
+    for (let attempt = 0; !result.created && result.reason === "exists" && attempt < 3; attempt++) {
+      path = uniquePath(base);
+      result = await fileService.createFileSystem(serverId, path, content, opts);
+    }
+    if (!result.created) {
+      this.logger.warn({ serverId, path, reason: result.reason }, "Objective file not planted");
+      return null;
+    }
+    return { path, nodeId: result.id, purpose: "objective_target" };
+  }
+
+  /** GEN3: plant an intercepted transmission for a decode objective. */
+  private async plantTransmission(serverId: string, createdBy: string | null, userId: string | null): Promise<PlantedMissionFile | null> {
+    const { getService } = await import("../di/container");
+    const fileService = getService<FileService>(FILE_SERVICE);
+    const t = encodedTransmission();
+    try {
+      let path = "/data/intercepted_transmission.txt";
+      const opts = { createdBy, encrypt: false, generatedForUserId: userId };
+      let result = await fileService.createFileSystem(serverId, path, t.content, opts);
+      for (let attempt = 0; !result.created && result.reason === "exists" && attempt < 3; attempt++) {
+        path = uniquePath("/data/intercepted_transmission.txt");
+        result = await fileService.createFileSystem(serverId, path, t.content, opts);
+      }
+      if (result.created) {
+        return { path, nodeId: result.id, purpose: "decode_target", decode: { encoding: t.encoding, plaintextHash: t.plaintextHash } };
+      }
+      this.logger.warn({ reason: result.reason }, "Mission transmission not planted");
+    } catch (err) {
+      this.logger.warn({ err }, "Failed to plant mission transmission");
+    }
+    return null;
   }
 
   // ========================================================================
@@ -1076,17 +1287,10 @@ export class ServerContentService {
         return null;
       }
 
-      // Auto-backfill: scan generated file content for IPs/URLs that don't exist
-      try {
-        const { getService } = await import("../di/container");
-        const refService = getService<ReferenceValidationService>(REFERENCE_VALIDATION_SERVICE);
-        if (refService) {
-          const allContent = validated.files.map((f: any) => f.content || "").join("\n");
-          if (allContent.length > 10) {
-            refService.validateAndBackfillReferences(allContent, "ai_content").catch(() => {});
-          }
-        }
-      } catch { /* non-critical */ }
+      // Auto-backfill: addresses the generated files name are built (SEED1a:
+      // the world grows; capped). Not awaited — the files are written either
+      // way; failures are logged inside (this was `.catch(() => {})`).
+      void backfillWorldReferences(validated.files.map((f: any) => f.content || "").join("\n"), "ai_content", this.logger);
 
       return validated;
     } catch (error) {
@@ -1325,8 +1529,10 @@ export class ServerContentService {
       difficulty: number;
       factionId?: string;
       objectives: Array<{ type: string; metadata?: Record<string, unknown> }>;
+      targetName?: string;
+      targetRole?: string;
     },
-    userId: string,
+    userId: string | null,
   ): Promise<{
     id: string;
     ipAddress: string;
@@ -1334,9 +1540,35 @@ export class ServerContentService {
     type: string;
     ownerId: string | null;
     networkId?: string | null;
+    /** SEED1a: built for this mission, not reused. */
+    created?: true;
   } | null> {
     // Determine what kind of server we need
     const targetType = this.inferTargetServerType(mission);
+
+    // 0. SEED1a: a designed mission that NAMED its target. The world server of
+    //    that name if there is one (and it can hold a mission); else it is
+    //    built — the network grows — within WORLD_GROWTH_NAMED_TARGETS_PER_HOUR.
+    if (mission.targetName) {
+      const named = await this.prisma.gameServer.findFirst({
+        where: { AND: [await permanentServerWhere(this.prisma), { name: { equals: mission.targetName, mode: "insensitive" } }] },
+        select: { id: true, ipAddress: true, name: true, type: true, ownerId: true, networkId: true, generatedForUserId: true },
+      });
+      if (named) {
+        if (named.generatedForUserId && named.generatedForUserId !== userId) {
+          await this.prisma.gameServer.update({ where: { id: named.id }, data: { generatedForUserId: null } });
+        }
+        return { id: named.id, ipAddress: named.ipAddress, name: named.name, type: named.type, ownerId: named.ownerId, networkId: named.networkId };
+      }
+      const since = new Date(Date.now() - 60 * 60 * 1000);
+      const builtThisHour = await this.prisma.gameServer.count({ where: { origin: "mission_target", createdAt: { gte: since } } });
+      if (builtThisHour < WORLD_GROWTH_NAMED_TARGETS_PER_HOUR) {
+        const built = await this.createMissionTargetServer(mission, targetType, userId);
+        if (built) return built;
+      } else {
+        this.logger.info({ targetName: mission.targetName }, "Named target not built: growth cap reached — reusing the world");
+      }
+    }
     // The SAME band a new target is created in (P0-4 moved creation to 0-5;
     // this lookup still used the old 0-100 scale, so from difficulty 3 up its
     // range started above anything that exists). One level either side.
@@ -1447,10 +1679,13 @@ export class ServerContentService {
    * mission. Removes only what was made for this player: a reused world
    * server, one another mission targets, or one a key fragment sits on stays.
    */
-  public async discardProvision(result: MissionProvisionResult, userId: string): Promise<void> {
+  public async discardProvision(result: MissionProvisionResult, userId: string | null): Promise<void> {
     await this.prisma.fileSystemNode.deleteMany({
       where: { id: { in: result.plantedFileIds }, generatedForUserId: userId },
     });
+    // SEED1a: a faction-wide mission's target carries no player id, like every
+    // shared server — only one BUILT for this mission may go.
+    if (!result.createdTargetServer) return;
     const server = await this.prisma.gameServer.findUnique({
       where: { id: result.targetServerId },
       select: { generatedForUserId: true },
@@ -1492,9 +1727,9 @@ export class ServerContentService {
    * Create a brand new server as a mission target.
    */
   private async createMissionTargetServer(
-    mission: { type: string; difficulty: number; factionId?: string },
-    serverType: string,
-    userId: string,
+    mission: { type: string; difficulty: number; factionId?: string; targetName?: string; targetRole?: string },
+    serverTypeIn: string,
+    userId: string | null,
   ): Promise<{
     id: string;
     ipAddress: string;
@@ -1502,26 +1737,11 @@ export class ServerContentService {
     type: string;
     ownerId: string | null;
     networkId?: string | null;
+    created: true;
   } | null> {
     try {
       const { getService } = await import("../di/container");
-      const ipService = getService<IPService>(IP_SERVICE);
-      const serverService = getService<ServerService>(SERVER_SERVICE);
-
-      // Determine which IP zone to use. Typed as IPZone, not string:
-      // `generateUniqueIP` takes the enum and throws "Invalid IP zone" on
-      // anything it does not recognise, so a bare string here is a runtime
-      // failure waiting on a typo rather than a compile error.
-      const zoneMap: Record<string, IPZone> = {
-        corporate: IPZone.CORPORATE,
-        government: IPZone.GOVERNMENT,
-        underground: IPZone.UNDERGROUND,
-      };
-      const zone = zoneMap[serverType] ?? IPZone.CORPORATE;
-      const ip = await ipService.generateUniqueIP(zone);
-
-      // Generate a thematic name
-      const name = this.generateServerName(serverType, mission.factionId);
+      const growth = getService<WorldGrowthService>(WORLD_GROWTH_SERVICE);
 
       // P0-4: `difficulty * 10` produced encryptionLevel 10-100, but G4 made
       // `requiredLevel = encryptionLevel * LEVEL_PER_ENCRYPTION` (=2), so a
@@ -1533,38 +1753,33 @@ export class ServerContentService {
       // the hardest generated target needs level 10 rather than level 200.
       const encryptionLevel = missionTargetEncryption(mission.difficulty);
 
-      // P0-3: every server must have an owner — `hack` refuses ownerless targets
-      // ("Target server has no owner"), so a mission target created without one
-      // is an objective the player cannot complete. U3b fixed this for the three
-      // creation sites known at the time; this is the fourth, and it defaulted to
-      // null through `serverService.createServer`'s `ownerId ?? null`.
-      const npcOwnerId = await resolveNpcOwnerId(this.prisma, {
+      // SEED1a: through WorldGrowthService — the target is placed IN the world
+      // (a network of its zone, an address in its range, a role, a link to the
+      // gateway). It used to get none of these: `connect` requires a direct
+      // link, so a created target could not be reached at all. The owner
+      // (P0-3: `hack` refuses ownerless targets) is resolved there too.
+      const result = await growth.materializeServer({
+        origin: "mission_target",
+        reason: `${mission.type} mission (difficulty ${mission.difficulty})`,
+        ...(mission.targetName ? { name: mission.targetName } : { name: this.generateServerName(serverTypeIn, mission.factionId) }),
+        type: serverTypeIn,
+        role: mission.targetRole ?? missionTargetRole(mission.type),
         factionId: mission.factionId ?? null,
-        type: serverType,
-      });
-
-      const server = await serverService.createServer({
-        name,
-        ipAddress: ip,
-        type: serverType,
         encryptionLevel,
         maxConnections: 10 + mission.difficulty * 2,
-        ownerId: npcOwnerId,
+        // Who it was made for (provenance: a test account's cleanup removes
+        // what was made for it).
+        generatedForUserId: userId,
       });
-
-      // The faction, if any, and who it was made for (provenance: a test
-      // account's cleanup removes what was made for it).
-      await this.prisma.gameServer.update({
-        where: { id: server.id },
-        data: { generatedForUserId: userId, ...(mission.factionId ? { factionId: mission.factionId } : {}) },
-      });
+      if (!result.created) throw new Error(`mission target not created: ${result.reason}`);
+      const server = result.server;
 
       this.logger.info(
         {
           serverId: server.id,
-          serverIp: ip,
-          serverName: name,
-          serverType,
+          serverIp: server.ipAddress,
+          serverName: server.name,
+          serverType: server.type,
           forMissionType: mission.type,
         },
         "Created mission target server",
@@ -1572,10 +1787,12 @@ export class ServerContentService {
 
       return {
         id: server.id,
-        ipAddress: ip,
-        name,
-        type: serverType,
-        ownerId: npcOwnerId,
+        ipAddress: server.ipAddress,
+        name: server.name,
+        type: server.type,
+        ownerId: server.ownerId,
+        networkId: server.networkId,
+        created: true as const,
       };
     } catch (error) {
       this.logger.error(
@@ -1644,7 +1861,7 @@ export class ServerContentService {
       description: string;
       objectives: Array<{ type: string }>;
     },
-    userId: string,
+    userId: string | null,
   ): Promise<PlantedMissionFile[]> {
     const planted: PlantedMissionFile[] = [];
 
@@ -1655,6 +1872,9 @@ export class ServerContentService {
       "delete_file",
       "download_file",
       "upload_file",
+      // SEED1a: exfiltration needs a file to exfiltrate; it was left out, so
+      // the static fallback planted none and the objective bound no file.
+      "exfiltrate_data",
     ]);
     const hasFileObjectives = mission.objectives.some((o) =>
       fileObjectiveTypes.has(o.type),
@@ -1724,23 +1944,8 @@ export class ServerContentService {
     // GEN3: a decode objective decodes something that exists — an intercepted
     // transmission planted for this player.
     if (mission.objectives.some((o) => o.type === "decode_content")) {
-      const t = encodedTransmission();
-      try {
-        let path = "/data/intercepted_transmission.txt";
-        const opts = { createdBy, encrypt: false, generatedForUserId: userId };
-        let result = await fileService.createFileSystem(serverId, path, t.content, opts);
-        for (let attempt = 0; !result.created && result.reason === "exists" && attempt < 3; attempt++) {
-          path = uniquePath("/data/intercepted_transmission.txt");
-          result = await fileService.createFileSystem(serverId, path, t.content, opts);
-        }
-        if (result.created) {
-          planted.push({ path, nodeId: result.id, purpose: "decode_target", decode: { encoding: t.encoding, plaintextHash: t.plaintextHash } });
-        } else {
-          this.logger.warn({ reason: result.reason }, "Mission transmission not planted");
-        }
-      } catch (err) {
-        this.logger.warn({ err }, "Failed to plant mission transmission");
-      }
+      const t = await this.plantTransmission(serverId, createdBy, userId);
+      if (t) planted.push(t);
     }
 
     return planted;

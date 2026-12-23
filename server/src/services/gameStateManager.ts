@@ -1287,6 +1287,7 @@ class GameStateManager {
                 name: `${user.username}'s Home System`,
                 ipAddress: user.homeIp,
                 type: "player_home",
+                origin: "home",
                 ownerId: userId,
                 securityLevel: 1,
                 firewallLevel: 1,

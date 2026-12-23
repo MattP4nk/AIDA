@@ -14,7 +14,7 @@ import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
 import crypto from "crypto";
 import { safeExecute } from "../utils/safeExecute";
-import { AI_SERVICE, BACKDOOR_SERVICE, EVENT_SERVICE, FORUM_SERVICE, LOGGER, PLAYER_PROGRESS_REPOSITORY, STORY_PROGRESSION_SERVICE, DYNAMIC_CONTENT_SERVICE } from "../di/tokens";
+import { AI_SERVICE, BACKDOOR_SERVICE, EVENT_SERVICE, FORUM_SERVICE, LOGGER, PLAYER_PROGRESS_REPOSITORY, STORY_PROGRESSION_SERVICE, DYNAMIC_CONTENT_SERVICE, NETWORK_TOPOLOGY_SERVICE } from "../di/tokens";
 import type PlayerProgressRepository from "../repositories/playerProgressRepository";
 import { db } from "../database/client";
 import { resolveNpcOwnerId } from "../../prisma/npcOwnership";
@@ -29,8 +29,10 @@ import {
 import { safeAI } from "../utils/safeExecute";
 
 import type ForumService from "./forumService";
+import type NetworkTopologyService from "./networkTopologyService";
 import type { StoryProgressionService } from "./storyProgressionService";
 import { DUNGEON_REGEN_DELAY_MS, DUNGEON_TTL_DAYS } from "../config/gameBalance";
+import { WORLD_DIR_PERMISSIONS, WORLD_FILE_PERMISSIONS } from "../utils/worldFilePermissions";
 // ═══════════════════════════════════════════════════════════════════
 // Constants — Procedural Generation Building Blocks
 // ═══════════════════════════════════════════════════════════════════
@@ -314,6 +316,7 @@ export class DarkNetDungeonService {
             ipAddress: ips[i]!,
             type: roleInfo.type,
             role: roleInfo.role,
+            origin: "dungeon",
             networkId: network.id,
             factionId: darknetFactionId,
             ownerId: dungeonOwnerId,
@@ -351,6 +354,12 @@ export class DarkNetDungeonService {
           },
         });
       }
+
+      // SEED1a: the way in. The chain above was the only link these servers
+      // had, and `connect` requires a direct link before it even checks the
+      // gateway's passkey — no dungeon could be entered. A hidden link from
+      // the Internet Exchange: the riddle gives the IP, the keycard the rest.
+      await this.linkGatewayToExchange(servers[0]!.id);
 
       // --- i. Clue files on intermediate servers ---
       await this.plantClueFiles(servers, dungeonName);
@@ -445,6 +454,7 @@ export class DarkNetDungeonService {
                 serverId: server.id,
                 name: "/",
                 type: "directory",
+                permissions: WORLD_DIR_PERMISSIONS,
               },
             });
           }
@@ -470,6 +480,7 @@ export class DarkNetDungeonService {
               type: "directory",
               parentId: rootDir.id,
               isHidden: true,
+              permissions: WORLD_DIR_PERMISSIONS,
             },
           });
 
@@ -506,6 +517,7 @@ export class DarkNetDungeonService {
               isHidden: true,
               isEncrypted: index > 1, // later clues require decryption
               size: clueContent.length,
+              permissions: WORLD_FILE_PERMISSIONS,
             },
           });
         },
@@ -552,6 +564,7 @@ export class DarkNetDungeonService {
             serverId: vaultServerId,
             name: "/",
             type: "directory",
+            permissions: WORLD_DIR_PERMISSIONS,
           },
         });
       }
@@ -599,6 +612,7 @@ export class DarkNetDungeonService {
           isEncrypted: true,
           isProtected: true,
           size: content.length,
+          permissions: WORLD_FILE_PERMISSIONS,
         },
       });
 
@@ -1053,6 +1067,20 @@ Respond ONLY with JSON:
           await this.postForumRiddle(instanceId);
           this.logger.info("Generated initial dark network dungeon");
         }
+
+        // SEED1a: dungeons made before their gateway was linked to the world
+        // could never be entered — repair every active one (idempotent).
+        const live = await prisma.darkNetInstance.findMany({
+          where: { status: "active" },
+          select: { gatewayIp: true },
+        });
+        for (const instance of live) {
+          const gateway = await prisma.gameServer.findUnique({
+            where: { ipAddress: instance.gatewayIp },
+            select: { id: true },
+          });
+          if (gateway) await this.linkGatewayToExchange(gateway.id);
+        }
       },
       context: "Ensure active dungeon exists",
       logger: this.logger,
@@ -1098,6 +1126,14 @@ Respond ONLY with JSON:
   // ─────────────────────────────────────────────────────────────────
   // Private Helpers
   // ─────────────────────────────────────────────────────────────────
+
+  /** SEED1a: a dungeon gateway's way in — a hidden link from the Internet Exchange. */
+  private async linkGatewayToExchange(gatewayId: string): Promise<void> {
+    const { getService } = await import("../di/container");
+    const topology = getService<NetworkTopologyService>(NETWORK_TOPOLOGY_SERVICE);
+    const linked = await topology.linkToExchange(gatewayId, { linkType: "hidden", latency: 120, bandwidth: 50 });
+    if (!linked) this.logger.error({ gatewayId }, "Dungeon gateway NOT linked: no Internet Exchange — it cannot be entered");
+  }
 
   /**
    * Generate `count` unique IP addresses within the dark-net documentation
@@ -1377,7 +1413,7 @@ Respond ONLY with JSON:
             });
             if (!rootDir) {
               rootDir = await db.client.fileSystemNode.create({
-                data: { serverId: sId, name: "/", type: "directory" },
+                data: { serverId: sId, name: "/", type: "directory", permissions: WORLD_DIR_PERMISSIONS },
               });
             }
 
@@ -1411,6 +1447,7 @@ Respond ONLY with JSON:
                   isHidden: shouldHide,
                   isEncrypted: shouldEncrypt,
                   size: fileContent.length,
+                  permissions: WORLD_FILE_PERMISSIONS,
                 },
               });
             }
@@ -1434,7 +1471,7 @@ Respond ONLY with JSON:
         });
         if (!rootDir) {
           rootDir = await db.client.fileSystemNode.create({
-            data: { serverId: server.id, name: "/", type: "directory" },
+            data: { serverId: server.id, name: "/", type: "directory", permissions: WORLD_DIR_PERMISSIONS },
           });
         }
 
@@ -1474,6 +1511,7 @@ Respond ONLY with JSON:
               isHidden: shouldHide,
               isEncrypted: shouldEncrypt,
               size: content.length,
+              permissions: WORLD_FILE_PERMISSIONS,
             },
           });
         }
@@ -1523,7 +1561,7 @@ Respond ONLY with JSON:
     });
     if (!rootDir) {
       rootDir = await db.client.fileSystemNode.create({
-        data: { serverId, name: "/", type: "directory" },
+        data: { serverId, name: "/", type: "directory", permissions: WORLD_DIR_PERMISSIONS },
       });
     }
 
@@ -1563,6 +1601,7 @@ Respond ONLY with JSON:
         parentId: rootDir.id,
         isHidden: theme.depth !== "gateway",
         size: fallbackContent.length,
+        permissions: WORLD_FILE_PERMISSIONS,
       },
     });
   }

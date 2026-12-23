@@ -148,6 +148,7 @@ router.post("/", asyncHandler(async (req: any, res: any) => {
       ipAddress,
       type,
       role: role ?? "general",
+      origin: "admin",
       networkId: networkId ?? undefined,
       factionId: factionId ?? undefined,
       ownerId: adminOwnerId,

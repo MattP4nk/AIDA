@@ -242,7 +242,7 @@ async function main() {
       /withAiPriority\("interactive", \(\) =>\s*this\.generatePersonaReply\(/.test(messages));
     check("key.contact is interactive", /withAiPriority\("interactive", \(\) =>\s*withAiKind\("dialogue", \(\) =>\s*aiService\.generateResponse\(/.test(fragments));
     check("AI-drafted server names are background",
-      /withAiPriority\("background", \(\) => this\.generateServerDraft\(/.test(refs));
+      /withAiPriority\("background", \(\) => this\.growReferencedServer\(/.test(refs));
   }
 
   console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);

@@ -21,7 +21,8 @@ import { safeExecute } from "../utils/safeExecute";
 
 import type { ContentDraftService } from "./contentDraftService";
 import { stripPromptBoundaries } from "../utils/aiPromptSanitizer";
-import { CONTENT_DRAFT_SERVICE, PLAYER_MISSION_REPOSITORY } from "../di/tokens";
+import { CONTENT_DRAFT_SERVICE, PLAYER_MISSION_REPOSITORY, WORLD_GROWTH_SERVICE } from "../di/tokens";
+import type { WorldGrowthService } from "./worldGrowthService";
 import { SYSTEM_USERNAME } from "../utils/systemUserData";
 import { withAiKind, type GenerationKind } from "../utils/generationBudget";
 // ═══════════════════════════════════════════════════════════════
@@ -532,31 +533,43 @@ export const TOOLS: ToolDefinition[] = [
 
   {
     name: "create_server",
-    description: "Create a new server in the game world (as a draft for admin review). Use when you need a server that doesn't exist yet. It will be auto-linked to the correct network gateway based on its IP.",
-    params: '{ name: string, ipAddress: string, type: "underground"|"corporate"|"government"|"tutorial", role: "gateway"|"router"|"workstation"|"database"|"email"|"firewall"|"dns", securityLevel: number (1-10), description?: string }',
+    description: "Build a new server in the game world when your content needs one that doesn't exist. It goes live immediately and is linked to the network its IP belongs to (172.16.x corporate/CyberCorp, 192.168.x government/Garrison, 169.254.x underground/dotHackers, 198.51.100.x Phantom, 203.0.113.x DarkNet, 172.16.99.x Black Sites). Player-home (10.x) and training (10.10.10.x) addresses are refused.",
+    params: '{ name: string, ipAddress: string, type: "underground"|"corporate"|"government", role: "router"|"workstation"|"database"|"email"|"firewall"|"dns", securityLevel: number (1-10), description?: string }',
     execute: async (_prisma, params) => {
       const { getService } = await import("../di/container");
-      const draftService = getService<ContentDraftService>(CONTENT_DRAFT_SERVICE);
-
-      const draft = await draftService.createDraft({
-        type: "server",
-        title: `AI-created: ${params.name} (${params.ipAddress})`,
-        description: params.description || `Server created by AI during content generation.`,
-        payload: {
-          name: params.name,
-          ipAddress: params.ipAddress,
-          type: params.type || "underground",
-          role: params.role || "workstation",
-          securityLevel: params.securityLevel ?? 4,
-          firewallLevel: Math.max(1, (params.securityLevel ?? 4) - 1),
-          isPublic: false,
-          accessMethod: "hackable",
-          isOnline: true,
-          maxConnections: 10,
-        },
-        source: "ai_content" as const,
+      // SEED1a: the world grows — built now, not a draft nobody approves.
+      const growth = getService<WorldGrowthService>(WORLD_GROWTH_SERVICE);
+      const securityLevel = Math.max(1, Math.min(10, Number(params.securityLevel) || 4));
+      const role = ["router", "workstation", "database", "email", "firewall", "dns"].includes(params.role) ? params.role : "workstation";
+      const result = await growth.materializeServer({
+        origin: "ai_reference",
+        reason: `agent tool create_server: ${String(params.description ?? params.name ?? "").slice(0, 80)}`,
+        ip: String(params.ipAddress ?? ""),
+        ...(String(params.name ?? "").trim() ? { name: String(params.name).trim().slice(0, 40) } : {}),
+        role,
+        securityLevel,
+        firewallLevel: Math.max(1, securityLevel - 1),
+        isPublic: false,
+        accessMethod: "hackable",
       });
-      return { created: true, draftId: draft.id, note: "Server created as draft — admin will review. You can reference this IP in your content." };
+      if (result.created) return { created: true, serverId: result.server.id, ip: result.server.ipAddress, note: `Live and linked into the world as ${result.server.name}. Reference it freely.` };
+      if (result.reason === "exists") return { created: false, exists: true, ip: result.server.ipAddress, name: result.server.name, note: "That address already exists — use it." };
+      if (result.reason === "growth_cap" || result.reason === "network_full") {
+        const draftService = getService<ContentDraftService>(CONTENT_DRAFT_SERVICE);
+        const draft = await draftService.createDraft({
+          type: "server",
+          title: `AI-created: ${params.name} (${params.ipAddress})`,
+          description: params.description || `Server proposed by AI during content generation (growth ${result.reason}).`,
+          payload: {
+            name: params.name, ipAddress: params.ipAddress, type: params.type || "underground", role,
+            securityLevel, firewallLevel: Math.max(1, securityLevel - 1),
+            isPublic: false, accessMethod: "hackable", isOnline: true, maxConnections: 10,
+          },
+          source: "ai_content" as const,
+        });
+        return { created: false, draftId: draft.id, note: "The world has grown enough for now — this server waits for an admin. Prefer an existing server." };
+      }
+      return { created: false, reason: result.reason, note: "Not built: use an address in one of the world's ranges listed in this tool's description." };
     },
   },
   {

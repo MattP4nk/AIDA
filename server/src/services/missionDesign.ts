@@ -66,6 +66,29 @@ export function deriveObjectiveRules(playerLevel: number, templates: Iterable<Te
   return rules;
 }
 
+/** A designer-supplied file name, made safe for a path segment, or null. */
+export function sanitizeObjectiveFileName(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const name = raw.trim().replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 48);
+  return name.length >= 3 ? name : null;
+}
+
+/** Roles a designed mission's own target may have (content is keyed by role). */
+export const DESIGNABLE_TARGET_ROLES = ["database", "workstation", "email", "router", "firewall", "dns"] as const;
+/** Objective types that are about one specific file on the target. */
+export const FILE_OBJECTIVE_TYPES = new Set(["steal", "delete_file", "download_file", "exfiltrate_data"]);
+
+/** A designer-supplied target, held to the system: a plain name and a known role. */
+export function sanitizeDesignedTarget(raw: unknown): { name: string; role: string } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as { name?: unknown; role?: unknown };
+  if (typeof r.name !== "string") return null;
+  const name = r.name.replace(/[^A-Za-z0-9 ._'-]/g, "").replace(/\s+/g, " ").trim().slice(0, 40);
+  if (name.length < 3) return null;
+  const role = (DESIGNABLE_TARGET_ROLES as readonly string[]).includes(r.role as string) ? (r.role as string) : "workstation";
+  return { name, role };
+}
+
 /** What the model returned for one objective. */
 export interface RawObjective {
   type?: unknown;
@@ -101,6 +124,11 @@ export function buildDesignedObjectives(raw: unknown, rules: Map<string, Objecti
     for (const [k, allowed] of Object.entries(rule.values)) {
       const pick = allowed.find((v) => JSON.stringify(v) === JSON.stringify(given[k]));
       metadata[k] = pick !== undefined ? pick : allowed[0];
+    }
+    // SEED1a: a file objective may name its file — provisioning plants it.
+    if (FILE_OBJECTIVE_TYPES.has(rule.type)) {
+      const fileName = sanitizeObjectiveFileName((given as { fileName?: unknown }).fileName);
+      if (fileName) metadata.fileName = fileName;
     }
     const description = typeof r.description === "string" && r.description.trim() ? r.description.trim().slice(0, 160) : rule.description;
     out.push({

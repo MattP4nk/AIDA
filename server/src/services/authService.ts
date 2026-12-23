@@ -203,6 +203,7 @@ export class AuthService {
           ipAddress: homeIp,
           type: "player_home",
           isPlayerHome: true,
+          origin: "home",
           ownerId: user.id,
           encryptionLevel: 1,
           accessRules: [{ type: "allow", target: "user", value: user.id }],

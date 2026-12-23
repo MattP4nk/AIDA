@@ -2,8 +2,10 @@
  * ReferenceValidationService — Ensures AI-generated content references real game objects.
  *
  * When AI creates file content that mentions IPs, server names, or forum URLs,
- * this service checks if those references exist. If not, it creates ContentDrafts
- * for the missing entities so admins can review and approve them.
+ * this service checks if those references exist. SEED1a: a missing SERVER is
+ * built and connected to its network right away (WorldGrowthService) — the
+ * world grows as the AI writes. Only when growth is capped does it become a
+ * ContentDraft for an admin; forums still go to drafts.
  *
  * Also provides investigation chain generation — creating multi-step clue trails
  * that span servers and forums.
@@ -14,8 +16,10 @@ import "reflect-metadata";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
 import type { Logger } from "pino";
-import { PRISMA_CLIENT, LOGGER, AI_SERVICE } from "../di/tokens";
+import { PRISMA_CLIENT, LOGGER, AI_SERVICE, WORLD_GROWTH_SERVICE, REFERENCE_VALIDATION_SERVICE } from "../di/tokens";
 import type { ContentDraftService } from "./contentDraftService";
+import type { WorldGrowthService } from "./worldGrowthService";
+import { defaultServerName } from "../utils/serverNames";
 import type { AIService } from "./aiService";
 import { withAiKind } from "../utils/generationBudget";
 
@@ -54,7 +58,7 @@ export class ReferenceValidationService {
     source: "ai_content" | "architect" | "admin" | "epoch_event",
     sourceId?: string,
   ): Promise<any[]> {
-    if (!this.draftService || !content) return [];
+    if (!content) return [];
 
     const drafts: any[] = [];
 
@@ -66,14 +70,16 @@ export class ReferenceValidationService {
       });
       if (!exists) {
         try {
-          // GEN2: a name for a server draft — nobody is waiting on it.
-          const draft = await withAiPriority("background", () => this.generateServerDraft(ip, content, source, sourceId));
+          // GEN2: nobody is waiting on this — background priority.
+          const draft = await withAiPriority("background", () => this.growReferencedServer(ip, content, source, sourceId));
           if (draft) drafts.push(draft);
         } catch (err) {
-          this.logger.warn({ err, ip }, "Failed to generate server draft for missing IP");
+          this.logger.warn({ err, ip }, "Failed to grow a server for a referenced IP");
         }
       }
     }
+
+    if (!this.draftService) return drafts;
 
     // ── Check forum URL references ──
     const urls = this.extractForumURLs(content);
@@ -410,53 +416,52 @@ Use IPs in ranges: 172.16.x.x (corporate), 192.168.x.x (government), 169.254.x.x
   }
 
   /**
-   * Generate a ContentDraft for a server at a missing IP address.
-   * Resolves network, type, faction, security, and gateway from the IP range.
+   * SEED1a: AI content named an address nobody has built. Build it — named,
+   * given a role from what the text says about it, linked into its network —
+   * through WorldGrowthService. Returns a ContentDraft only when growth is
+   * capped (an admin decides then); null when built, or when the address is
+   * outside the world (reserved/unknown ranges are never built).
    */
-  private async generateServerDraft(
+  private async growReferencedServer(
     ipAddress: string,
     contextHint: string,
     source: "ai_content" | "architect" | "admin" | "epoch_event",
     sourceId?: string,
   ): Promise<any | null> {
-    if (!this.draftService) return null;
-
     const topo = await resolveTopologyFromIP(this.prisma, ipAddress);
+    if (!topo.matched) return null;
+    const name = await this.nameForReference(ipAddress, topo, contextHint);
+    const role = roleFromContext(contextHint, ipAddress);
 
-    // Try AI for a good name, fall back to template
-    const { safeExecute } = await import("../utils/safeExecute");
-    const defaultName = `Unknown ${topo.zone} Server`;
-
-    const name = await safeExecute({
-      fn: async () => {
-        const result = await withAiKind("server_content", () => this.aiService.generateOrThrow(
-          `Generate a short server name (2-4 words) for a ${topo.type} server in the ${topo.zone} zone at IP ${ipAddress}. ` +
-          `Context: ${contextHint.substring(0, 200)}. Respond with ONLY the name, nothing else.`,
-        ));
-        const trimmed = result.response.trim().replace(/['"]/g, "");
-        if (trimmed.length > 0 && trimmed.length < 40) return trimmed;
-        return defaultName;
-      },
-      context: "Generate server name for draft",
-      logger: this.logger,
-      silent: true,
-      fallback: defaultName,
-    })();
-
-    const drafts: any[] = [];
-
-    // Server draft
-    const serverDraft = await this.draftService.createDraft({
+    const { getService } = await import("../di/container");
+    const growth = getService<WorldGrowthService>(WORLD_GROWTH_SERVICE);
+    const result = await growth.materializeServer({
+      origin: "ai_reference",
+      reason: `${source} content referenced ${ipAddress}`,
+      ip: ipAddress,
+      name,
+      role,
+      isPublic: false,
+      accessMethod: "hackable",
+    });
+    if (result.created || result.reason === "exists") return null;
+    if (result.reason !== "growth_cap" && result.reason !== "network_full") {
+      this.logger.debug({ ip: ipAddress, reason: result.reason }, "Referenced IP not built");
+      return null;
+    }
+    if (!this.draftService) return null;
+    // Over the growth cap: an admin decides. Approval goes through the same
+    // WorldGrowthService, which links it (the separate link draft this used to
+    // add carried sourceId "__pending_server__" and could never be applied).
+    return this.draftService.createDraft({
       type: "server",
       title: `Referenced server: ${name} (${ipAddress})`,
-      description: `AI content referenced IP ${ipAddress} which doesn't exist.\nZone: ${topo.zone} | Network: ${topo.networkName || "none"} | Gateway: ${topo.gatewayIp || "none"}`,
+      description: `AI content referenced IP ${ipAddress}; world growth was capped (${result.reason}).\nZone: ${topo.zone} | Network: ${topo.networkName || "none"} | Gateway: ${topo.gatewayIp || "none"}`,
       payload: {
         name,
         ipAddress,
         type: topo.type,
-        role: "workstation",
-        networkId: topo.networkId,
-        factionId: topo.factionId,
+        role,
         securityLevel: topo.securityLevel,
         firewallLevel: topo.firewallLevel,
         isPublic: false,
@@ -467,31 +472,43 @@ Use IPs in ranges: 172.16.x.x (corporate), 192.168.x.x (government), 169.254.x.x
       source,
       ...(sourceId ? { sourceId } : {}),
     });
-    drafts.push(serverDraft);
-
-    // Link draft — connect to gateway if one exists
-    if (topo.gatewayId) {
-      const linkDraft = await this.draftService.createDraft({
-        type: "link",
-        title: `Link: ${name} ↔ ${topo.gatewayName || "gateway"}`,
-        description: `Topology link connecting ${ipAddress} to network gateway ${topo.gatewayIp || ""}`,
-        payload: {
-          sourceId: "__pending_server__",
-          targetId: topo.gatewayId,
-          networkId: topo.networkId,
-          linkType: topo.linkType,
-          latency: topo.latency,
-          requiredAccess: 0,
-          _note: `sourceId should be replaced with the actual server ID after the server draft above is approved.`,
-        },
-        source,
-        ...(sourceId ? { sourceId } : {}),
-      });
-      drafts.push(linkDraft);
-    }
-
-    return serverDraft; // Return the server draft (link is a bonus)
   }
+
+  /** A short name for a referenced server: the model's, else a plain one. */
+  private async nameForReference(ipAddress: string, topo: TopologyInfo, contextHint: string): Promise<string> {
+    const { safeExecute } = await import("../utils/safeExecute");
+    const defaultName = defaultServerName(topo.type, roleFromContext(contextHint, ipAddress), ipAddress);
+    return (await safeExecute({
+      fn: async () => {
+        const result = await withAiKind("server_content", () => this.aiService.generateOrThrow(
+          `Generate a short server name (2-4 words) for a ${topo.type} server in the ${topo.zone} zone at IP ${ipAddress}. ` +
+          `Context: ${contextHint.substring(0, 200)}. Respond with ONLY the name, nothing else.`,
+        ));
+        const trimmed = result.response.trim().replace(/['"]/g, "");
+        if (trimmed.length > 0 && trimmed.length < 40) return trimmed;
+        return defaultName;
+      },
+      context: "Generate server name for a referenced IP",
+      logger: this.logger,
+      silent: true,
+      fallback: defaultName,
+    })()) as string;
+  }
+}
+
+/**
+ * SEED1a: what kind of machine the text says is at this address — the words
+ * near it. Never a gateway (a network has one; a referenced host sits behind it).
+ */
+export function roleFromContext(text: string, ip: string): string {
+  const at = text.indexOf(ip);
+  const near = (at >= 0 ? text.slice(Math.max(0, at - 80), at + ip.length + 80) : text.slice(0, 160)).toLowerCase();
+  if (/\b(db|database|sql|records?|ledger|archive|backup|vault|storage)\b/.test(near)) return "database";
+  if (/\b(mail|smtp|imap|inbox|relay)\b/.test(near)) return "email";
+  if (/\b(dns|resolver|zone file)\b/.test(near)) return "dns";
+  if (/\b(firewall|ids|ips)\b/.test(near)) return "firewall";
+  if (/\b(router|gateway|switch|backbone|uplink)\b/.test(near)) return "router";
+  return "workstation";
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -499,6 +516,12 @@ Use IPs in ranges: 172.16.x.x (corporate), 192.168.x.x (government), 169.254.x.x
 // ═══════════════════════════════════════════════════════════════
 
 interface TopologyInfo {
+  /**
+   * SEED1a: the address is in one of the world's known ranges. False means
+   * the defaults below are a guess (anything unmapped reads as underground) —
+   * nothing should be BUILT on a guess.
+   */
+  matched: boolean;
   type: string;           // Server type (underground, corporate, government, tutorial)
   zone: string;           // Human-readable zone name
   networkId: string | null;
@@ -543,6 +566,7 @@ export async function resolveTopologyFromIP(
   let firewallLevel = 3;
   let linkType = "lan";
   let latency = 5;
+  let matched = true;
 
   // ── Map IP range to zone ──
   if (first === 10 && second === 10 && third === 10) {
@@ -606,6 +630,8 @@ export async function resolveTopologyFromIP(
     firewallLevel = 7;
     linkType = "hidden";
     latency = 50;
+  } else {
+    matched = false;
   }
 
   // ── Resolve network + gateway from DB ──
@@ -654,6 +680,7 @@ export async function resolveTopologyFromIP(
   }
 
   return {
+    matched,
     type,
     zone,
     networkId,
@@ -667,4 +694,24 @@ export async function resolveTopologyFromIP(
     linkType,
     latency,
   };
+}
+
+/**
+ * SEED1a: AI text that a player will read names an address — build it, so
+ * the reference is real (WorldGrowthService, capped). Never throws: the text
+ * is already written; a failure here is logged, not swallowed.
+ */
+export async function backfillWorldReferences(
+  text: string,
+  source: "ai_content" | "architect" | "admin" | "epoch_event",
+  logger: { warn: (obj: object, msg: string) => void },
+  sourceId?: string,
+): Promise<void> {
+  if (!text || text.length <= 10) return;
+  try {
+    const { getService } = await import("../di/container");
+    await getService<ReferenceValidationService>(REFERENCE_VALIDATION_SERVICE).validateAndBackfillReferences(text, source, sourceId);
+  } catch (err) {
+    logger.warn({ err, source, sourceId }, "World reference backfill failed");
+  }
 }

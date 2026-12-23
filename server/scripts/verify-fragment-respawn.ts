@@ -63,6 +63,12 @@ async function main() {
   const mkServer = async (name: string, securityLevel: number, extra: Record<string, unknown> = {}) => {
     const s = await prisma.gameServer.create({ data: { name: `${tag}_${name}`, ipAddress: await freeIp(prisma), type: "corporate", securityLevel, ...extra } });
     serverIds.push(s.id);
+    // SEED1a: a fragment only respawns somewhere a player can REACH
+    // (permanentServerWhere requires an active link), so a fixture server is
+    // in the world like a real one. The links cascade with the server.
+    const ix = await prisma.gameServer.findFirst({ where: { role: "router", networkId: null, name: { contains: "Internet Exchange" } }, select: { id: true } });
+    if (!ix) throw new Error("PRECONDITION: no Internet Exchange to link fixtures to");
+    await prisma.serverLink.createMany({ data: [{ sourceId: ix.id, targetId: s.id, linkType: "wan" }, { sourceId: s.id, targetId: ix.id, linkType: "wan" }] });
     return s;
   };
   const mkFrag = async (n: number, sourceId: string, holder: string | null) => {

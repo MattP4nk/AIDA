@@ -114,6 +114,7 @@ export const CONTENT_DRAFT_SERVICE = "ContentDraftService";
 
 // Reference Validation (AI content coherence — backfill missing servers/forums)
 export const REFERENCE_VALIDATION_SERVICE = "ReferenceValidationService";
+export const WORLD_GROWTH_SERVICE = "WorldGrowthService";
 
 // Epoch Scheduling (timed story events)
 export const EPOCH_SCHEDULER_SERVICE = "EpochSchedulerService";

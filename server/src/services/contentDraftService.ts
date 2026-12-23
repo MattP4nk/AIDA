@@ -10,11 +10,10 @@ import "reflect-metadata";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
 import type { Logger } from "pino";
-import { CONTENT_QUEUE_SERVICE, LOGGER, PRISMA_CLIENT } from "../di/tokens";
+import { LOGGER, PRISMA_CLIENT, WORLD_GROWTH_SERVICE } from "../di/tokens";
 import { NotFoundError, ValidationError } from "../../../shared/types";
-import { resolveNpcOwnerId } from "../../prisma/npcOwnership";
 
-import type { ContentQueueService } from "./contentQueueService";
+import type { WorldGrowthService } from "./worldGrowthService";
 import { normalizeAccessMethod, DEFAULT_ACCESS_METHOD } from "../utils/accessMethod";
 export interface CreateDraftInput {
   type: "server" | "file" | "link" | "mission" | "forum_post" | "network" | "forum";
@@ -204,91 +203,34 @@ export class ContentDraftService {
   }
 
   private async createServerFromDraft(payload: Record<string, any>): Promise<string> {
-    // Auto-resolve topology if networkId not provided
-    let networkId = payload.networkId || null;
-    let factionId = payload.factionId || null;
-    let gatewayId: string | null = null;
-    let linkType = "lan";
-    let latency = 5;
-
-    if (!networkId && payload.ipAddress) {
-      const { resolveTopologyFromIP } = await import("./referenceValidationService");
-      const topo = await resolveTopologyFromIP(this.prisma, payload.ipAddress);
-      networkId = topo.networkId;
-      factionId = factionId || topo.factionId;
-      gatewayId = topo.gatewayId;
-      linkType = topo.linkType;
-      latency = topo.latency;
-    }
-
-    // AI-authored servers need an owner too, else they are unhackable — see
-    // resolveNpcOwnerId. A payload-supplied owner wins if there is one.
-    const draftOwnerId =
-      payload.ownerId ??
-      (await resolveNpcOwnerId(this.prisma, { factionId, type: payload.type }));
-
-    const server = await this.prisma.gameServer.create({
-      data: {
-        name: payload.name,
-        ipAddress: payload.ipAddress,
-        type: payload.type || "underground",
-        role: payload.role || "general",
-        networkId,
-        factionId,
-        ownerId: draftOwnerId,
-        securityLevel: payload.securityLevel ?? 1,
-        firewallLevel: payload.firewallLevel ?? 1,
-        encryptionLevel: payload.encryptionLevel ?? 0,
-        discoveryLevel: payload.discoveryLevel ?? 0,
-        isPublic: payload.isPublic ?? false,
-        // U3: a draft's accessMethod is AI-authored. The agent tool hardcodes
-        // "hackable" today, so nothing invalid arrives — but that is a literal
-        // in one caller, not a guarantee, and this is the write that would
-        // accept whatever a future pass-through sent.
-        accessMethod: normalizeAccessMethod(payload.accessMethod) ?? DEFAULT_ACCESS_METHOD,
-        accessKey: payload.accessKey || null,
-        isOnline: payload.isOnline ?? true,
-        maxConnections: payload.maxConnections ?? 10,
-      },
+    // SEED1a: through WorldGrowthService, like every server the world grows —
+    // placed by its address, owned (resolveNpcOwnerId: an ownerless server is
+    // unhackable), linked to its network's gateway, content queued. A
+    // payload-supplied owner wins if there is one.
+    const { getService } = await import("../di/container");
+    const growth = getService<WorldGrowthService>(WORLD_GROWTH_SERVICE);
+    const result = await growth.materializeServer({
+      origin: "draft",
+      reason: "approved content draft",
+      ...(payload.ipAddress ? { ip: String(payload.ipAddress) } : {}),
+      ...(payload.name ? { name: String(payload.name) } : {}),
+      ...(payload.role ? { role: String(payload.role) } : {}),
+      ...(payload.type ? { type: String(payload.type) } : {}),
+      // Without an address, a named network places it (an address wins).
+      ...(payload.networkId ? { networkId: String(payload.networkId) } : {}),
+      factionId: payload.factionId ?? null,
+      ...(payload.ownerId !== undefined ? { ownerId: payload.ownerId } : {}),
+      ...(payload.securityLevel !== undefined ? { securityLevel: payload.securityLevel } : {}),
+      ...(payload.firewallLevel !== undefined ? { firewallLevel: payload.firewallLevel } : {}),
+      encryptionLevel: payload.encryptionLevel ?? 0,
+      isPublic: payload.isPublic ?? false,
+      // U3: a draft's accessMethod is AI-authored — normalized, never trusted.
+      accessMethod: normalizeAccessMethod(payload.accessMethod) ?? DEFAULT_ACCESS_METHOD,
+      accessKey: payload.accessKey || null,
+      maxConnections: payload.maxConnections ?? 10,
     });
-
-    // Create root filesystem
-    await this.prisma.fileSystemNode.create({
-      data: {
-        serverId: server.id,
-        name: "/",
-        type: "directory",
-        permissions: { owner: 15, faction: 5, others: 5, requiredAccessLevel: 0 },
-      },
-    });
-
-    // Auto-create bidirectional link to network gateway
-    const linkTarget = gatewayId || payload._linkTargetId;
-    if (linkTarget) {
-      try {
-        await this.prisma.serverLink.createMany({
-          data: [
-            { sourceId: linkTarget, targetId: server.id, networkId, linkType, latency },
-            { sourceId: server.id, targetId: linkTarget, networkId, linkType, latency },
-          ],
-        });
-        this.logger.info(
-          { serverId: server.id, gatewayId: linkTarget, linkType },
-          "Auto-linked server to network gateway",
-        );
-      } catch (err) {
-        this.logger.warn({ err, serverId: server.id }, "Failed to auto-link server to gateway");
-      }
-    }
-
-    // Queue content provisioning
-    try {
-      const { getService } = await import("../di/container");
-      const contentQueue = getService<ContentQueueService>(CONTENT_QUEUE_SERVICE);
-      await contentQueue.enqueue(server.id, 5 /* NORMAL */);
-    } catch { /* non-critical */ }
-
-    return server.id;
+    if (result.created || result.reason === "exists") return result.server.id;
+    throw new ValidationError(`Server draft cannot be built: ${result.reason}`);
   }
 
   private async createFileFromDraft(payload: Record<string, any>): Promise<string> {

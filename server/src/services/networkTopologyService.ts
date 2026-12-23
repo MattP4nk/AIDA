@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
 import { Logger } from "pino";
@@ -707,15 +708,37 @@ export class NetworkTopologyService {
     this.cacheService.del("topo:adj:full_graph");
   }
 
+  /** The Internet Exchange — the world's hub router (no network of its own). */
+  async findInternetExchange(): Promise<{ id: string } | null> {
+    return this.prisma.gameServer.findFirst({
+      where: { role: "router", networkId: null, name: { contains: "Internet Exchange" } },
+      select: { id: true },
+    });
+  }
+
+  /**
+   * SEED1a: link a server to the Internet Exchange, so `connect` can reach it
+   * (it requires a direct link before it checks the server's own lock). A
+   * `hidden` link is not shown by scan to anyone for a private target
+   * (canDiscoverLink requires isPublic) — the IP must be learned elsewhere.
+   * Returns false when there is no Exchange to link to.
+   */
+  async linkToExchange(
+    serverId: string,
+    options: { linkType?: string; latency?: number; bandwidth?: number } = {},
+  ): Promise<boolean> {
+    const exchange = await this.findInternetExchange();
+    if (!exchange || exchange.id === serverId) return false;
+    await this.createBidirectionalLink(serverId, exchange.id, options);
+    return true;
+  }
+
   /**
    * Create a link from player's home server to the Internet Exchange.
    * Called on player registration / home server creation.
    */
   async createHomeLink(homeServerId: string): Promise<void> {
-    // Find the Internet Exchange server
-    const exchange = await this.prisma.gameServer.findFirst({
-      where: { role: "router", networkId: null, name: { contains: "Internet Exchange" } },
-    });
+    const exchange = await this.findInternetExchange();
 
     if (!exchange) {
       this.logger.warn("Internet Exchange not found — cannot link home server");
@@ -736,10 +759,7 @@ export class NetworkTopologyService {
    * Used for mission difficulty scaling.
    */
   async getNetworkDepth(serverId: string): Promise<number> {
-    const exchange = await this.prisma.gameServer.findFirst({
-      where: { role: "router", networkId: null, name: { contains: "Internet Exchange" } },
-      select: { id: true },
-    });
+    const exchange = await this.findInternetExchange();
 
     if (!exchange) return 0;
 
@@ -911,6 +931,26 @@ export class NetworkTopologyService {
       where: { userId_serverId: { userId, serverId } },
     });
     return !!key;
+  }
+
+  /**
+   * SEED1a: a player who KNOWS a keycard server's key (a dungeon riddle's
+   * passkey, a key read in a file) types it: `connect <ip> <key>`. Keys were
+   * granted only by downloading a file that contains one, so a passkey given
+   * anywhere else — the riddle is a forum post — could never be used.
+   * Constant-time compare; grants the key and returns true on a match.
+   */
+  async redeemAccessKey(userId: string, serverId: string, offered: string): Promise<boolean> {
+    const server = await this.prisma.gameServer.findUnique({
+      where: { id: serverId },
+      select: { accessKey: true },
+    });
+    const expected = server?.accessKey;
+    if (!expected || !offered) return false;
+    const a = Buffer.from(offered.trim(), "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    return this.grantAccessKey(userId, serverId, expected, "known_key", "entered with connect");
   }
 
   /**

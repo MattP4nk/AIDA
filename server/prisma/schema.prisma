@@ -214,6 +214,11 @@ model GameServer {
   // reads it to remove what was made for that account (scripts/lib/
   // delete-fixture-user.ts). Recorded 2026-10-09.
   generatedForUserId String? @map("generated_for_user_id")
+  /// SEED1a (2026-12-23): how the server came to exist — seed | home |
+  /// mission_target | ai_reference | draft | dungeon | admin. The world grows
+  /// at runtime (missions, AI content that names a server); this is how that
+  /// growth is measured, capped (WORLD_GROWTH_*) and audited.
+  origin             String   @default("seed")
   /// GEN3 (2026-12-23): when Tier 2 AI content was applied to this server. Set,
   /// the server is never enriched again — the in-memory set that guarded it
   /// was forgotten on every restart, so every revisited server re-generated.
@@ -276,7 +281,7 @@ model ServerAccessKey {
   userId       String   @map("user_id")
   serverId     String   @map("server_id")
   keyValue     String   @map("key_value") // the passkey the player discovered
-  source       String // "file_download" | "mission_reward" | "shared" | "purchased"
+  source       String // "file_download" | "mission_reward" | "shared" | "purchased" | "known_key" (SEED1a: typed with connect)
   sourceDetail String?  @map("source_detail") // e.g. file path or mission ID where key was found
   sourceFileId String?  @map("source_file_id") // fileSystemNode ID of downloaded file that granted this key
   discoveredAt DateTime @default(now()) @map("discovered_at")

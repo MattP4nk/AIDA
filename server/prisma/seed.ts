@@ -1803,6 +1803,12 @@ expand CyberCorp's market dominance and acquire valuable data.`,
   await link(internetExchange.id, dhRelay.id, null, "backbone", 35);
   await link(internetExchange.id, aidaNode.id, null, "hidden", 100);
 
+  // SEED1a: the two standalone servers were seeded with NO link, so `connect`
+  // (direct link required) could never reach them — and both are permanent
+  // NPC servers mission targeting picked. Public, so `scan` from the hub shows them.
+  await link(internetExchange.id, corporateServer.id, null, "wan", 20);
+  await link(internetExchange.id, undergroundServer.id, null, "wan", 40);
+
   // Training Network — linked to Internet Exchange and internally
   await link(internetExchange.id, trainingGateway.id, null, "wan", 5);
   await link(

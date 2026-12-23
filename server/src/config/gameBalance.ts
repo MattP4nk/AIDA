@@ -777,3 +777,25 @@ export const AI_GENERATION_BUDGET_PER_HOUR = {
   story: 20,
   unclassified: 10,
 } as const;
+
+// ── SEED1a: organic world growth (services/worldGrowthService.ts) ──
+/**
+ * Servers AI CONTENT may add to the world per rolling hour — a file, mail or
+ * mission text that names an address nobody has built yet. Mission targets
+ * are not counted here: a mission needs its target, and mission generation is
+ * already bounded by the `missions` AI budget and the per-player batches.
+ */
+export const WORLD_GROWTH_REFERENCES_PER_HOUR = 12;
+/**
+ * A network stops growing from AI references at this many servers; beyond it
+ * a reference is left for an admin (a content draft) instead of being built.
+ */
+export const WORLD_GROWTH_MAX_SERVERS_PER_NETWORK = 40;
+/**
+ * Target servers an AI-designed mission may NAME into existence per rolling
+ * hour. Template missions reuse the world first (an unbounded "create one per
+ * mission" once made 559 corporate servers); a designed mission that names a
+ * server nobody has built gets it built, up to this many. Beyond it the
+ * mission takes an existing target like any other.
+ */
+export const WORLD_GROWTH_NAMED_TARGETS_PER_HOUR = 20;

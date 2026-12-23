@@ -1,3 +1,4 @@
+import { backfillWorldReferences } from "./referenceValidationService";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient, AIPersona, AIKnowledge, AIAction } from "@prisma/client";
 import { Logger } from "pino";
@@ -476,22 +477,23 @@ Respond ONLY with JSON:
 
             // Fill objectives from knowledge
             const mObjectives = this.missionGenService.fillObjectivesFromKnowledge(mTemplate, mSnapshot, factionId);
-            if (mObjectives.length === 0) {
-              mObjectives.push({
-                id: `obj_${Date.now()}`,
-                type: "explore",
-                description: "Scout the network — discover new servers for the faction",
-                target: 3,
-                current: 0,
-                completed: false,
-              });
-            }
 
             // Compute rewards
             const mRewards = this.missionGenService.computeRewards(mTemplate.rewards, mLevel, fProfile?.rewardBias);
             const mDifficulty = Math.floor(
               mTemplate.difficulty.min + Math.random() * (mTemplate.difficulty.max - mTemplate.difficulty.min),
             );
+
+            // SEED1a: build what the faction does not know of yet (servers,
+            // files), connected to the world, before the briefing is written.
+            const mBinding = await this.missionGenService.bindObjectivesToWorld(
+              { title: mTemplate.titleTemplates[0] ?? mTemplate.id, type: mTemplate.type, difficulty: mDifficulty, factionId },
+              mObjectives,
+            );
+            if (!mBinding) {
+              output = { error: "targets_not_created" };
+              break;
+            }
 
             // AI flavor
             let mTitle = mTemplate.titleTemplates[Math.floor(Math.random() * mTemplate.titleTemplates.length)]!;
@@ -560,9 +562,13 @@ Respond ONLY with JSON: { "title": "...", "description": "..." }`;
               issuedBy: action.persona.id,
               objectives: mObjectives as any,
               createdBy: action.persona.id,
+              ...(mBinding.targetServerId ? { targetServerId: mBinding.targetServerId } : {}),
               timeLimit: Math.floor(
                 mTemplate.timeLimit.min + Math.random() * (mTemplate.timeLimit.max - mTemplate.timeLimit.min),
               ),
+            }).catch(async (err: unknown) => {
+              if (mBinding.provision) await this.missionGenService.discardBinding(mBinding.provision);
+              throw err;
             });
 
             output = { missionId: mission.id, templateId: mTemplate.id };
@@ -695,8 +701,17 @@ Generate a post for underground hacking forums. Stay in character. Respond ONLY 
               logger: this.logger,
             });
 
-            // Determine target forum based on faction or use neutral forum
-            let targetForumId = "neutral_forum"; // Default
+            // Determine target forum based on faction or use neutral forum.
+            // SEED1a: the default was the literal id "neutral_forum", which no
+            // forum has — a persona without a faction forum (AIDA, the Game
+            // Master, the Architect) failed every forum_post. The neutral
+            // forum is the most public non-faction, non-honeypot one.
+            const neutral = await this.prisma.forum.findFirst({
+              where: { factionId: null, isHoneypot: false, isActive: true },
+              orderBy: { securityLevel: "asc" },
+              select: { id: true },
+            });
+            let targetForumId = neutral?.id ?? null;
 
             if (action.persona.faction) {
               // Post to faction's forum if they have one
@@ -707,6 +722,7 @@ Generate a post for underground hacking forums. Stay in character. Respond ONLY 
                 targetForumId = factionForum.id;
               }
             }
+            if (!targetForumId) throw new Error("forum_post: no faction forum and no neutral forum exists");
 
             // Create AI post
             const post = await this.forumService.content.createAIPost(
@@ -715,6 +731,9 @@ Generate a post for underground hacking forums. Stay in character. Respond ONLY 
               postData.title,
               postData.content
             );
+
+            // SEED1a: an address the post names is built (the world grows).
+            await backfillWorldReferences(`${postData.title}\n${postData.content}`, "ai_content", this.logger, post.id);
 
             output = {
               type: "forum_post",

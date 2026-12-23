@@ -13,6 +13,7 @@ import type { PrismaClient } from "@prisma/client";
 import type { Logger } from "pino";
 import { LOGGER, PRISMA_CLIENT } from "../di/tokens";
 import { ContentEncoder, EncodingType } from "../utils/contentEncoder";
+import { WORLD_DIR_PERMISSIONS, WORLD_FILE_PERMISSIONS } from "../utils/worldFilePermissions";
 
 // ═══════════════════════════════════════════════════════════════════
 // Types
@@ -179,6 +180,7 @@ export class DynamicContentService {
           isHidden: isHidden ?? false,
           isEncrypted: isEncrypted ?? false,
           ...(contentTag ? { metadata: { contentTag, generatedAt: new Date().toISOString() } } : {}),
+          permissions: WORLD_FILE_PERMISSIONS,
         },
       });
 
@@ -225,6 +227,7 @@ export class DynamicContentService {
             type: "directory",
             content: null,
             size: 0,
+            permissions: WORLD_DIR_PERMISSIONS,
           },
         });
       }

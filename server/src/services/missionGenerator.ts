@@ -1,3 +1,4 @@
+import { backfillWorldReferences } from "./referenceValidationService";
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
 import { safeExecute, safeAI } from "../utils/safeExecute";
@@ -29,7 +30,9 @@ import { AI_DESIGNED_MISSIONS_PER_BATCH, DAILY_MISSIONS_PER_PLAYER } from "../co
 import { validateMissionOutput } from "../utils/aiOutputValidator";
 import {
   DESIGNABLE_MISSION_TYPES,
+  DESIGNABLE_TARGET_ROLES,
   DESIGNED_OBJECTIVES_MIN,
+  sanitizeDesignedTarget,
   buildDesignedObjectives,
   deriveObjectiveRules,
 } from "./missionDesign";
@@ -58,6 +61,9 @@ interface GeneratedMission {
   timeLimit?: number;
   factionId?: string;
   issuedBy?: string;
+  /** SEED1a: a designed mission's own target — reused by name, else built. */
+  targetName?: string;
+  targetRole?: string;
   tier?: number;
   targetServerId?: string;
 }
@@ -169,6 +175,10 @@ export class MissionGeneratorService {
           const designed = await this.designWithAI(playerLevel);
           const designedId = designed ? await this.createMission(designed, userId, { requireProvisioned: true }) : null;
           if (designedId) {
+            // SEED1a: an address the briefing names is built (the world grows).
+            await backfillWorldReferences(
+              [designed!.title, designed!.description, ...designed!.objectives.map((o: { description?: string }) => o.description ?? "")].join("\n"),
+              "ai_content", this.logger, designedId);
             missionIds.push(designedId);
             this.generationStats.aiGenerated++;
             continue;
@@ -474,17 +484,18 @@ export class MissionGeneratorService {
       })
       .join("\n");
     const prompt = `Design a mission for a level ${playerLevel} operative. Choose and mix 2-4 objectives from the list below — combine different kinds of work so the mission is interesting, and make the objectives tell one story.
-Use ONLY these objective types, with targets inside the given ranges. Do not name servers, files or IPs: the system binds the real targets.
+Use ONLY these objective types, with targets inside the given ranges. Do not invent IP addresses: the system assigns them.
+You MAY name the server this job is against ("target": a name, and a role: ${DESIGNABLE_TARGET_ROLES.join("|")}) — if it does not exist yet it will be built and connected to the network. You MAY name the file a steal/download/delete/exfiltrate objective is after (metadata.fileName, e.g. "q3_payroll.db") — it will be planted there.
 
 ${menu}
 
 Mission type: one of ${DESIGNABLE_MISSION_TYPES.join(", ")}.
 Title under 60 chars; description 1-3 sentences: who wants this done, and why.
 Respond ONLY with JSON:
-{ "title": "...", "description": "...", "type": "...", "objectives": [ { "type": "...", "description": "...", "target": ..., "metadata": { } } ] }`;
+{ "title": "...", "description": "...", "type": "...", "target": { "name": "...", "role": "..." }, "objectives": [ { "type": "...", "description": "...", "target": ..., "metadata": { } } ] }`;
     const { enrichWithTopology } = await import("./worldTopologyContext");
     const systemPrompt = await enrichWithTopology(gameMaster.systemPrompt, db.client, this.logger);
-    const design = await safeAI<{ title: string; description: string; type: string; objectives: Array<Record<string, unknown>> } | null>({
+    const design = await safeAI<{ title: string; description: string; type: string; objectives: Array<Record<string, unknown>>; target: { name: string; role: string } | null } | null>({
       kind: "missions",
       aiService: this.aiService,
       prompt,
@@ -496,7 +507,7 @@ Respond ONLY with JSON:
         const objectives = buildDesignedObjectives(parsed.objectives, rules);
         if (objectives.length < DESIGNED_OBJECTIVES_MIN) return null;
         const type = (DESIGNABLE_MISSION_TYPES as readonly string[]).includes(parsed.type) ? parsed.type : "mixed";
-        return { ...words, type, objectives };
+        return { ...words, type, objectives, target: sanitizeDesignedTarget(parsed.target) };
       },
       fallback: null,
       context: "AI mission design",
@@ -518,6 +529,7 @@ Respond ONLY with JSON:
       },
       timeLimit: difficulty * 60 * 60, // R7: SECONDS
       issuedBy: gameMaster.id,
+      ...(design.target ? { targetName: design.target.name, targetRole: design.target.role } : {}),
     };
   }
 
@@ -550,6 +562,7 @@ Respond ONLY with JSON:
                   difficulty: mission.difficulty,
                   objectives: mission.objectives,
                   ...(mission.factionId ? { factionId: mission.factionId } : {}),
+                  ...(mission.targetName ? { targetName: mission.targetName, targetRole: mission.targetRole ?? "workstation" } : {}),
                 },
                 createdBy,
               );
@@ -585,11 +598,14 @@ Respond ONLY with JSON:
       }
 
       if (opts.requireProvisioned) {
-        const { PROVISIONED_OBJECTIVE_TYPES } = await import("./serverContentService");
-        const patched = new Set(((provisioned as MissionProvisionResult | null)?.objectives ?? []).map((p) => p.index));
-        const unbound = mission.objectives
-          .map((o: { type: string }, i: number) => ({ type: o.type, i }))
-          .filter((o: { type: string; i: number }) => PROVISIONED_OBJECTIVE_TYPES.has(o.type) && !patched.has(o.i));
+        // SEED1a: what was BOUND, not what was patched — a patch could exist
+        // while the file it needed was never planted. Provisioning now creates
+        // whatever is missing (ensureObjectiveTargets); this rejects only a
+        // mission whose things could not be created.
+        const { PROVISIONED_OBJECTIVE_TYPES, objectiveIsBound } = await import("./serverContentService");
+        const objectives: Array<{ type: string; metadata?: Record<string, unknown> }> = mission.objectives;
+        const unbound = objectives.filter((o) => PROVISIONED_OBJECTIVE_TYPES.has(o.type)
+          && (!provisioned || !objectiveIsBound(o.type, o.metadata)));
         if (unbound.length > 0) {
           this.logger.warn({ missionTitle: mission.title, unbound: unbound.map((o: { type: string }) => o.type) },
             "Designed mission not saved: provisioning could not bind its objectives");

@@ -122,6 +122,29 @@ class IPService {
 
   // ==================== IP GENERATION ====================
 
+  /**
+   * SEED1a: a free address inside one network's /24 (`prefix` = "a.b.c"), so
+   * a server placed in a network also LOOKS like it belongs there — IP ranges
+   * are how players and resolveTopologyFromIP place a server. Same reservation
+   * and DB check as generateUniqueIP. Null when the subnet has no free host in
+   * [minHost, maxHost].
+   */
+  public async generateUniqueIPInSubnet(prefix: string, minHost = 40, maxHost = 250): Promise<string | null> {
+    if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(prefix)) throw new Error(`Invalid subnet prefix: ${prefix}`);
+    const hosts = Array.from({ length: maxHost - minHost + 1 }, (_, i) => minHost + i);
+    for (let i = hosts.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [hosts[i], hosts[j]] = [hosts[j]!, hosts[i]!];
+    }
+    for (const host of hosts) {
+      const ip = `${prefix}.${host}`;
+      if (this.allocatedIPs.has(ip)) continue;
+      this.allocatedIPs.add(ip);
+      if (await this.isIPAvailableInDB(ip)) return ip;
+    }
+    return null;
+  }
+
   public async generateUniqueIP(zone: IPZone = IPZone.PLAYER): Promise<string> {
     const range = this.ipRanges.get(zone);
     if (!range) {

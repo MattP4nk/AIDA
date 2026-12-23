@@ -27,6 +27,7 @@ import {
   sBoxBottom,
 } from "./asciiBox";
 import { connectionChallenges, contentQueue as contentQueueSvc, events, factions, memory, missionIntegration as missionIntegrationSvc, servers as serversSvc, shop, topology as topologySvc, users } from "./deps";
+import { sweepRoleRank } from "../serverService";
 
 
 export class NetworkCommandsModule implements CommandModule {
@@ -353,7 +354,7 @@ export class NetworkCommandsModule implements CommandModule {
         command: "connect",
         category: "network",
         description: "Connect to an adjacent server or your home",
-        usage: "connect <ip|id|home>",
+        usage: "connect <ip|id|home> [access key]",
         examples: ["connect 192.168.1.1", "connect home"],
       },
       {
@@ -585,22 +586,11 @@ export class NetworkCommandsModule implements CommandModule {
       { header: "STATUS", width: 8, align: "left" },
     ];
 
-    // Sort gateways/routers to the top as "network entrances"
-    const roleOrder: Record<string, number> = {
-      gateway: 0,
-      router: 1,
-      firewall: 2,
-      dns: 3,
-      workstation: 4,
-      database: 5,
-      email: 6,
-    };
-
-    const sorted = [...servers].sort((a, b) => {
-      const ra = roleOrder[a.type] ?? 99;
-      const rb = roleOrder[b.type] ?? 99;
-      return ra - rb || a.encryptionLevel - b.encryptionLevel;
-    });
+    // Gateways/routers at the top as "network entrances". SEED1a: by ROLE —
+    // this compared `type` (corporate, government, …) against role keys, so
+    // nothing ever ranked and no entrance was ever counted.
+    const sorted = [...servers].sort((a, b) =>
+      sweepRoleRank(a.role) - sweepRoleRank(b.role) || a.encryptionLevel - b.encryptionLevel);
 
     const rows: string[][] = sorted.map((s) => [
       s.ipAddress,
@@ -611,7 +601,7 @@ export class NetworkCommandsModule implements CommandModule {
     ]);
 
     const gatewayCount = sorted.filter(
-      (s) => s.type === "gateway" || s.type === "router",
+      (s) => s.role === "gateway" || s.role === "router",
     ).length;
 
     const footer = `${servers.length} host${servers.length !== 1 ? "s" : ""} found.${gatewayCount > 0 ? ` ${gatewayCount} network entrance${gatewayCount !== 1 ? "s" : ""} detected.` : ""} Use 'connect <ip>' to connect.`;
@@ -946,10 +936,19 @@ export class NetworkCommandsModule implements CommandModule {
     }
 
     // ── Access method enforcement ──
-    const access = await topoService.checkServerAccess(
+    let access = await topoService.checkServerAccess(
       context.userId,
       targetServer.id,
     );
+    // SEED1a: a key the player knows (a riddle's passkey, a key read in a
+    // file) is typed after the target: `connect <ip> <key>`.
+    const offeredKey = args[1];
+    if (!access.allowed && access.requiresKey && offeredKey) {
+      if (!(await topoService.redeemAccessKey(context.userId, targetServer.id, offeredKey))) {
+        return errorResult(`Access key rejected by ${targetServer.name}.`);
+      }
+      access = await topoService.checkServerAccess(context.userId, targetServer.id);
+    }
     if (!access.allowed) {
       const W = context.terminalWidth;
       const lines: string[] = [];
@@ -961,6 +960,7 @@ export class NetworkCommandsModule implements CommandModule {
         lines.push(sBoxRow("", W));
         lines.push(sBoxRow(" Look for access keys in server files:", W));
         lines.push(sBoxRow("   .ssh/config, credentials, .env files", W));
+        lines.push(sBoxRow(` Know the key? connect ${target} <key>`, W));
       }
       if (access.requiresHack) {
         lines.push(sBoxRow("", W));

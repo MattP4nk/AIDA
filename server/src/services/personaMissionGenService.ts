@@ -3,7 +3,8 @@ import { PrismaClient } from "@prisma/client";
 import { Logger } from "pino";
 import MissionService from "./missionService";
 import { AIService } from "./aiService";
-import { LOGGER, FACTION_KNOWLEDGE_SERVICE } from "../di/tokens";
+import { LOGGER, FACTION_KNOWLEDGE_SERVICE, SERVER_CONTENT_SERVICE } from "../di/tokens";
+import type { ServerContentService, MissionProvisionResult } from "./serverContentService";
 import type { FactionKnowledgeService, KnowledgeSnapshot } from "./factionKnowledgeService";
 import {
   getEligibleTemplates,
@@ -50,6 +51,12 @@ export const FACTION_PROFILES: Record<string, FactionMissionProfile> = {
     preferredObjectives: ["hack_target", "steal", "explore", "gain_access", "skill_level", "forum_interaction"],
     rewardBias: "xp",
   },
+};
+
+/** An objective as fillObjectivesFromKnowledge returns it. */
+export type FilledObjective = {
+  id: string; type: string; description: string; target: number | boolean;
+  current: number; completed: boolean; metadata: Record<string, unknown>; isBonus?: boolean;
 };
 
 @injectable()
@@ -103,24 +110,19 @@ export class PersonaMissionGenService {
       // Step 5: Fill objective metadata with real IDs from knowledge
       const objectives = this.fillObjectivesFromKnowledge(template, snapshot, factionId);
 
-      // If we couldn't fill any objectives that need targets, fall back to exploration
-      if (objectives.length === 0) {
-        this.logger.info({ factionId }, "No known targets for template objectives, generating exploration mission");
-        objectives.push({
-          id: `obj_${Date.now()}`,
-          type: "explore",
-          description: "Scout the network — discover new servers for the faction",
-          target: 3,
-          current: 0,
-          completed: false,
-        });
-      }
-
       // Step 6: Compute rewards from template scaling
       const rewards = this.computeRewards(template.rewards, avgLevel, profile?.rewardBias);
       const difficulty = Math.floor(
         template.difficulty.min + Math.random() * (template.difficulty.max - template.difficulty.min),
       );
+
+      // Step 6b (SEED1a): build what the faction does not know of yet, so the
+      // briefing below names real targets.
+      const binding = await this.bindObjectivesToWorld(
+        { title: template.titleTemplates[0] ?? template.id, type: template.type, difficulty, factionId },
+        objectives,
+      );
+      if (!binding) return;
 
       // Step 7: Build situation context for AI prompt
       const situation = context.lowResources
@@ -195,20 +197,26 @@ Respond ONLY with JSON:
       }
 
       // Step 9: Create the mission
-      await this.missionService.createMission({
-        title,
-        description,
-        type: template.type,
-        difficulty,
-        reward: rewards,
-        factionId,
-        issuedBy: leader.id,
-        objectives: objectives as any,
-        createdBy: leader.id,
-        timeLimit: Math.floor(
-          template.timeLimit.min + Math.random() * (template.timeLimit.max - template.timeLimit.min),
-        ),
-      });
+      try {
+        await this.missionService.createMission({
+          title,
+          description,
+          type: template.type,
+          difficulty,
+          reward: rewards,
+          factionId,
+          issuedBy: leader.id,
+          objectives: objectives as any,
+          createdBy: leader.id,
+          ...(binding.targetServerId ? { targetServerId: binding.targetServerId } : {}),
+          timeLimit: Math.floor(
+            template.timeLimit.min + Math.random() * (template.timeLimit.max - template.timeLimit.min),
+          ),
+        });
+      } catch (err) {
+        if (binding.provision) await this.discardBinding(binding.provision);
+        throw err;
+      }
 
       this.logger.info(
         { factionId, personaId: leader.id, templateId: template.id, objectiveCount: objectives.length, context },
@@ -257,8 +265,8 @@ Respond ONLY with JSON:
     template: MissionTemplate,
     snapshot: KnowledgeSnapshot,
     factionId: string,
-  ): Array<{ id: string; type: string; description: string; target: number | boolean; current: number; completed: boolean; metadata?: Record<string, unknown> }> {
-    const result: Array<{ id: string; type: string; description: string; target: number | boolean; current: number; completed: boolean; metadata?: Record<string, unknown> }> = [];
+  ): FilledObjective[] {
+    const result: FilledObjective[] = [];
 
     for (let i = 0; i < template.objectives.length; i++) {
       const objTemplate = template.objectives[i]!;
@@ -280,9 +288,9 @@ Respond ONLY with JSON:
           metadata.serverId = networkServer.assetId;
           metadata.serverName = networkServer.assetMeta.name || "target network";
           description = description.replace("{network}", String(networkServer.assetMeta.networkName || "target network"));
-        } else if (requiresNetworkId) {
-          continue; // No known networks
         }
+        // SEED1a: no known network — kept, and bindObjectivesToWorld binds
+        // one (it used to be dropped from the mission).
       }
 
       // Fill server targets from knowledge
@@ -293,10 +301,8 @@ Respond ONLY with JSON:
           metadata.serverName = knownServer.assetMeta.name || "target server";
           metadata.serverIp = knownServer.assetMeta.ip || "";
           description = description.replace("{server}", String(knownServer.assetMeta.name || "target server"));
-        } else if (requiresServerId) {
-          // No known servers — skip this objective
-          continue;
         }
+        // SEED1a: no known server — kept; bindObjectivesToWorld builds one.
       }
 
       // Fill file targets from knowledge
@@ -311,9 +317,8 @@ Respond ONLY with JSON:
           metadata.fileId = knownFile.assetId;
           metadata.fileName = knownFile.assetMeta.name || "target file";
           description = description.replace("{file}", String(knownFile.assetMeta.name || "target file"));
-        } else if (requiresFileId) {
-          continue;
         }
+        // SEED1a: no known file — kept; bindObjectivesToWorld plants one.
       }
 
       // Fill faction targets
@@ -321,9 +326,8 @@ Respond ONLY with JSON:
         metadata.factionId = factionId;
       }
 
-      // Clean up remaining placeholders
-      description = description.replace(/\{[^}]+\}/g, "target");
-
+      // Placeholders still open ({server} with no known server) are filled by
+      // bindObjectivesToWorld once the target exists.
       result.push({
         id: `obj_${Date.now()}_${i}`,
         type: objTemplate.type,
@@ -338,6 +342,68 @@ Respond ONLY with JSON:
     }
 
     return result;
+  }
+
+  /**
+   * SEED1a — maintainer direction: "when an objective needs a file or server
+   * that does not exist we need to create that file and server, and connect
+   * it to the network." Faction knowledge binds what the faction already
+   * knows of; everything still unbound is built now (a server placed and
+   * linked in the faction's network, a file planted on it) through the same
+   * provisioning as every other mission. Objectives the faction's knowledge
+   * could not supply used to be DROPPED from the mission instead.
+   *
+   * Mutates `objectives` (bindings, then descriptions). Returns null when a
+   * needed thing could not be created — the caller then issues no mission.
+   */
+  async bindObjectivesToWorld(
+    mission: { title: string; type: string; difficulty: number; factionId: string },
+    objectives: FilledObjective[],
+  ): Promise<{ targetServerId?: string; provision: MissionProvisionResult | null } | null> {
+    const { objectiveIsBound } = await import("./serverContentService");
+    let provision: MissionProvisionResult | null = null;
+    if (objectives.some((o) => !objectiveIsBound(o.type, o.metadata))) {
+      const { getService } = await import("../di/container");
+      const serverContent = getService<ServerContentService>(SERVER_CONTENT_SERVICE);
+      provision = await serverContent.provisionMissionInfrastructure(
+        { title: mission.title, description: mission.title, type: mission.type, difficulty: mission.difficulty, objectives, factionId: mission.factionId },
+        null,
+        { keepBound: true },
+      );
+      for (const patch of provision?.objectives ?? []) {
+        const obj = objectives[patch.index];
+        if (obj) obj.metadata = { ...obj.metadata, ...patch.metadata };
+      }
+      const unbound = objectives.filter((o) => !objectiveIsBound(o.type, o.metadata)).map((o) => o.type);
+      if (unbound.length > 0) {
+        this.logger.warn({ factionId: mission.factionId, unbound }, "Faction mission not issued: its targets could not be created");
+        if (provision) await this.discardBinding(provision);
+        return null;
+      }
+    }
+
+    for (const obj of objectives) {
+      const m = obj.metadata;
+      let d = obj.description;
+      if (d.includes("{server}")) d = d.replace("{server}", String(m.serverName ?? m.serverIp ?? "the target"));
+      if (d.includes("{file}")) {
+        const path = typeof m.filePath === "string" ? m.filePath : "";
+        d = d.replace("{file}", String(m.fileName ?? (path.split("/").pop() || "the file")));
+      }
+      if (d.includes("{network}") && typeof m.networkId === "string") {
+        const net = await this.prisma.network.findUnique({ where: { id: m.networkId }, select: { name: true } });
+        d = d.replace("{network}", net?.name ?? "the network");
+      }
+      obj.description = d.replace(/\{[^}]+\}/g, "target");
+    }
+    return { ...(provision ? { targetServerId: provision.targetServerId } : {}), provision };
+  }
+
+  /** Undo a binding whose mission was never saved (what was built for it goes). */
+  async discardBinding(provision: MissionProvisionResult): Promise<void> {
+    const { getService } = await import("../di/container");
+    await getService<ServerContentService>(SERVER_CONTENT_SERVICE).discardProvision(provision, null)
+      .catch((err: unknown) => this.logger.error({ err }, "Could not discard an unissued faction mission's infrastructure"));
   }
 
   /**
