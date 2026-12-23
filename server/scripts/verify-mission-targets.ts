@@ -159,10 +159,19 @@ async function main() {
     check("every objective view prints it (detail, accept, missions)", calls === 3, `${calls} call sites`);
 
     console.log("\nMT-6 — nothing for an account that does not exist");
-    const filesBefore = await prisma.fileSystemNode.count();
-    const ghost = await content.provisionMissionInfrastructure(mission(), "no-such-user-" + tag);
+    // Scoped to what was made FOR the ghost. This compared the whole table's
+    // count before and after, which the dev server's content queue moves on
+    // its own: on 2026-12-23 it applied 3 lore files to CyberCorp DNS inside
+    // this window and failed the check with `ghost === null`.
+    const ghostId = "no-such-user-" + tag;
+    const ghost = await content.provisionMissionInfrastructure(mission(), ghostId);
+    const [ghostFiles, ghostServers] = await Promise.all([
+      prisma.fileSystemNode.count({ where: { generatedForUserId: ghostId } }),
+      prisma.gameServer.count({ where: { generatedForUserId: ghostId } }),
+    ]);
     check("provisioning for a deleted account does nothing (was: planted for it)",
-      ghost === null && (await prisma.fileSystemNode.count()) === filesBefore, JSON.stringify(ghost));
+      ghost === null && ghostFiles === 0 && ghostServers === 0,
+      `${JSON.stringify(ghost)}; ${ghostFiles} files, ${ghostServers} servers made for it`);
 
     console.log("\nMT-7 — discardProvision");
     const lone = await prisma.faction.create({ data: { name: `${tag}-lone`, description: "fixture" } });

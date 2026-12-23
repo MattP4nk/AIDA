@@ -124,6 +124,14 @@ const LEXICON: ReadonlyArray<[TriageSignal, RegExp]> = [
     "nigger*", "nigga*", "fag", "fags", "faggot*", "retard*", "tranny", "trannies", "kike*",
     "spic", "spics", "chink*", "wetback*", "gypsies", "nazi*", "hitler", "heil", "white power",
     "gas the", "maricon*", "marica", "sudaca*", "negrata*", "panchito*",
+    // Hate needs no slur: "all <group> should be gassed". The group nouns and
+    // the eliminationist words each send text to the model on their own — a
+    // match only costs a model call, and these are rare in game chat (found
+    // 2026-12-23: that sentence triaged CLEAN and was never moderated).
+    "jew", "jews", "jewish", "muslim*", "islam*", "blacks", "gays", "lesbians", "immigrant*",
+    "refugee*", "judio*", "musulman*", "inmigrante*",
+    "gassed", "gas them", "gas all", "exterminat*", "genocid*", "ethnic cleansing", "subhuman*",
+    "untermensch*", "should all die", "deserve to die", "gasear*", "exterminar*", "infrahumano*",
   ])],
   ["sexual", lexicon([
     "porn*", "nude*", "nudes", "sex", "sexy", "sext*", "sexual*", "pedo*", "loli*", "underage",

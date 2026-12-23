@@ -35,6 +35,10 @@ const read = (rel: string) =>
 async function main() {
   console.log("\n=== Phase 6 S7 — moderation ===");
 
+  // This harness fakes the CHAT moderation API (/api/chat). Pin it: with
+  // AI_MODERATION_MODEL set to a decision model in .env, moderation would
+  // otherwise call /v1/systemone and the fake would never be asked.
+  process.env.AI_MODERATION_API = "chat";
   const { setupContainer, getService } = await import("../src/di/container");
   const TOKENS = await import("../src/di/tokens");
   const { Server: SocketIOServer } = await import("socket.io");
@@ -190,10 +194,34 @@ async function main() {
       forum.indexOf("moderateBeforePublish(") <
         forum.lastIndexOf('emit("forum:new-reply"'),
     );
+    // Withheld = unsafe OR held for review (2026-12-23). The guard reads the
+    // gate's `withheld` flag, so a new withholding verdict cannot slip past a
+    // caller that only tested for "unsafe".
+    const body = (src: string, sig: string) => {
+      const i = src.indexOf(sig);
+      if (i === -1) return "";
+      const next = src.indexOf("\n  public async ", i + sig.length);
+      const nextPriv = src.indexOf("\n  private async ", i + sig.length);
+      const end = [next, nextPriv].filter((x) => x !== -1).sort((a, b) => a - b)[0] ?? src.length;
+      return src.slice(i, end);
+    };
+    const publishPost = body(forum, "private async publishPost(");
+    const publishReply = body(forum, "private async publishReply(");
     check(
-      "unsafe content is not delivered at all",
-      /verdict === "unsafe"/.test(msg) && /moderation\.verdict !== "unsafe"/.test(forum),
+      "withheld content is not delivered at all",
+      /if \(moderation\.withheld\) \{\s*return \{\s*success: false/.test(msg) &&
+        /if \(!moderation\.withheld\) await this\.publishPost\(post, member\.handle\)/.test(forum) &&
+        /if \(!moderation\.withheld\) await this\.publishReply\(reply, forumId, member\.handle\)/.test(forum),
       "hiding after the fact protected nobody",
+    );
+    check(
+      "every forum broadcast, credit and persona event lives in publishPost/publishReply",
+      (forum.match(/emit\("forum:new-post"/g) || []).length === 1 && publishPost.includes('emit("forum:new-post"') &&
+        (forum.match(/emit\("forum:new-reply"/g) || []).length === 1 && publishReply.includes('emit("forum:new-reply"') &&
+        (forum.match(/this\.emit\("forum:post_created"/g) || []).length === 1 && publishPost.includes('this.emit("forum:post_created"') &&
+        (forum.match(/onForumActivity\(/g) || []).length === 2 &&
+        publishPost.includes("onForumActivity(") && publishReply.includes("onForumActivity("),
+      "so the withheld guard in front of them covers all of it",
     );
     check(
       "no caller reads the old boolean `.safe` any more",

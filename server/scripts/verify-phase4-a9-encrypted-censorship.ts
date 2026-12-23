@@ -29,6 +29,10 @@ function check(name: string, ok: boolean, detail = "") {
 async function main() {
   console.log("\n=== A9 — censorship applies to ENCRYPTED messages ===\n");
 
+  // This harness fakes the CHAT moderation API (/api/chat). Pin it: with
+  // AI_MODERATION_MODEL set to a decision model in .env, moderation would
+  // otherwise call /v1/systemone and the fake would never be asked.
+  process.env.AI_MODERATION_API = "chat";
   const { setupContainer, getService } = await import("../src/di/container");
   const TOKENS = await import("../src/di/tokens");
   const { Server: SocketIOServer } = await import("socket.io");

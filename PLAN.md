@@ -4913,7 +4913,7 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       maintainer must change `AI_MODEL` in `server/.env` (unreadable here). Do this before MOD/GEN;
       MOD2's moderation model is a second choice from the same list. Consider: the 410 should be a
       loud health signal (admin health endpoint), not a debug line per call.
-- [ ] **MOD — AI MODERATION: TRIAGE + OWN LANE (decided 2026-12-22, options 1 + 2).**
+- [x] **MOD — AI MODERATION: TRIAGE + OWN LANE (decided 2026-12-22, options 1 + 2). DONE 2026-12-23 (MOD1 + MOD2 + MOD3).**
       Today every chat message, mail, forum post and reply is one full model call
       (`aiService.moderate` via `utils/moderationGate.ts`) through the SAME two slots
       (`MAX_CONCURRENT_REQUESTS = 2`, queue 30) that serve NPC replies and content generation.
@@ -4959,15 +4959,118 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
           "buy now" through the gate to test the post-model paths. Plain text is now `clean`
           and never reaches those paths, so it uses triage-suspicious text, with a precondition
           asserting that.
-      - **MOD2 — a dedicated moderation lane.** Its own slot pool and its own small model
+      - **MOD2 — a dedicated moderation lane. DONE 2026-12-23.** Its own slot pool and its own small model
         (configurable `AI_MODERATION_MODEL`), so moderation never queues behind generation and
         generation never waits on chat. The re-check queue moves to this lane too.
+        - **Built:** `utils/slotPool.ts` (one bounded pool, extracted from aiService). AIService
+          owns two pools, one per lane (`AiLane`): generation (2 slots, queue 30, 120s wait) and
+          moderation (`AI_MODERATION_CONCURRENCY`, default 2; queue 50; 30s wait).
+          `generateResponse` takes a lane (default generation), and each lane calls its own model:
+          `AI_MODERATION_MODEL`, falling back to `AI_MODEL`. Moderation runs at temperature 0, so a
+          verdict doesn't depend on sampling. The cache key now includes the model.
+        - **Re-checks:** the queue is still shared, and critical entries are still evicted last.
+          But each lane has its own retry loop with its own reentrancy guard and timer: 30s for
+          generation, 10s for re-checks. Before, one loop served both, so a generation retry
+          holding a slot for up to 120s held every re-check of already-published content behind
+          it. The MOD1 triage audit runs on the moderation lane too.
+        - **Also fixed:** a full queue or a slot timeout used to THROW out of `generateResponse`,
+          past direct callers that only check `result.success` (fragment.contact, mission files,
+          DarkNet recruitment). It is now `success:false`, like any other failed request.
+        - **Load reporting:** `getLoad()` (which persona mail defers on) is the generation lane
+          only. `/health` keeps its old `queueDepth`/`activeRequests` keys for generation and adds
+          `moderationLane` {model, slots, activeRequests, queueDepth}. `.env.example` had no AI
+          section at all; it now documents AI_API_URL, AI_API_KEY, AI_MODEL and the two new
+          moderation settings.
+        - **Maintainer action:** set `AI_MODERATION_MODEL` in `server/.env` to a small fast model
+          from the provider's list. Unset, moderation uses AI_MODEL, on its own slots.
+        - **Verify:** `verify-mod2-moderation-lane` (24 checks; a fake model server replaces
+          `fetch`, and no AI is called). With generation saturated at 2 running + 5 waiting, a
+          verdict arrives in about 1 ms. A re-check completes while a generation retry is in
+          flight. The audit uses the moderation model. A full lane returns success=false and
+          leaks no slot. getLoad() ignores moderation. Negative controls, all red then restored:
+          moderation routed back to the generation lane gave 6 red (the verdict timed out at
+          2000 ms); acquire outside the try gave 2 red; re-checks retried on generation gave 2 red.
+        - **Harnesses adjusted deliberately:** the combined `processRetryQueue` lost its only
+          caller (each lane has its own timer), so it was deleted rather than kept for tests.
+          `verify-phase6-r14a-queue` and `verify-phase7-s7-moderation-queue` call
+          `processRetryLane(<the lane under test>)`.
+        - **Found by the MOD2 suite run, and fixed: a flaky check in `verify-mission-targets` MT-6.**
+          It compared the WHOLE `FileSystemNode` count before and after provisioning for a deleted
+          account, and the dev server's content queue applied 3 lore files to CyberCorp DNS inside
+          that window. It now counts what was made FOR the ghost id (files and servers by
+          `generatedForUserId`). Negative control: removing the user guard at
+          `serverContentService.ts:539` turned it red (3 files planted for the ghost). That
+          control's 3 files were then deleted by id after a count; 0 remain. The stray tracked
+          `scripts/_tmp-count.ts` was deleted, after one run showed the dev DB has 0 orphaned
+          generated rows.
       - **Keep the S7 policy intact:** safe → publish; unsafe → hide before delivery; unavailable
         → publish + re-check, escalate to the admin review queue if abandoned. Triage `clean` is
         a new, documented outcome, not a silent fail-open — count it.
       - **Verify:** a harness proving clean chat makes zero AI calls, suspicious content makes
         exactly one on the moderation lane, and a saturated generation lane does not delay a
         moderated message. Negative-control by routing moderation back to the shared lane.
+      - **MOD3 — moderation through a DECISION model, with a review band. DONE 2026-12-23.**
+        Asked for by the maintainer after a probe ("yes, build it with the review band").
+        - **The probe** (23 cases, the 9 policy cases + 14 new): clef-2 got 23/0 at ~520 ms and
+          ~850 input tokens per call; the chat model (deepseek-v4.1-flash) 23/0 at ~1080 ms. Clef's
+          margins: highest safe case 0.12, lowest unsafe case 0.82. The 14 new cases joined
+          `scripts/lib/moderation-cases.ts` (in-character trash talk, game-world crime; real harm in
+          Spanish, without a slur, on an outside platform, grooming).
+        - **How it works.** `AI_MODERATION_MODEL=clef-2` (set in `.env` by the maintainer) selects
+          the decision API by name (`AI_MODERATION_API=decision|chat` overrides). One
+          `/v1/systemone` call on the MOD2 moderation lane asks six yes/no questions
+          (`MODERATION_DECISION_QUESTIONS`, the same categories as `MODERATION_SYSTEM_PROMPT`, each
+          with the game carve-out). The message is a JSON state field, not prompt text.
+          `verdictFromProbabilities`: the highest probability decides; ≥ 0.5 unsafe, ≥ 0.3 REVIEW,
+          else safe (`MODERATION_UNSAFE_PROBABILITY`/`MODERATION_REVIEW_PROBABILITY`); any missing or
+          malformed probability is `unavailable`. Only legible answers are cached. Re-checks run the
+          decision call (a `run` executor on the queued request); the chat parser honours a
+          `review` key only on the decision path, so a chat model cannot soften its own "unsafe".
+        - **The review band = a HOLD.** The gate hides the content, tells the author only "held for
+          moderator review" (no category, no score), and files a SYSTEM report with the new
+          `holdsContent` column (MessageReport + PostReport, `db:push`, default false). Callers
+          branch on the gate's new `withheld` flag (unsafe OR review), not the verdict string.
+          The triage audit and the re-check can hold too. A hold whose hide fails is filed WITHOUT
+          the marker (nothing hidden, so nothing to release).
+        - **Release.** Dismissing a PENDING hold releases it, through the same path a clean item
+          takes: a message is un-hidden, delivered (realtime or queued), announced with new-mail
+          and credited (`releaseHeldMessage`); a forum post/reply is un-hidden and run through the
+          new `ForumService.publishPost`/`publishReply` (broadcast, persona event, faction intel,
+          mission credit, reputation). The claim is an `updateMany … status: "pending"`, so two
+          admins cannot release twice. Never released: content actioned under ANOTHER report, and
+          anything behind an ordinary player report (dismissing those never un-hides). Actioning a
+          hold keeps it hidden.
+        - **Admins can read what they judge** (they could not): `admin reports mail show <id>`
+          (decrypts with the stored key) and `forum reports <forumId> <reportId>`; listings mark
+          `HOLD`. `forum report` was NOT reused — it is the player's report-a-post command.
+        - **Found and fixed on the way:**
+          - **A blocked forum POST still credited mission objectives and faction reputation, and
+            wrote its title into faction knowledge.** Only the broadcast and the persona event
+            checked the verdict; the reply path had the guard, the post path did not. Fixed
+            structurally: everything a publish does lives in `publishPost`/`publishReply`, behind
+            one `withheld` guard (S7-5 now asserts that).
+          - **MOD1 triage passed "all jews should be gassed" as CLEAN** — no model ever saw it. The
+            hate lexicon held slurs and "gas the" only. Added group nouns and eliminationist words
+            (a hit only costs a model call). Exposed by the new shared cases.
+          - **Five harnesses depended on the ambient `.env`**: they fake `/api/chat`, and with
+            clef-2 configured they silently moderated through the decision API. They now pin
+            `AI_MODERATION_API=chat`.
+          - `eval-moderation.ts` used the banned `getService<any>`; it now types the service,
+            reports each case's top probability and the margins, and counts a HOLD as a failure.
+        - **Verified:** `verify-mod3-decision-moderation` 72/0 (DM-1..DM-8). 13 negative controls,
+          each red then restored (`cmp`): review band → safe (crash before summary), unsafe bar
+          exclusive (1), illegible answers cached (6), chat `review` honoured (1), decision
+          re-check via chat (5), review not withheld (11), failed hold still marked (1), no atomic
+          claim on messages (1) and forum (1), any dismissal releases (1), other actioned report
+          ignored (1), withheld post published (5), released post not published (2). Live eval
+          through the integrated path: 23 OK / 0 MISS / 0 HELD, margins 0.12 / 0.82. The first
+          suite run caught my own stacked doc comment (`getReportDetail` inserted between
+          `resolveReport` and its doc; `verify-doc-attachment`), fixed. Final: suite 104 ok / 0
+          fail (1893 checks), golden 23/0, tsc + eslint clean, client svelte-check 0 errors / 25
+          warnings (baseline). The client's notice now says "held for moderator review" for a hold.
+        - **Open for the maintainer:** should a RELEASED message credit mission progress? It does
+          now (so a legitimate message held by mistake costs the player nothing); say if a held
+          item should forfeit it.
 
 
 - [ ] **HACK ALERTS NEVER REACH THE VICTIM (found 2026-09-24, A3 orphan audit).**

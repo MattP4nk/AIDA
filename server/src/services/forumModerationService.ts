@@ -263,14 +263,34 @@ export class ForumModerationService {
   }
 
   /**
-   * Resolve a content report (admin only)
+   * One report in full, for the admin deciding it — including the content,
+   * which the report listing truncates to its box and which a HELD post hides
+   * from every reader (found 2026-12-23: a hold could not be read to be judged).
+   */
+  public async getReportDetail(userId: string, forumId: string, reportId: string) {
+    await this.checkAdmin(userId, forumId);
+    const report = await prisma.postReport.findUnique({
+      where: { id: reportId },
+      include: {
+        reporter: { select: { username: true } },
+        post: { select: { title: true, content: true, authorHandle: true, isHidden: true } },
+        reply: { select: { content: true, authorHandle: true, isHidden: true } },
+      },
+    });
+    if (!report || report.forumId !== forumId) throw new Error("Report not found in this forum");
+    return report;
+  }
+
+  /**
+   * Resolve a content report (admin only). Dismissing a pending HOLD releases
+   * the content; the caller (ForumService.resolveReport) publishes it.
    */
   public async resolveReport(
     userId: string,
     forumId: string,
     reportId: string,
     action: "dismiss" | "action",
-  ): Promise<PostReport> {
+  ): Promise<{ report: PostReport; released: { postId: string } | { replyId: string } | null }> {
     try {
       // Admin check
       await this.checkAdmin(userId, forumId);
@@ -304,22 +324,41 @@ export class ForumModerationService {
         }
       }
 
-      // Update report status
-      const updatedReport = await prisma.postReport.update({
-        where: { id: reportId },
-        data: {
-          status: action === "dismiss" ? "dismissed" : "actioned",
-          resolvedAt: new Date(),
-          resolvedBy: userId,
-        },
-      });
+      // Dismissing a HOLD clears the content: release it. Only a report that
+      // holds content may un-hide anything, only ONCE (the claim below is
+      // conditional on `pending`, so two admins dismissing together cannot
+      // both release), and never content actioned under another report.
+      const releasing = action === "dismiss" && report.holdsContent;
+      const resolution = { status: action === "dismiss" ? "dismissed" : "actioned", resolvedAt: new Date(), resolvedBy: userId };
+      if (releasing) {
+        const claimed = await prisma.postReport.updateMany({ where: { id: reportId, status: "pending" }, data: resolution });
+        if (claimed.count === 0) throw new Error("This hold was already resolved");
+      }
+      let released: { postId: string } | { replyId: string } | null = null;
+      if (releasing) {
+        const target = report.postId ? { postId: report.postId } : report.replyId ? { replyId: report.replyId } : null;
+        const actioned = target ? await prisma.postReport.count({ where: { ...target, status: "actioned" } }) : 1;
+        if (target && actioned === 0) {
+          const unhidden =
+            "postId" in target
+              ? await prisma.post.updateMany({ where: { id: target.postId, isHidden: true }, data: { isHidden: false } })
+              : await prisma.postReply.updateMany({ where: { id: target.replyId, isHidden: true }, data: { isHidden: false } });
+          if (unhidden.count === 1) released = target;
+          this.logger.info({ reportId, ...target, released: released !== null }, "Held forum content released by admin review");
+        }
+      }
+
+      // Update report status (a releasing dismissal claimed it above)
+      const updatedReport = releasing
+        ? await prisma.postReport.findUniqueOrThrow({ where: { id: reportId } })
+        : await prisma.postReport.update({ where: { id: reportId }, data: resolution });
 
       this.logger.info(
         { userId, forumId, reportId, action },
         "Report resolved",
       );
 
-      return updatedReport;
+      return { report: updatedReport, released };
     } catch (error) {
       this.logger.error({ err: error }, "Error resolving report");
       throw error;

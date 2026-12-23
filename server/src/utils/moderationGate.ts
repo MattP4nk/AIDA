@@ -58,9 +58,22 @@
  *                  is hidden like a re-check would hide it, and counted as
  *                  `moderationTriageMisses`. `suspicious` content takes the
  *                  three-way path above exactly as before.
+ *
+ * And a FIFTH, from a decision model's probabilities (aiService
+ * verdictFromProbabilities), between "safe" and "unsafe":
+ *
+ *   review      -> HOLD: hidden before anyone sees it, the author is told it is
+ *                  held, and it is filed for a human with `holdsContent`.
+ *                  Dismissing that report RELEASES it (un-hides and delivers);
+ *                  actioning it keeps it hidden. Only a holding report may
+ *                  un-hide anything.
+ *
+ * Callers branch on `withheld` (unsafe or review), never on the verdict
+ * string, so a new withholding verdict cannot slip past one of them.
  */
 import type { Logger } from "pino";
-import type { AIService } from "../services/aiService";
+import type { AIService, EscalateFn } from "../services/aiService";
+import { MODERATION_HELD_REASON } from "../services/aiService";
 import { AI_SERVICE } from "../di/tokens";
 import { triageForModeration, type ModerationSurface } from "./moderationTriage";
 
@@ -81,11 +94,13 @@ export async function moderateBeforePublish(
    * it is the backstop for every path where automated moderation could not
    * finish on content that is already out.
    */
-  escalate: (reason: string) => Promise<void>,
+  escalate: (reason: string, opts?: { holdsContent?: boolean }) => Promise<void>,
   /** Where the content is going; forum posts get the lower triage bar. */
   surface: ModerationSurface,
 ): Promise<{
-  verdict: "clean" | "safe" | "unsafe" | "unavailable";
+  verdict: "clean" | "safe" | "unsafe" | "review" | "unavailable";
+  /** Do NOT deliver, broadcast or credit it: unsafe, or held for review. */
+  withheld: boolean;
   /** MOD1: the background audit of a `clean` verdict, when this one was sampled. */
   audit?: Promise<void>;
 }> {
@@ -112,33 +127,34 @@ export async function moderateBeforePublish(
   } catch (err) {
     if (triage.verdict === "clean") {
       logger.error({ err }, "S7: moderation service could not be resolved — content passed triage, published");
-      return { verdict: "clean" };
+      return { verdict: "clean", withheld: false };
     }
     // No service means no re-check either — this used to return here with
     // nothing queued and nothing recorded: a silent, permanent fail-open.
     logger.error({ err }, "S7: moderation service could not be resolved — publishing, filed for review");
     await fileWithoutService("moderation service unavailable; published without any review");
-    return { verdict: "unavailable" };
+    return { verdict: "unavailable", withheld: false };
   }
 
   if (!aiService) {
-    if (triage.verdict === "clean") return { verdict: "clean" };
+    if (triage.verdict === "clean") return { verdict: "clean", withheld: false };
     await fileWithoutService("moderation service unavailable; published without any review");
-    return { verdict: "unavailable" };
+    return { verdict: "unavailable", withheld: false };
   }
   const ai = aiService;
   ai.noteModerationTriage(triage);
 
   if (triage.verdict === "clean") {
-    if (Math.random() >= ai.triageAuditRate) return { verdict: "clean" };
+    if (Math.random() >= ai.triageAuditRate) return { verdict: "clean", withheld: false };
     const audit = ai.auditTriagedContent(content, applyUnsafe, escalate).catch((err) => {
       logger.error({ err }, "MOD1: triage audit threw");
     });
-    return { verdict: "clean", audit };
+    return { verdict: "clean", withheld: false, audit };
   }
 
   // Through aiService.escalate: it never throws, and it COUNTS a failure.
-  const fileForReview = (reason: string): Promise<void> => ai.escalate(escalate, reason);
+  const fileForReview = (reason: string, opts?: { holdsContent?: boolean }): Promise<void> =>
+    ai.escalate(escalate as EscalateFn, reason, opts);
 
   const result = await aiService.moderateForDelivery(content);
 
@@ -168,7 +184,23 @@ export async function moderateBeforePublish(
       // isHidden=false is still listed to anyone who opens the forum.
       await fileForReview(`judged unsafe (${result.reason}) but hiding it failed`);
     }
-    return { verdict: "unsafe" };
+    return { verdict: "unsafe", withheld: true };
+  }
+
+  if (result.verdict === "review") {
+    // Same failure handling as unsafe: delivery is suppressed either way. A
+    // hold that did not persist is filed WITHOUT `holdsContent` — the row is
+    // not hidden, so there is nothing for a dismissal to release.
+    try {
+      await applyUnsafe(MODERATION_HELD_REASON);
+    } catch (err) {
+      logger.error({ err, reason: result.reason }, "S7: content held for review but could not be hidden — delivery still suppressed");
+      await fileForReview(`held for review (${result.reason}) but hiding it failed`);
+      return { verdict: "review", withheld: true };
+    }
+    logger.warn({ reason: result.reason }, "S7: content held for moderator review");
+    await fileForReview(`held for review: ${result.reason}`, { holdsContent: true });
+    return { verdict: "review", withheld: true };
   }
 
   if (result.verdict === "unavailable") {
@@ -179,19 +211,31 @@ export async function moderateBeforePublish(
     aiService.queueModerationRecheck(
       content,
       async (recheck) => {
-        if (recheck.verdict !== "unsafe") return;
+        if (recheck.verdict !== "unsafe" && recheck.verdict !== "review") return;
         // A failed hide THROWS: the queue catches it, logs it loudly, files it
         // through `onAbandoned` below ("judged unsafe … but hiding it
         // failed") and counts the filing if that fails too. Catching it here
         // filed it a second way and kept it from the counter.
-        await applyUnsafe(recheck.reason);
-        logger.warn({ reason: recheck.reason }, "S7: content hidden by background re-check");
+        if (recheck.verdict === "unsafe") {
+          await applyUnsafe(recheck.reason);
+          logger.warn({ reason: recheck.reason }, "S7: content hidden by background re-check");
+          return;
+        }
+        await applyUnsafe(MODERATION_HELD_REASON);
+        logger.warn({ reason: recheck.reason }, "S7: content held for review by background re-check");
+        await ai.escalate(escalate as EscalateFn, `held for review: ${recheck.reason}`, { holdsContent: true });
       },
       // The queue wraps this in aiService.escalate — let it throw.
-      (why) => escalate(why.startsWith("judged unsafe") ? why : `moderation could not complete (${why}); published without review`),
+      (why, opts) =>
+        escalate(
+          why.startsWith("judged unsafe") || why.startsWith("held for review")
+            ? why
+            : `moderation could not complete (${why}); published without review`,
+          opts,
+        ),
     );
-    return { verdict: "unavailable" };
+    return { verdict: "unavailable", withheld: false };
   }
 
-  return { verdict: "safe" };
+  return { verdict: "safe", withheld: false };
 }

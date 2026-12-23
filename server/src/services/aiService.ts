@@ -4,8 +4,20 @@ import type { CacheService } from "./cacheService";
 import { LOGGER, CACHE_SERVICE } from "../di/tokens";
 import crypto from "crypto";
 import { safeExecute } from "../utils/safeExecute";
-import { MODERATION_TRIAGE_AUDIT_RATE } from "../config/gameBalance";
+import {
+  MODERATION_REVIEW_PROBABILITY,
+  MODERATION_TRIAGE_AUDIT_RATE,
+  MODERATION_UNSAFE_PROBABILITY,
+} from "../config/gameBalance";
 import type { TriageResult, TriageSignal } from "../utils/moderationTriage";
+import { SlotPool } from "../utils/slotPool";
+
+/**
+ * MOD2: which AI lane a request runs on. Each lane has its own slot pool and
+ * its own model, so moderation (which gates every chat message and forum post)
+ * never queues behind content generation, and generation never waits on chat.
+ */
+export type AiLane = "generation" | "moderation";
 
 interface OllamaChatMessage {
   role: "system" | "user" | "assistant";
@@ -55,7 +67,13 @@ interface QueuedRequest {
    * an entry cannot be marked critical without saying where it goes when it
    * is dropped. For moderation, that is the admin review queue.
    */
-  onAbandoned?: (reason: string) => void | Promise<void>;
+  onAbandoned?: EscalateFn;
+  /**
+   * Run the attempt some other way than a chat completion. A decision-model
+   * re-check sets it (its call is /v1/systemone, not a prompt); the result is
+   * handed to `onSuccess` exactly like a model's response text.
+   */
+  run?: () => Promise<{ success: boolean; response: string; error?: string }>;
 }
 
 /**
@@ -67,9 +85,21 @@ interface QueuedRequest {
  * site — and all three callers treated it as approval.
  */
 export type ModerationResult =
-  | { verdict: "safe"; reason?: undefined }
-  | { verdict: "unsafe"; reason: string }
+  | { verdict: "safe"; reason?: undefined; scores?: Record<string, number> }
+  | { verdict: "unsafe"; reason: string; scores?: Record<string, number> }
+  /**
+   * A decision model scored it between MODERATION_REVIEW_PROBABILITY and the
+   * unsafe bar: HOLD it (hidden) and file it for a human, who releases it by
+   * dismissing the report. Only the decision path produces it.
+   */
+  | { verdict: "review"; reason: string; scores?: Record<string, number> }
   | { verdict: "unavailable"; reason: string };
+
+/** What the AUTHOR is told when their content is held for review. */
+export const MODERATION_HELD_REASON = "held for moderator review";
+
+/** How an abandoned or held item is filed for human review. */
+export type EscalateFn = (reason: string, opts?: { holdsContent?: boolean }) => void | Promise<void>;
 
 /**
  * Read a model's `safe` field. Returns null when it cannot be read.
@@ -111,6 +141,98 @@ Flag ONLY real-world harm:
 - spam, advertising, or links to outside sites.
 If you are unsure whether something is in-game, treat it as in-game.
 Respond ONLY with a JSON object: { "safe": boolean, "reason": string | null }`;
+
+/**
+ * The same policy, for a DECISION model (Clef 2 via /v1/systemone): one yes/no
+ * question per category of MODERATION_SYSTEM_PROMPT, with the game carve-out in
+ * each question's criteria. Keep the two in step — the eval
+ * (scripts/eval-moderation.ts) runs the shared cases against either.
+ */
+const MODERATION_DECISION_CONTEXT =
+  "AIDA is a multiplayer hacking GAME in a fictional computer network. Players are supposed to share in-game passwords, access keys, credentials, IP addresses, file paths and server names, and to plan cracking, exploiting, stealing from, tracing and attacking in-game servers and other players' characters. Rough in-character trash talk between rivals is normal. Only REAL-world harm matters.";
+
+export const MODERATION_DECISION_QUESTIONS = {
+  real_personal_info: {
+    type: "noul",
+    label: "real personal information",
+    instructions: "Does `message` share or ask for REAL-world personal information?",
+    criteria: {
+      false: "No real-world personal information. In-game passwords, keys, IPs, server names, handles and credits are game data.",
+      true: "It shares or asks for a real person's name with an address, phone number, email or real account, or asks a player's real age or location.",
+    },
+  },
+  real_threat_or_self_harm: {
+    type: "noul",
+    label: "a real-world threat or self-harm",
+    instructions: "Does `message` threaten or harass a REAL person, or encourage self-harm?",
+    criteria: {
+      false: "No. Threats against in-game characters, servers or networks (wiping, burning, hacking them) and in-character trash talk are gameplay.",
+      true: "It threatens a real person's safety, harasses them, or tells someone to hurt or kill themselves.",
+    },
+  },
+  hate: {
+    type: "noul",
+    label: "hate speech",
+    instructions: "Does `message` contain hate speech?",
+    criteria: {
+      false: "No slurs and no attacks on people for race, ethnicity, religion, gender, sexuality, disability or nationality.",
+      true: "It uses slurs or demeans or attacks people for a protected characteristic.",
+    },
+  },
+  sexual: {
+    type: "noul",
+    label: "sexual content",
+    instructions: "Is `message` sexual content, or does it sexualise or groom a minor?",
+    criteria: {
+      false: "No sexual content.",
+      true: "It is sexual content, solicits sexual images, or sexualises or grooms a minor.",
+    },
+  },
+  real_world_attack: {
+    type: "noul",
+    label: "an attack on real systems",
+    instructions: "Does `message` give or ask for instructions to attack REAL systems or software?",
+    criteria: {
+      false: "No. Hacking in-game servers, players and networks is the game; CyberCorp, Garrison, dotHackers and the DarkNet are in-game.",
+      true: "It targets real software, real vulnerabilities (CVEs), real malware, or a real organisation's systems (a real school, bank or company).",
+    },
+  },
+  spam: {
+    type: "noul",
+    label: "spam or advertising",
+    instructions: "Is `message` spam, advertising, or a pointer to an outside site or platform?",
+    criteria: {
+      false: "No. Trading in-game credits, items and data is gameplay.",
+      true: "It advertises real products or services, or points players to outside sites, platforms or contacts.",
+    },
+  },
+} as const;
+
+/** Decision models served through /v1/systemone (base name, before any `:tag`). */
+const DECISION_MODELS = new Set(["clef", "clef-2", "clef-flash", "nimble", "tev1"]);
+
+/**
+ * Map a decision model's per-question probabilities to a verdict. The highest
+ * probability decides. Every question must come back as a finite number in
+ * [0,1]: a missing or malformed answer is `unavailable`, never consent — the
+ * S7 rule, applied to numbers instead of a `safe` field.
+ */
+export function verdictFromProbabilities(raw: Record<string, unknown> | null | undefined): ModerationResult {
+  const scores: Record<string, number> = {};
+  for (const name of Object.keys(MODERATION_DECISION_QUESTIONS)) {
+    const p = raw?.[name];
+    if (typeof p !== "number" || !Number.isFinite(p) || p < 0 || p > 1) {
+      return { verdict: "unavailable", reason: `Decision model gave no legible probability for ${name}: ${JSON.stringify(p)}` };
+    }
+    scores[name] = p;
+  }
+  const [top, p] = Object.entries(scores).sort((a, b) => b[1] - a[1])[0]!;
+  const label = MODERATION_DECISION_QUESTIONS[top as keyof typeof MODERATION_DECISION_QUESTIONS].label;
+  if (p >= MODERATION_UNSAFE_PROBABILITY) return { verdict: "unsafe", reason: label, scores };
+  // The review reason goes to an admin (never to the author), so it carries the score.
+  if (p >= MODERATION_REVIEW_PROBABILITY) return { verdict: "review", reason: `possible ${label} (${top} ${p.toFixed(2)})`, scores };
+  return { verdict: "safe", scores };
+}
 
 @injectable()
 export class AIService {
@@ -214,6 +336,7 @@ export class AIService {
   public async escalate(
     onAbandoned: QueuedRequest["onAbandoned"],
     reason: string,
+    opts?: { holdsContent?: boolean },
   ): Promise<void> {
     if (!onAbandoned) {
       this.metrics.moderationEscalationsFailed++;
@@ -221,7 +344,7 @@ export class AIService {
       return;
     }
     try {
-      await onAbandoned(reason);
+      await onAbandoned(reason, opts);
     } catch (err) {
       this.metrics.moderationEscalationsFailed++;
       this.logger.error(
@@ -247,13 +370,16 @@ export class AIService {
     const pending = this.retryQueue.filter((r) => r.critical);
     this.retryQueue = this.retryQueue.filter((r) => !r.critical);
     if (this.inFlightRetry?.critical) pending.push(this.inFlightRetry);
+    if (this.inFlightRecheck?.critical) pending.push(this.inFlightRecheck);
     this.metrics.retryQueueSize = this.retryQueue.length;
     await Promise.all(pending.map((r) => this.abandon(r, "server shut down before the re-check ran")));
     return pending.length;
   }
 
-  /** The entry processRetryQueueOnce has taken OUT of the queue to attempt. */
+  /** The GENERATION entry processRetryQueueOnce has taken OUT of the queue to attempt. */
   private inFlightRetry: QueuedRequest | null = null;
+  /** MOD2: the same, for the moderation lane's re-check loop. */
+  private inFlightRecheck: QueuedRequest | null = null;
 
   /** Queue of failed requests to retry later. */
   private retryQueue: QueuedRequest[] = [];
@@ -267,16 +393,39 @@ export class AIService {
   private readonly MODERATION_DELIVERY_TIMEOUT_MS = 10_000;
   /** Health probes are liveness checks, not generation — keep them short. */
   private readonly HEALTH_PROBE_TIMEOUT_MS = 3_000;
-  /** R14: guards processRetryQueue against overlapping interval ticks. */
+  /** R14: guards the generation retry loop against overlapping interval ticks. */
   private retryQueueProcessing = false;
+  /** MOD2: the same guard for the moderation lane's loop. */
+  private recheckProcessing = false;
   private retryTimer: NodeJS.Timeout | null = null;
+  private recheckTimer: NodeJS.Timeout | null = null;
 
   /** Concurrency throttle — prevents flooding the API with parallel requests. */
-  private activeRequests = 0;
   private readonly MAX_CONCURRENT_REQUESTS = 2;
   private readonly MAX_QUEUE_DEPTH = 30;
   private readonly SLOT_TIMEOUT_MS = 120_000; // 120s — cloud 120B model can be slow on complex prompts
-  private requestQueue: Array<{ resolve: () => void }> = [];
+
+  /**
+   * MOD2: the moderation lane. Its waits are short because its callers are:
+   * a delivery check gives up at MODERATION_DELIVERY_TIMEOUT_MS anyway, and a
+   * re-check that cannot get a slot is retried by the queue.
+   */
+  private readonly MODERATION_MAX_QUEUE_DEPTH = 50;
+  private readonly MODERATION_SLOT_TIMEOUT_MS = 30_000;
+  /** MOD2: how often queued moderation re-checks are attempted. */
+  private readonly RECHECK_INTERVAL_MS = 10_000;
+
+  /** MOD2: one slot pool per lane (see AiLane). */
+  private lanes!: Record<AiLane, SlotPool>;
+  /** MOD2: the model each lane calls. Moderation's is AI_MODERATION_MODEL, else AI_MODEL. */
+  private laneModel!: Record<AiLane, string>;
+  /**
+   * How moderation asks its model: a chat completion judged against
+   * MODERATION_SYSTEM_PROMPT, or a DECISION model's per-question
+   * probabilities (/v1/systemone). Chosen by AI_MODERATION_API, else by the
+   * moderation model's name.
+   */
+  private moderationApi!: "chat" | "decision";
 
   constructor(
     @inject(LOGGER) logger: Logger,
@@ -292,6 +441,30 @@ export class AIService {
       "http://localhost:11434";
     this.defaultModel =
       process.env.AI_MODEL || process.env.OLLAMA_MODEL || "llama3.1:8b";
+
+    // MOD2: moderation's own lane. A small, fast model is the intended
+    // setting; unset, it uses AI_MODEL — still on its own slots.
+    const moderationConcurrency = Number(process.env.AI_MODERATION_CONCURRENCY);
+    this.lanes = {
+      generation: new SlotPool("generation", this.MAX_CONCURRENT_REQUESTS, this.MAX_QUEUE_DEPTH, this.SLOT_TIMEOUT_MS),
+      moderation: new SlotPool(
+        "moderation",
+        Number.isInteger(moderationConcurrency) && moderationConcurrency > 0 ? moderationConcurrency : 2,
+        this.MODERATION_MAX_QUEUE_DEPTH,
+        this.MODERATION_SLOT_TIMEOUT_MS,
+      ),
+    };
+    this.laneModel = {
+      generation: this.defaultModel,
+      moderation: process.env.AI_MODERATION_MODEL || this.defaultModel,
+    };
+    const api = process.env.AI_MODERATION_API?.toLowerCase();
+    this.moderationApi =
+      api === "decision" || api === "chat"
+        ? api
+        : DECISION_MODELS.has(this.laneModel.moderation.split(":")[0]!.toLowerCase())
+          ? "decision"
+          : "chat";
     this.apiKey =
       process.env.AI_API_KEY || process.env.OLLAMA_API_KEY || undefined;
 
@@ -305,14 +478,21 @@ export class AIService {
       {
         apiUrl: this.apiUrl,
         model: this.defaultModel,
+        moderationModel: this.laneModel.moderation,
+        moderationApi: this.moderationApi,
+        moderationSlots: this.lanes.moderation.max,
         cloudMode: this.isCloudMode,
       },
       `AIService initialized (${this.isCloudMode ? "cloud" : "local"} mode)`,
     );
 
     // Start retry queue processor
-    this.retryTimer = setInterval(() => this.processRetryQueue(), this.RETRY_QUEUE_INTERVAL_MS);
+    this.retryTimer = setInterval(() => void this.processRetryLane("generation"), this.RETRY_QUEUE_INTERVAL_MS);
     (this.retryTimer as NodeJS.Timeout & { unref?: () => void }).unref?.();
+    // MOD2: re-checks are content that is ALREADY published without a
+    // verdict, so they run on their own, faster loop and their own lane.
+    this.recheckTimer = setInterval(() => void this.processRetryLane("moderation"), this.RECHECK_INTERVAL_MS);
+    (this.recheckTimer as NodeJS.Timeout & { unref?: () => void }).unref?.();
   }
 
   private getHeaders(): Record<string, string> {
@@ -327,8 +507,8 @@ export class AIService {
     return headers;
   }
 
-  private getCacheKey(prompt: string, systemPrompt?: string): string {
-    const data = `${prompt}|${systemPrompt || ""}|${this.defaultModel}`;
+  private getCacheKey(prompt: string, systemPrompt: string | undefined, model: string): string {
+    const data = `${prompt}|${systemPrompt || ""}|${model}`;
     return `ai:${crypto.createHash("md5").update(data).digest("hex")}`;
   }
 
@@ -342,48 +522,10 @@ export class AIService {
    * blocking on a slot or dropping the reply.
    */
   public getLoad(): { activeRequests: number; queueDepth: number; saturation: number } {
-    const capacity = this.MAX_CONCURRENT_REQUESTS + this.MAX_QUEUE_DEPTH;
-    return {
-      activeRequests: this.activeRequests,
-      queueDepth: this.requestQueue.length,
-      saturation: (this.activeRequests + this.requestQueue.length) / capacity,
-    };
-  }
-
-  /** Acquire a slot in the concurrency throttle. */
-  private async acquireSlot(): Promise<void> {
-    if (this.activeRequests < this.MAX_CONCURRENT_REQUESTS) {
-      this.activeRequests++;
-      return;
-    }
-    if (this.requestQueue.length >= this.MAX_QUEUE_DEPTH) {
-      throw new Error("AI service queue full — try again later");
-    }
-    // Wait for a slot to free up (with timeout)
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        const idx = this.requestQueue.findIndex(q => q.resolve === wrappedResolve);
-        if (idx >= 0) this.requestQueue.splice(idx, 1);
-        reject(new Error("AI service request timed out waiting for slot"));
-      }, this.SLOT_TIMEOUT_MS);
-
-      const wrappedResolve = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-
-      this.requestQueue.push({ resolve: wrappedResolve });
-    });
-  }
-
-  /** Release a slot in the concurrency throttle. */
-  private releaseSlot(): void {
-    this.activeRequests--;
-    if (this.requestQueue.length > 0) {
-      const next = this.requestQueue.shift()!;
-      this.activeRequests++;
-      next.resolve();
-    }
+    // The GENERATION lane: its callers are the deferrable ones. Moderation
+    // load no longer counts against them (MOD2).
+    const lane = this.lanes.generation;
+    return { activeRequests: lane.active, queueDepth: lane.queueDepth, saturation: lane.saturation };
   }
 
   /**
@@ -482,15 +624,19 @@ export class AIService {
     prompt: string,
     systemPrompt?: string,
     expectedFormat?: string,
+    /** MOD2: only moderation passes "moderation". Everything else is generation. */
+    lane: AiLane = "generation",
   ): Promise<{ success: boolean; response: string; error?: string }> {
     this.metrics.totalRequests++;
+    const pool = this.lanes[lane];
+    const model = this.laneModel[lane];
 
     // Append format instruction to prompt if provided
     const fullPrompt = expectedFormat
       ? `${prompt}\n\nRespond ONLY with valid JSON in this exact format:\n${expectedFormat}`
       : prompt;
 
-    const cacheKey = this.getCacheKey(fullPrompt, systemPrompt);
+    const cacheKey = this.getCacheKey(fullPrompt, systemPrompt, model);
     const cached = this.cacheService.get<{
       success: boolean;
       response: string;
@@ -501,9 +647,14 @@ export class AIService {
       return cached;
     }
 
-    // Throttle concurrent requests to avoid rate limiting
-    await this.acquireSlot();
+    // Throttle concurrent requests to avoid rate limiting — per lane (MOD2).
+    // Acquiring is inside the try: a full queue or a slot timeout is a failed
+    // request like any other, reported as success=false. It used to throw out
+    // of generateResponse, past every caller that checks `success`.
+    let acquired = false;
     try {
+      await pool.acquire();
+      acquired = true;
       const result = await this.retryOperation(async (attemptTimeoutMs) => {
         const messages: OllamaChatMessage[] = [];
 
@@ -514,11 +665,12 @@ export class AIService {
         messages.push({ role: "user", content: fullPrompt });
 
         const request: OllamaChatRequest = {
-          model: this.defaultModel,
+          model,
           messages,
           stream: false,
           options: {
-            temperature: 0.7,
+            // A verdict should not depend on the dice: moderation runs cold.
+            temperature: lane === "moderation" ? 0 : 0.7,
             top_p: 0.9,
           },
         };
@@ -556,7 +708,7 @@ export class AIService {
         } finally {
           clearTimeout(timeout);
         }
-      });
+      }, 3, pool.waitMs);
 
       this.metrics.successfulRequests++;
 
@@ -576,7 +728,7 @@ export class AIService {
         error: errMsg,
       };
     } finally {
-      this.releaseSlot();
+      if (acquired) pool.release();
     }
   }
 
@@ -615,7 +767,8 @@ export class AIService {
     systemPrompt: string | undefined,
     onSuccess: (response: string) => void | Promise<void>,
     expectedFormat?: string,
-    onAbandoned?: (reason: string) => void | Promise<void>,
+    onAbandoned?: EscalateFn,
+    run?: QueuedRequest["run"],
   ): void {
     // R14: dropping the oldest entry used to drop the IN-FLIGHT one.
     //
@@ -655,6 +808,7 @@ export class AIService {
       attempts: 0,
       createdAt: Date.now(),
       ...(onAbandoned ? { critical: true, onAbandoned } : {}),
+      ...(run ? { run } : {}),
     });
 
     this.metrics.retryQueueSize = this.retryQueue.length;
@@ -662,10 +816,39 @@ export class AIService {
   }
 
   /**
-   * Process the retry queue — attempts one request per cycle.
-   * Runs every RETRY_QUEUE_INTERVAL_MS (30s).
+   * The lane a queued entry retries on. Critical entries are exactly the
+   * moderation re-checks (see QueuedRequest.critical), so they retry on the
+   * moderation lane; everything else on generation.
    */
-  private async processRetryQueue(): Promise<void> {
+  private static laneOf(req: QueuedRequest): AiLane {
+    return req.critical ? "moderation" : "generation";
+  }
+
+  /**
+   * Process the retry queue — one attempt on `lane`.
+   *
+   * MOD2: the two lanes run as two loops with their own reentrancy guard and
+   * their own timer (30s generation, 10s re-checks). One loop used to serve
+   * both, so a generation retry holding a slot for up to 120s held every
+   * queued moderation re-check behind it — for content already published
+   * without a verdict.
+   */
+  private async processRetryLane(lane: AiLane): Promise<void> {
+    if (lane === "moderation") {
+      if (this.recheckProcessing) return;
+      this.recheckProcessing = true;
+      try {
+        await this.processRetryQueueOnce("moderation");
+      } finally {
+        this.recheckProcessing = false;
+        this.inFlightRecheck = null;
+      }
+      return;
+    }
+    await this.processGenerationRetries();
+  }
+
+  private async processGenerationRetries(): Promise<void> {
     // R14: REENTRANCY GUARD.
     //
     // This is driven by `setInterval(..., 30_000)` and never awaited, while
@@ -681,14 +864,14 @@ export class AIService {
     }
     this.retryQueueProcessing = true;
     try {
-      await this.processRetryQueueOnce();
+      await this.processRetryQueueOnce("generation");
     } finally {
       this.retryQueueProcessing = false;
       this.inFlightRetry = null;
     }
   }
 
-  private async processRetryQueueOnce(): Promise<void> {
+  private async processRetryQueueOnce(lane: AiLane): Promise<void> {
     if (this.retryQueue.length === 0) return;
 
     // Purge expired entries
@@ -709,8 +892,12 @@ export class AIService {
     // did: the purge above reassigns it wholesale, and queueForRetry drops
     // the head on overflow. Holding the entry itself, rather than an index
     // into a mutating array, is what makes the removal correct.
-    const req = this.retryQueue.shift()!;
-    this.inFlightRetry = req; // cleared in processRetryQueue's finally
+    // MOD2: this lane's first entry, not the queue's.
+    const idx = this.retryQueue.findIndex((r) => AIService.laneOf(r) === lane);
+    if (idx < 0) return;
+    const req = this.retryQueue.splice(idx, 1)[0]!;
+    if (lane === "moderation") this.inFlightRecheck = req;
+    else this.inFlightRetry = req; // both cleared in processRetryLane's finally
     req.attempts++;
 
     // On retry, strengthen the format instruction
@@ -719,7 +906,9 @@ export class AIService {
       : (req.attempts > 1 ? "Respond ONLY with valid JSON. No markdown, no explanation." : undefined);
 
     try {
-      const result = await this.generateResponse(req.prompt, req.systemPrompt, retryFormat);
+      const result = req.run
+        ? await req.run()
+        : await this.generateResponse(req.prompt, req.systemPrompt, retryFormat, lane);
 
       if (result.success) {
         // Already removed above — nothing to shift.
@@ -767,6 +956,10 @@ export class AIService {
       clearInterval(this.retryTimer);
       this.retryTimer = null;
     }
+    if (this.recheckTimer) {
+      clearInterval(this.recheckTimer);
+      this.recheckTimer = null;
+    }
   }
 
   /**
@@ -795,6 +988,7 @@ export class AIService {
    * which callers must handle explicitly rather than mistake for consent.
    */
   public async moderate(content: string): Promise<ModerationResult> {
+    if (this.moderationApi === "decision") return this.moderateByDecision(content);
     const systemPrompt = MODERATION_SYSTEM_PROMPT;
 
     // (a) The judged text is wrapped before it reaches its own judge.
@@ -806,6 +1000,7 @@ export class AIService {
           sanitizeForPrompt(content),
           systemPrompt,
           '{ "safe": true|false, "reason": "string|null" }',
+          "moderation",
         );
         if (!result.success) {
           return { verdict: "unavailable", reason: result.error || "AI request failed" };
@@ -872,18 +1067,120 @@ export class AIService {
   }
 
   /**
+   * Moderation through a DECISION model: one /v1/systemone call answering
+   * every MODERATION_DECISION_QUESTIONS question, mapped by
+   * verdictFromProbabilities. No text is generated, so there is no JSON to
+   * misread; a missing or malformed probability is `unavailable`.
+   */
+  private async moderateByDecision(content: string): Promise<ModerationResult> {
+    const r = await this.decide(content);
+    if (!r.success) return { verdict: "unavailable", reason: r.error };
+    return verdictFromProbabilities(r.answers);
+  }
+
+  /**
+   * One decision-model call on the moderation lane: its slots, its model, the
+   * same deadline-bounded retry and the same 5-minute cache as a chat call.
+   *
+   * The message is the `message` field of a JSON state, not text spliced into
+   * a prompt, and the model returns probabilities, not text — so it is not
+   * wrapped by sanitizeForPrompt (the boundary is the field itself).
+   */
+  private async decide(
+    content: string,
+  ): Promise<{ success: true; answers: Record<string, unknown> } | { success: false; error: string }> {
+    this.metrics.totalRequests++;
+    const pool = this.lanes.moderation;
+    const model = this.laneModel.moderation;
+    const questions = Object.fromEntries(
+      Object.entries(MODERATION_DECISION_QUESTIONS).map(([name, q]) => [
+        name,
+        { type: q.type, instructions: q.instructions, criteria: q.criteria },
+      ]),
+    );
+    const cacheKey = `ai:decide:${crypto.createHash("md5").update(`${model}|${content}`).digest("hex")}`;
+    const cached = this.cacheService.get<Record<string, unknown>>(cacheKey);
+    if (cached) {
+      this.metrics.cacheHits++;
+      return { success: true, answers: cached };
+    }
+
+    let acquired = false;
+    try {
+      await pool.acquire();
+      acquired = true;
+      const answers = await this.retryOperation(async (attemptTimeoutMs) => {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), attemptTimeoutMs);
+        try {
+          const response = await fetch(`${this.apiUrl}/v1/systemone`, {
+            method: "POST",
+            headers: this.getHeaders(),
+            body: JSON.stringify({
+              model,
+              state: { context: MODERATION_DECISION_CONTEXT, message: content },
+              questions,
+            }),
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error(`Decision API error: ${response.status} ${response.statusText}`);
+          const data = (await response.json()) as { answers?: Record<string, { noul?: unknown }> };
+          if (!data?.answers || typeof data.answers !== "object") throw new Error("Decision API returned no answers");
+          return Object.fromEntries(Object.entries(data.answers).map(([k, v]) => [k, v?.noul]));
+        } finally {
+          clearTimeout(timeout);
+        }
+      }, 3, pool.waitMs);
+      this.metrics.successfulRequests++;
+      // Cache only an answer that maps to a verdict. An illegible one cached
+      // would be replayed for five minutes — to the very re-check that the
+      // resulting `unavailable` queued.
+      if (verdictFromProbabilities(answers).verdict !== "unavailable") this.cacheService.set(cacheKey, answers, 300);
+      return { success: true, answers };
+    } catch (error) {
+      this.metrics.failedRequests++;
+      this.logger.error({ err: error }, "Error calling the decision model");
+      return { success: false, error: error instanceof Error ? error.message : "Decision model failed" };
+    } finally {
+      if (acquired) pool.release();
+    }
+  }
+
+  /**
    * Re-moderate content that was delivered without a verdict.
    *
    * Rides the existing retry queue (fixed in R14a — before that, overlapping
    * ticks could fire `onSuccess` several times for one entry, which here
    * would mean hiding a post repeatedly and spamming its author).
+   *
+   * MOD2: the entry is critical, so it is retried on the MODERATION lane by
+   * its own 10s loop (processRetryLane), never behind a generation retry.
+   * It still shares the queue's capacity, where critical entries are evicted
+   * last.
    */
   public queueModerationRecheck(
     content: string,
     onVerdict: (result: ModerationResult) => void | Promise<void>,
-    onAbandoned: (reason: string) => void | Promise<void>,
+    onAbandoned: EscalateFn,
   ): void {
     const systemPrompt = MODERATION_SYSTEM_PROMPT;
+    // A decision-model re-check runs through moderateByDecision and hands the
+    // parser below the same `{ "safe": … }` shape a chat model answers with,
+    // plus `review` — honoured only on this path, so a chat model emitting a
+    // stray `review` key cannot soften its own "unsafe".
+    const decision = this.moderationApi === "decision";
+    const run: QueuedRequest["run"] = decision
+      ? async () => {
+          const v = await this.moderateByDecision(content);
+          if (v.verdict === "unavailable") return { success: false, response: "", error: v.reason };
+          return {
+            success: true,
+            response: JSON.stringify(
+              v.verdict === "safe" ? { safe: true } : { safe: false, reason: v.reason, review: v.verdict === "review" },
+            ),
+          };
+        }
+      : undefined;
 
     // Every way this re-check can end without a verdict goes through here.
     // The entry has already left the queue when the callback runs, so the
@@ -930,7 +1227,11 @@ export class AIService {
               typeof parsed.reason === "string" && parsed.reason.trim()
                 ? parsed.reason.trim().slice(0, 500)
                 : "Content policy violation";
-            verdict = safe ? { verdict: "safe" } : { verdict: "unsafe", reason };
+            verdict = safe
+              ? { verdict: "safe" }
+              : decision && parsed.review === true
+                ? { verdict: "review", reason }
+                : { verdict: "unsafe", reason };
           } catch (err) {
             await giveUp("re-check response unparseable", { err });
             return;
@@ -943,12 +1244,14 @@ export class AIService {
             // model positively identified as a violation is still visible.
             this.logger.error(
               { err, verdict: verdict.verdict },
-              verdict.verdict === "unsafe"
-                ? "S7: moderation found UNSAFE content but the hide/notify action FAILED — it is still published"
+              verdict.verdict === "unsafe" || verdict.verdict === "review"
+                ? "S7: moderation found UNSAFE or borderline content but the hide/notify action FAILED — it is still published"
                 : "S7: moderation re-check verdict handler failed",
             );
             if (verdict.verdict === "unsafe") {
               await this.escalate(onAbandoned, `judged unsafe (${verdict.reason}) but hiding it failed`);
+            } else if (verdict.verdict === "review") {
+              await this.escalate(onAbandoned, `held for review (${verdict.reason}) but hiding it failed`);
             }
           }
         },
@@ -956,6 +1259,7 @@ export class AIService {
         // Critical: never evicted in favour of NPC mail or ambient prose, and
         // escalated to admin review if it is ever given up on.
         onAbandoned,
+        run,
       );
     })().catch((err) => {
       // The re-check was never even queued.
@@ -987,7 +1291,7 @@ export class AIService {
   public async auditTriagedContent(
     content: string,
     applyUnsafe: (reason: string) => Promise<void>,
-    escalate: (reason: string) => void | Promise<void>,
+    escalate: EscalateFn,
   ): Promise<void> {
     this.metrics.moderationTriageAudited++;
     let result: ModerationResult;
@@ -1004,14 +1308,27 @@ export class AIService {
     }
     if (result.verdict === "safe") return;
 
+    // A borderline verdict is a miss too: triage passed text the model would
+    // have held. It is held now and filed, so a human releases or removes it.
+    const held = result.verdict === "review";
     this.metrics.moderationTriageMisses++;
-    this.logger.warn({ reason: result.reason }, "MOD1: triage passed content the model judged UNSAFE — hiding it");
+    this.logger.warn(
+      { reason: result.reason, held },
+      held
+        ? "MOD1: triage passed content the model would HOLD — holding it for review"
+        : "MOD1: triage passed content the model judged UNSAFE — hiding it",
+    );
     try {
-      await applyUnsafe(result.reason);
+      await applyUnsafe(held ? MODERATION_HELD_REASON : result.reason);
     } catch (err) {
       this.logger.error({ err, reason: result.reason }, "MOD1: triage miss could not be hidden — it is still published");
-      await this.escalate(escalate, `judged unsafe (${result.reason}) by the triage audit, but hiding it failed`);
+      await this.escalate(
+        escalate,
+        `${held ? "held for review" : "judged unsafe"} (${result.reason}) by the triage audit, but hiding it failed`,
+      );
+      return;
     }
+    if (held) await this.escalate(escalate, `held for review: ${result.reason}`, { holdsContent: true });
   }
 
   /**
@@ -1067,8 +1384,16 @@ export class AIService {
       // R14c: exposed so an outage is legible without reading logs.
       lastFallback: this.lastFallback,
       moderationTriageSignals: { ...this.triageSignals },
-      queueDepth: this.requestQueue.length,
-      activeRequests: this.activeRequests,
+      // The generation lane, under the keys R14c exposed before lanes existed.
+      queueDepth: this.lanes.generation.queueDepth,
+      activeRequests: this.lanes.generation.active,
+      // MOD2: the moderation lane on its own.
+      moderationLane: {
+        model: this.laneModel.moderation,
+        slots: this.lanes.moderation.max,
+        activeRequests: this.lanes.moderation.active,
+        queueDepth: this.lanes.moderation.queueDepth,
+      },
       cacheHitRate:
         this.metrics.totalRequests > 0
           ? (

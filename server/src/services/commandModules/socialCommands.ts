@@ -968,6 +968,25 @@ export class SocialCommandsModule implements CommandModule {
       // With forumId: shows reports for that forum (forum admin or system admin)
       if (subCommand === "reports") {
         const forumId = command.args[1];
+        const reportId = command.args[2];
+
+        // forum reports <forumId> <reportId> - one report in full, content included
+        if (forumId && reportId) {
+          const r = await forumService.moderation.getReportDetail(userId, forumId, reportId);
+          const target = r.post ?? r.reply;
+          const lines = [
+            `FORUM REPORT ${r.id}`,
+            `  Status:   ${r.status}${r.holdsContent ? "  (HOLD — dismiss releases it, action removes it)" : ""}`,
+            `  Filed:    ${r.createdAt.toISOString()} by ${r.reporter.username}`,
+            `  Reason:   ${r.reason}`,
+            `  Author:   ${target?.authorHandle ?? "?"}   ${target ? (target.isHidden ? "hidden" : "visible") : "deleted"}`,
+            ...(r.post ? [`  Title:    ${r.post.title}`] : [`  (a reply)`]),
+            "  Content:",
+            ...(target?.content ?? "(deleted)").split("\n").map((l) => `    ${l}`),
+            `  Resolve:  forum resolve ${forumId} ${r.id} dismiss|action`,
+          ];
+          return { success: true, output: lines, timestamp: new Date() };
+        }
 
         if (!forumId) {
           // System-wide reports (system admin/moderator only)
@@ -979,7 +998,7 @@ export class SocialCommandsModule implements CommandModule {
 
           const items = result.reports.map(
             (report: any) =>
-              `[${report.id}] [${report.forum?.name || "unknown"}] ${report.reason} (by ${report.reporter?.username || "?"}) — ${report.post ? `post: ${report.post.title}` : `reply by ${report.reply?.authorHandle || "?"}`}`,
+              `[${report.id}] [${report.forum?.name || "unknown"}] ${report.holdsContent ? "HOLD " : ""}${report.reason} (by ${report.reporter?.username || "?"}) — ${report.post ? `post: ${report.post.title}` : `reply by ${report.reply?.authorHandle || "?"}`}`,
           );
 
           const output = list(
@@ -1003,10 +1022,10 @@ export class SocialCommandsModule implements CommandModule {
 
         const items = reports.map(
           (report: any) =>
-            `[${report.id}] ${report.reason} (by ${report.reporter?.username || "?"}) — ${report.post ? `post: ${report.post.title}` : `reply by ${report.reply?.authorHandle || "?"}`}`,
+            `[${report.id}] ${report.holdsContent ? "HOLD " : ""}${report.reason} (by ${report.reporter?.username || "?"}) — ${report.post ? `post: ${report.post.title}` : `reply by ${report.reply?.authorHandle || "?"}`}`,
         );
 
-        const output = list(`REPORTS (${reports.length} total)`, items, 60);
+        const output = [...list(`REPORTS (${reports.length} total)`, items, 60), `Read one in full: forum reports ${forumId} <reportId>`];
 
         return {
           success: true,
@@ -1029,7 +1048,7 @@ export class SocialCommandsModule implements CommandModule {
           return errorResult("Usage: forum resolve <forumId> <reportId> dismiss|action");
         }
 
-        await forumService.moderation.resolveReport(
+        const { released } = await forumService.resolveReport(
           userId,
           forumId,
           reportId,
@@ -1038,7 +1057,7 @@ export class SocialCommandsModule implements CommandModule {
 
         return {
           success: true,
-          output: `✓ Report resolved`,
+          output: released ? `✓ Report dismissed — held content released` : `✓ Report resolved`,
           timestamp: new Date(),
         };
       }
@@ -1262,6 +1281,10 @@ export class SocialCommandsModule implements CommandModule {
         {
           command: "forum reports [id]",
           description: "View reports (no id = all forums, system admin only)",
+        },
+        {
+          command: "forum reports <id> <reportId>",
+          description: "Read one report in full, content included",
         },
         {
           command: "forum resolve <id> <reportId> dismiss|action",

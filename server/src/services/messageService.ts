@@ -44,6 +44,7 @@ import { moderateBeforePublish } from "../utils/moderationGate";
 import { getSystemUserId } from "../utils/systemUser";
 import { activeMuteMessage } from "../utils/mute";
 import { resolveIdOrPrefix } from "../utils/idPrefix";
+import { decryptContent } from "../utils/contentCrypto";
 
 // ==================== TYPES ====================
 
@@ -292,16 +293,20 @@ export class MessageService {
             reason,
           });
         },
-        (reason) => this.fileModerationEscalation(message.id, reason),
+        (reason, opts) => this.fileModerationEscalation(message.id, reason, opts),
         "message",
       );
 
-      // Blocked content is never delivered or broadcast. The row stays (hidden)
-      // so moderation decisions remain auditable.
-      if (moderation.verdict === "unsafe") {
+      // Blocked or held content is never delivered or broadcast. The row stays
+      // (hidden) so moderation decisions remain auditable — and so a held
+      // message can be released when an admin dismisses its report.
+      if (moderation.withheld) {
         return {
           success: false,
-          message: "Message blocked by content policy",
+          message:
+            moderation.verdict === "review"
+              ? "Message held for moderator review"
+              : "Message blocked by content policy",
           data: { messageId: message.id, delivered: false, isEncrypted },
         };
       }
@@ -1483,10 +1488,14 @@ export class MessageService {
    * `admin reports mail` beside player reports. Bypasses reportMessage's
    * recipient check, which exists to stop players reporting others' mail.
    */
-  async fileModerationEscalation(messageId: string, reason: string): Promise<void> {
+  async fileModerationEscalation(
+    messageId: string,
+    reason: string,
+    opts?: { holdsContent?: boolean },
+  ): Promise<void> {
     const reporterId = await getSystemUserId();
     const report = await prisma.messageReport.create({
-      data: { reporterId, messageId, reason: `[auto-moderation] ${reason}` },
+      data: { reporterId, messageId, reason: `[auto-moderation] ${reason}`, holdsContent: opts?.holdsContent === true },
     });
     this.logger.warn({ messageId, reportId: report.id, reason }, "S7: message escalated to admin review");
   }
@@ -1514,6 +1523,64 @@ export class MessageService {
     return { reports, total, hasMore: skip + reports.length < total };
   }
 
+  /**
+   * One report in full, for the admin deciding it: who sent what to whom, and
+   * the message itself — decrypted with its stored key, and even if hidden.
+   * The listing showed a 16-character subject and no content at all, so a
+   * moderator could not read what they were judging (found 2026-12-23).
+   */
+  async getMessageReportDetail(reportId: string): Promise<
+    | { ok: false; reason: string }
+    | {
+        ok: true;
+        report: { id: string; status: string; reason: string; holdsContent: boolean; createdAt: Date; reporter: string };
+        message: { from: string; to: string; subject: string; content: string; sentAt: Date; isHidden: boolean; encrypted: boolean };
+      }
+  > {
+    const found = await resolveIdOrPrefix(
+      reportId,
+      (id) => prisma.messageReport.findUnique({ where: { id } }),
+      (prefix) => prisma.messageReport.findMany({ where: { id: { startsWith: prefix } }, take: 2 }),
+    );
+    if (!found.ok) {
+      return { ok: false, reason: found.reason === "ambiguous" ? "Ambiguous report id — use more characters" : "Report not found" };
+    }
+    const report = await prisma.messageReport.findUniqueOrThrow({
+      where: { id: found.row.id },
+      include: {
+        reporter: { select: { username: true } },
+        message: { include: { sender: { select: { username: true } }, recipient: { select: { username: true } } } },
+      },
+    });
+    const m = report.message;
+    let content = m.content;
+    if (m.isEncrypted) {
+      content = m.encryptionKey
+        ? await decryptContent(m.content, m.encryptionKey).catch(() => "[could not decrypt with the stored key]")
+        : "[encrypted, and no key is stored]";
+    }
+    return {
+      ok: true,
+      report: {
+        id: report.id,
+        status: report.status,
+        reason: report.reason,
+        holdsContent: report.holdsContent,
+        createdAt: report.createdAt,
+        reporter: report.reporter.username,
+      },
+      message: {
+        from: m.sender.username,
+        to: m.recipient.username,
+        subject: m.subject,
+        content,
+        sentAt: m.timestamp,
+        isHidden: m.isHidden,
+        encrypted: m.isEncrypted,
+      },
+    };
+  }
+
   /** Resolve a message report. action="action" hides the message. */
   async resolveMessageReport(
     adminId: string,
@@ -1536,16 +1603,66 @@ export class MessageService {
         data: { isHidden: true },
       });
     }
-    const updated = await prisma.messageReport.update({
-      where: { id: report.id },
-      data: {
-        status: action === "action" ? "actioned" : "dismissed",
-        resolvedAt: new Date(),
-        resolvedBy: adminId,
-      },
+    // Dismissing a HOLD clears the message: release it. Only a report that
+    // holds content may un-hide anything — dismissing an ordinary player
+    // report must not — and only ONCE: the claim is conditional on `pending`,
+    // so two admins dismissing together cannot deliver it twice.
+    const resolution = {
+      status: action === "action" ? "actioned" : "dismissed",
+      resolvedAt: new Date(),
+      resolvedBy: adminId,
+    };
+    const releasing = action === "dismiss" && report.holdsContent;
+    if (releasing) {
+      const claimed = await prisma.messageReport.updateMany({ where: { id: report.id, status: "pending" }, data: resolution });
+      if (claimed.count === 0) return { success: false, message: "This hold was already resolved" };
+    }
+    const released = releasing ? await this.releaseHeldMessage(report.messageId) : false;
+    const updated = releasing
+      ? await prisma.messageReport.findUniqueOrThrow({ where: { id: report.id } })
+      : await prisma.messageReport.update({ where: { id: report.id }, data: resolution });
+    this.logger.info({ adminId, reportId, action, released }, "Message report resolved");
+    const outcome =
+      action === "action" ? "actioned — message hidden" : released ? "dismissed — held message released" : "dismissed";
+    return { success: true, message: `Report ${outcome}`, report: updated };
+  }
+
+  /**
+   * Deliver a message moderation HELD, now that an admin has cleared it: the
+   * same delivery a normal send gets (realtime or queued, the new-mail notice
+   * for mail, mission credit). Refuses a message an admin has actioned under
+   * another report — a dismissal must not undo a removal.
+   */
+  private async releaseHeldMessage(messageId: string): Promise<boolean> {
+    const message = await prisma.message.findUnique({
+      where: { id: messageId },
+      include: { sender: { select: { username: true } } },
     });
-    this.logger.info({ adminId, reportId, action }, "Message report resolved");
-    return { success: true, message: `Report ${action === "action" ? "actioned — message hidden" : "dismissed"}`, report: updated };
+    if (!message || !message.isHidden) return false;
+    const actioned = await prisma.messageReport.count({ where: { messageId, status: "actioned" } });
+    if (actioned > 0) return false;
+
+    const unhidden = await prisma.message.updateMany({ where: { id: messageId, isHidden: true }, data: { isHidden: false } });
+    if (unhidden.count !== 1) return false;
+    const delivered = await this.deliverMessageRealtime(message.id, message.recipientId);
+    if (!delivered) this.queueMessage(message.recipientId, { messageId: message.id, timestamp: new Date() });
+    if (message.subject !== "") {
+      this.io.to(`user:${message.recipientId}`).emit("message:new_mail", {
+        id: message.id,
+        senderId: message.senderId,
+        senderUsername: message.sender.username,
+        subject: message.subject,
+        timestamp: message.timestamp,
+        isEncrypted: message.isEncrypted,
+        messageType: message.messageType as MessageType,
+        avatar: this.generateAvatarInfo(message.sender.username, "player"),
+      });
+    }
+    if (this.missionIntegration) {
+      await this.missionIntegration.onMessageSent(message.senderId, message.recipientId, message.id);
+    }
+    this.logger.info({ messageId }, "Held message released by admin review");
+    return true;
   }
 
   public stop(): void {

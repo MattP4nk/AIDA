@@ -405,6 +405,9 @@ model MessageReport {
   messageId  String    @map("message_id")
   reason     String
   status     String    @default("pending") // "pending" | "reviewed" | "dismissed" | "actioned"
+  /// Moderation HELD this message pending review (borderline verdict). Dismissing
+  /// the report releases it; only a held report may un-hide content.
+  holdsContent Boolean @default(false) @map("holds_content")
   createdAt  DateTime  @default(now()) @map("created_at")
   resolvedAt DateTime? @map("resolved_at")
   resolvedBy String?   @map("resolved_by")
@@ -637,6 +640,9 @@ model PostReport {
   forumId    String    @map("forum_id")
   reason     String
   status     String    @default("pending") // 'pending', 'reviewed', 'dismissed', 'actioned'
+  /// Moderation HELD this post/reply pending review (borderline verdict). Dismissing
+  /// the report releases it; only a held report may un-hide content.
+  holdsContent Boolean @default(false) @map("holds_content")
   createdAt  DateTime  @default(now()) @map("created_at")
   resolvedAt DateTime? @map("resolved_at")
   resolvedBy String?   @map("resolved_by")

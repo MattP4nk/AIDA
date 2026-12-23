@@ -133,6 +133,10 @@ async function main() {
   check("as a forum post it goes to the model", signals(between, "forum").includes("long"));
 
   // ── Gate and end-to-end: a stub model ─────────────────────────────────
+  // This harness fakes the CHAT moderation API (/api/chat). Pin it: with
+  // AI_MODERATION_MODEL set to a decision model in .env, moderation would
+  // otherwise call /v1/systemone and the fake would never be asked.
+  process.env.AI_MODERATION_API = "chat";
   const { setupContainer, getService } = await import("../src/di/container");
   const TOKENS = await import("../src/di/tokens");
   const { Server: SocketIOServer } = await import("socket.io");

@@ -596,7 +596,11 @@ export class AdminCommandsModule implements CommandModule {
     command: Command): Promise<CommandResult> {
     const reportType = command.args[1]?.toLowerCase();
     if (reportType !== "mail") {
-      return errorResult("Usage: admin reports mail [pending|actioned|dismissed]");
+      return errorResult("Usage: admin reports mail [pending|actioned|dismissed] | admin reports mail show <reportId>");
+    }
+
+    if (command.args[2]?.toLowerCase() === "show") {
+      return this.showMailReport(command.args[3]);
     }
 
     const status = command.args[2]?.toLowerCase() || "pending";
@@ -620,7 +624,8 @@ export class AdminCommandsModule implements CommandModule {
       const id = r.id.slice(0, 8);
       const reporter = (r.reporter?.username ?? "unknown").slice(0, 16);
       const subject = (r.message?.subject ?? "N/A").slice(0, 16);
-      const reason = (r.reason ?? "").slice(0, 20);
+      // A HOLD is the one report whose dismissal releases content: mark it.
+      const reason = `${r.holdsContent ? "HOLD " : ""}${(r.reason ?? "").replace("[auto-moderation] ", "[auto] ")}`.slice(0, 20);
       return `│ ${pad(id, 8)} │ ${pad(reporter, 16)} │ ${pad(subject, 16)} │ ${pad(reason, 20)} │`;
     });
 
@@ -633,7 +638,29 @@ export class AdminCommandsModule implements CommandModule {
       footer,
     ];
     if (result.hasMore) lines.push(`  ... and more. Showing first ${result.reports.length}.`);
+    lines.push("  Read one in full: admin reports mail show <id>");
 
+    return successResult(lines.join("\n"));
+  }
+
+  /** `admin reports mail show <id>` — the report and the message it is about. */
+  private async showMailReport(reportId: string | undefined): Promise<CommandResult> {
+    if (!reportId) return errorResult("Usage: admin reports mail show <reportId>");
+    const detail = await messages().getMessageReportDetail(reportId);
+    if (!detail.ok) return errorResult(detail.reason);
+    const { report: r, message: m } = detail;
+    const lines = [
+      `MESSAGE REPORT ${r.id}`,
+      `  Status:   ${r.status}${r.holdsContent ? "  (HOLD — dismiss releases the message, action removes it)" : ""}`,
+      `  Filed:    ${r.createdAt.toISOString()} by ${r.reporter}`,
+      `  Reason:   ${r.reason}`,
+      `  From:     ${m.from} -> ${m.to}`,
+      `  Sent:     ${m.sentAt.toISOString()}   ${m.isHidden ? "hidden" : "visible"}${m.encrypted ? ", encrypted (shown decrypted)" : ""}`,
+      `  Subject:  ${m.subject || "(chat — no subject)"}`,
+      "  Content:",
+      ...m.content.split("\n").map((l) => `    ${l}`),
+      `  Resolve:  admin resolve mail ${r.id.slice(0, 8)} dismiss|action`,
+    ];
     return successResult(lines.join("\n"));
   }
 

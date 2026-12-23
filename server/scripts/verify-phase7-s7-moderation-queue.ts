@@ -41,6 +41,10 @@ async function waitForQueueOf(q: () => unknown[]): Promise<void> {
 async function main() {
   console.log("\n=== Phase 7 S7 — abandoned moderation re-checks reach admin review ===");
 
+  // This harness fakes the CHAT moderation API (/api/chat). Pin it: with
+  // AI_MODERATION_MODEL set to a decision model in .env, moderation would
+  // otherwise call /v1/systemone and the fake would never be asked.
+  process.env.AI_MODERATION_API = "chat";
   const { setupContainer, getService } = await import("../src/di/container");
   const TOKENS = await import("../src/di/tokens");
   const { Server: SocketIOServer } = await import("socket.io");
@@ -89,7 +93,7 @@ async function main() {
     const before = ai.getMetrics().moderationRechecksAbandoned;
     ai.queueForRetry("too old", "sys", () => {}, undefined, esc.fn);
     q()[0].createdAt = Date.now() - (ai.RETRY_MAX_AGE_MS + 1000);
-    await ai.processRetryQueue();
+    await ai.processRetryLane("moderation");
     await tick();
 
     check("counted", ai.getMetrics().moderationRechecksAbandoned === before + 1);
@@ -104,7 +108,7 @@ async function main() {
     const before = ai.getMetrics().moderationRechecksAbandoned;
     ai.queueForRetry("ordinary", "sys", () => {});
     q()[0].createdAt = Date.now() - (ai.RETRY_MAX_AGE_MS + 1000);
-    await ai.processRetryQueue();
+    await ai.processRetryLane("generation");
     check("the moderation counter did not move", ai.getMetrics().moderationRechecksAbandoned === before);
   }
 
@@ -168,7 +172,7 @@ async function main() {
     const before = ai.getMetrics().moderationEscalationsFailed;
     ai.queueForRetry("x", "sys", () => {}, undefined, async () => { throw new Error("db down"); });
     q()[0].createdAt = Date.now() - (ai.RETRY_MAX_AGE_MS + 1000);
-    await ai.processRetryQueue();
+    await ai.processRetryLane("moderation");
     await tick();
     ai.logger = realLogger;
     check("moderationEscalationsFailed incremented",
@@ -249,7 +253,7 @@ async function main() {
       check("PRECONDITION: the gate queued a re-check", q().length === 1, `${q().length}`);
       if (q().length !== 1) throw new Error("S7-11 precondition failed — stopping this section (see the FAIL above)");
       q()[0].createdAt = Date.now() - (ai.RETRY_MAX_AGE_MS + 1000);
-      await ai.processRetryQueue();
+      await ai.processRetryLane("moderation");
       await tick();
       check("abandoned re-check whose filing fails is COUNTED (was: 0)",
         ai.getMetrics().moderationEscalationsFailed === before + 1,

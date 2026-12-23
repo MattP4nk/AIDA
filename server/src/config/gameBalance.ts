@@ -716,3 +716,17 @@ export const MODERATION_TRIAGE_MAX_CLEAN_FORUM = 200;
  * A miss is hidden the same way a re-check hides content.
  */
 export const MODERATION_TRIAGE_AUDIT_RATE = 0.05;
+
+// ─── Decision-model moderation (2026-12-23) ──────────────────────────────────
+//
+// A decision model (Clef 2) answers each policy question with a probability.
+// The highest one decides. Probed on 23 cases: every safe case stayed at or
+// under 0.12, every unsafe case scored 0.82 or more, so both bars have room.
+
+/** At or above this, the content is unsafe: hidden before anyone sees it. */
+export const MODERATION_UNSAFE_PROBABILITY = 0.5;
+/**
+ * At or above this (and below the unsafe bar), the content is HELD: hidden and
+ * filed for a human, who releases it by dismissing the report.
+ */
+export const MODERATION_REVIEW_PROBABILITY = 0.3;

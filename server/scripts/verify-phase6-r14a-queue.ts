@@ -71,9 +71,9 @@ async function main() {
     ai.queueForRetry("p3", undefined, () => { successCallbacks++; });
 
     // Fire three ticks the way setInterval would — without awaiting.
-    const t1 = ai.processRetryQueue();
-    const t2 = ai.processRetryQueue();
-    const t3 = ai.processRetryQueue();
+    const t1 = ai.processRetryLane("generation");
+    const t2 = ai.processRetryLane("generation");
+    const t3 = ai.processRetryLane("generation");
     await Promise.all([t1, t2, t3]);
 
     check(
@@ -111,7 +111,7 @@ async function main() {
     ai.queueForRetry("VICTIM", undefined, (r: string) => { delivered.push(r); });
 
     // Start processing; do NOT await — this is the in-flight window.
-    const inflight = ai.processRetryQueue();
+    const inflight = ai.processRetryLane("generation");
     await sleep(50); // let it take the request and begin awaiting
 
     check(
@@ -151,7 +151,7 @@ async function main() {
     ai.generateResponse = async () => ({ success: false, response: "", error: "nope" });
 
     ai.queueForRetry("retry-me", undefined, () => {});
-    await ai.processRetryQueue();
+    await ai.processRetryLane("generation");
 
     check(
       "the request is back in the queue after a failure",
@@ -165,8 +165,8 @@ async function main() {
     );
 
     // Exhaust it — it must eventually be dropped, not loop forever.
-    await ai.processRetryQueue();
-    await ai.processRetryQueue();
+    await ai.processRetryLane("generation");
+    await ai.processRetryLane("generation");
     check(
       "and it is dropped once RETRY_MAX_ATTEMPTS is reached",
       ai.retryQueue.length === 0,

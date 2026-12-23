@@ -984,10 +984,15 @@ class SocketService {
      */
     this.on("moderation:flagged", async (data) => {
       const ns = await getNotifService();
+      // A HOLD is not a removal: a moderator will read it and may release it
+      // (server: MODERATION_HELD_REASON in aiService.ts).
+      const held = data.reason === "held for moderator review";
       ns?.add({
         category: "system",
-        title: "Content hidden by moderation",
-        message: data.reason || "Your content was flagged by content policy.",
+        title: held ? "Content held for moderator review" : "Content hidden by moderation",
+        message: held
+          ? "Nobody can see it yet. A moderator will review it, and it is published if they clear it."
+          : data.reason || "Your content was flagged by content policy.",
         priority: "high",
         data,
       });

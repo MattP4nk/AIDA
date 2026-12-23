@@ -258,85 +258,136 @@ export class ForumService extends EventEmitter {
             reason,
           });
         },
-        (reason) => this.fileModerationEscalation({ forumId, postId: post.id }, reason),
+        (reason, opts) => this.fileModerationEscalation({ forumId, postId: post.id }, reason, opts),
         "forum",
       );
 
-      // Emit event — skipped entirely for blocked content.
-      if (this.io && moderation.verdict !== "unsafe") {
-        this.io.to(`forum:${forumId}`).emit("forum:new-post", {
-          postId: post.id,
-          title: post.title,
-          author: member.handle,
-        });
-      }
-
-      // Notify AI personas of forum activity (knowledge pipeline)
-      const forumRecord = await prisma.forum.findUnique({
-        where: { id: forumId },
-        select: { factionId: true },
-      });
-      // S7 review: the knowledge pipeline must respect the verdict as well.
-      // `forum:post_created` is consumed by personaService, which ingests the
-      // post and can spawn NPC reactions — so blocked content was being
-      // laundered into generated world content and read back by other players.
-      // Guarding only the socket emit fixed the notification and left the
-      // laundering path open.
-      if (moderation.verdict !== "unsafe") this.emit("forum:post_created", {
-        forumId,
-        postId: post.id,
-        userId,
-        title: post.title,
-        factionId: forumRecord?.factionId || null,
-      });
-
-      // Feed forum activity into faction knowledge (poster's faction learns about the forum)
-      if (this.factionKnowledge) {
-        this.factionKnowledge
-          .getPlayerFactionId(userId)
-          .then((playerFactionId) => {
-            if (playerFactionId) {
-              this.factionKnowledge!.addEntry(playerFactionId, {
-                assetType: "player",
-                assetId: userId,
-                assetMeta: {
-                  username: member.handle,
-                  lastForumActivity: forumId,
-                  postTitle: post.title,
-                },
-                source: "forum_intel",
-                confidence: 0.7,
-                discoveredBy: userId,
-              });
-            }
-          })
-          .catch((err) =>
-            this.logger.error({ err }, "Faction knowledge forum intel error"),
-          );
-      }
-
-      // Track for mission objectives
-      if (this.missionIntegration) {
-        await this.missionIntegration.onForumActivity(userId, "post", forumId);
-      }
-
-      // Apply faction reputation via ReputationEngine
-      await safeExecute({
-        fn: async () => {
-          const { getService } = await import("../di/container");
-          const reputationEngine = getService<ReputationEngine>(REPUTATION_ENGINE);
-          await reputationEngine.onForumPost(userId, forumId);
-        },
-        context: "Apply forum post reputation",
-        logger: this.logger,
-        silent: true,
-      })();
+      // A withheld post is broadcast to no one, earns nothing and feeds
+      // nothing. Before this was one method, only the broadcast and the
+      // persona event checked the verdict: a BLOCKED post still credited forum
+      // mission objectives and faction reputation and wrote its title into
+      // faction knowledge as intel (found 2026-12-23). A held post that an
+      // admin releases runs publishPost then.
+      if (!moderation.withheld) await this.publishPost(post, member.handle);
 
       return post;
     } catch (error) {
       this.logger.error({ err: error }, "Error creating post");
       throw error;
     }
+  }
+
+  /**
+   * Everything that makes a post PUBLIC beyond its row: the forum broadcast,
+   * the persona knowledge event, faction intel, mission credit, reputation.
+   * Run once, when the post clears moderation — at creation, or when an admin
+   * releases a held one (releaseHeldContent).
+   */
+  private async publishPost(post: Post, handle: string): Promise<void> {
+    const { forumId, authorId: userId } = post;
+    if (this.io) {
+      this.io.to(`forum:${forumId}`).emit("forum:new-post", {
+        postId: post.id,
+        title: post.title,
+        author: handle,
+      });
+    }
+
+    // Notify AI personas of forum activity (knowledge pipeline)
+    const forumRecord = await prisma.forum.findUnique({
+      where: { id: forumId },
+      select: { factionId: true },
+    });
+    // `forum:post_created` is consumed by personaService, which ingests the
+    // post and can spawn NPC reactions: blocked content reaching it was
+    // laundered into generated world content (S7 review). Being in here, it
+    // runs only for content that cleared moderation.
+    this.emit("forum:post_created", {
+      forumId,
+      postId: post.id,
+      userId,
+      title: post.title,
+      factionId: forumRecord?.factionId || null,
+    });
+
+    // Feed forum activity into faction knowledge (poster's faction learns about the forum)
+    if (this.factionKnowledge) {
+      this.factionKnowledge
+        .getPlayerFactionId(userId)
+        .then((playerFactionId) => {
+          if (playerFactionId) {
+            this.factionKnowledge!.addEntry(playerFactionId, {
+              assetType: "player",
+              assetId: userId,
+              assetMeta: {
+                username: handle,
+                lastForumActivity: forumId,
+                postTitle: post.title,
+              },
+              source: "forum_intel",
+              confidence: 0.7,
+              discoveredBy: userId,
+            });
+          }
+        })
+        .catch((err) =>
+          this.logger.error({ err }, "Faction knowledge forum intel error"),
+        );
+    }
+
+    // Track for mission objectives
+    if (this.missionIntegration) {
+      await this.missionIntegration.onForumActivity(userId, "post", forumId);
+    }
+
+    // Apply faction reputation via ReputationEngine
+    await safeExecute({
+      fn: async () => {
+        const { getService } = await import("../di/container");
+        const reputationEngine = getService<ReputationEngine>(REPUTATION_ENGINE);
+        await reputationEngine.onForumPost(userId, forumId);
+      },
+      context: "Apply forum post reputation",
+      logger: this.logger,
+      silent: true,
+    })();
+  }
+
+  /** The reply counterpart of publishPost: broadcast and mission credit. */
+  private async publishReply(reply: PostReply, forumId: string, handle: string): Promise<void> {
+    if (this.io) {
+      this.io.to(`forum:${forumId}`).emit("forum:new-reply", {
+        postId: reply.postId,
+        replyId: reply.id,
+        author: handle,
+      });
+    }
+    if (this.missionIntegration) {
+      await this.missionIntegration.onForumActivity(reply.authorId, "reply", forumId, reply.postId);
+    }
+  }
+
+  /**
+   * Resolve a forum report. Dismissing a pending HOLD releases the content it
+   * held (ForumModerationService decides that); the release is published here,
+   * because publishing is this service's job.
+   */
+  public async resolveReport(
+    userId: string,
+    forumId: string,
+    reportId: string,
+    action: "dismiss" | "action",
+  ): Promise<{ released: boolean }> {
+    const { released } = await this.moderation.resolveReport(userId, forumId, reportId, action);
+    if (!released) return { released: false };
+    if ("postId" in released) {
+      const post = await prisma.post.findUnique({ where: { id: released.postId } });
+      if (post) await this.publishPost(post, post.authorHandle);
+    } else {
+      const reply = await prisma.postReply.findUnique({ where: { id: released.replyId } });
+      if (reply) await this.publishReply(reply, forumId, reply.authorHandle);
+    }
+    return { released: true };
   }
 
   /**
@@ -480,36 +531,14 @@ export class ForumService extends EventEmitter {
             reason,
           });
         },
-        (reason) => this.fileModerationEscalation({ forumId, replyId: reply.id }, reason),
+        (reason, opts) => this.fileModerationEscalation({ forumId, replyId: reply.id }, reason, opts),
         "forum",
       );
 
-      // Emit event — skipped entirely for blocked content.
-      if (this.io && moderation.verdict !== "unsafe") {
-        this.io.to(`forum:${forumId}`).emit("forum:new-reply", {
-          postId,
-          replyId: reply.id,
-          author: member.handle,
-        });
-      }
-
-      // REVIEW: a blocked reply must not earn progress either. Guarding only
-      // the broadcast left `onForumActivity` crediting forum mission
-      // objectives for content moderation had just rejected — a player could
-      // farm objectives with material that never became visible.
-      if (moderation.verdict === "unsafe") {
-        return reply;
-      }
-
-      // Track for mission objectives
-      if (this.missionIntegration) {
-        await this.missionIntegration.onForumActivity(
-          userId,
-          "reply",
-          forumId,
-          postId,
-        );
-      }
+      // A withheld reply is broadcast to no one and earns nothing: a player
+      // must not farm objectives with material that never became visible. A
+      // held reply that an admin releases runs publishReply then.
+      if (!moderation.withheld) await this.publishReply(reply, forumId, member.handle);
 
       return reply;
     } catch (error) {
@@ -853,6 +882,7 @@ export class ForumService extends EventEmitter {
   public async fileModerationEscalation(
     target: { forumId: string; postId?: string; replyId?: string },
     reason: string,
+    opts?: { holdsContent?: boolean },
   ): Promise<void> {
     const reporterId = await getSystemUserId();
     const report = await prisma.postReport.create({
@@ -862,6 +892,7 @@ export class ForumService extends EventEmitter {
         ...(target.postId ? { postId: target.postId } : {}),
         ...(target.replyId ? { replyId: target.replyId } : {}),
         reason: `[auto-moderation] ${reason}`,
+        holdsContent: opts?.holdsContent === true,
       },
     });
     this.logger.warn({ ...target, reportId: report.id, reason }, "S7: forum content escalated to admin review");
