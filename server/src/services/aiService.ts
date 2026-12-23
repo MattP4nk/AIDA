@@ -4,6 +4,8 @@ import type { CacheService } from "./cacheService";
 import { LOGGER, CACHE_SERVICE } from "../di/tokens";
 import crypto from "crypto";
 import { safeExecute } from "../utils/safeExecute";
+import { MODERATION_TRIAGE_AUDIT_RATE } from "../config/gameBalance";
+import type { TriageResult, TriageSignal } from "../utils/moderationTriage";
 
 interface OllamaChatMessage {
   role: "system" | "user" | "assistant";
@@ -144,7 +146,33 @@ export class AIService {
      * its own number rather than hiding inside the one above.
      */
     moderationEscalationsFailed: 0,
+    /**
+     * MOD1: content the local triage passed without a model call. A new,
+     * documented outcome — not a fail-open: it is counted here, and a sample
+     * of it is still checked (the three audit counters below).
+     */
+    moderationTriageClean: 0,
+    /** MOD1: content the triage sent to the model (one call each, as before). */
+    moderationTriageSuspicious: 0,
+    /** MOD1: `clean` content the model checked anyway, in the background. */
+    moderationTriageAudited: 0,
+    /**
+     * MOD1: audited `clean` content the model judged UNSAFE — the triage's
+     * measured miss count. Each one was hidden after delivery.
+     */
+    moderationTriageMisses: 0,
+    /** MOD1: audits that got no verdict (AI down or busy). Not escalated: the content passed triage. */
+    moderationTriageAuditsUnavailable: 0,
   };
+
+  /** MOD1: how often each triage signal fired — what is costing model calls. */
+  private triageSignals: Partial<Record<TriageSignal, number>> = {};
+
+  /**
+   * MOD1: share of `clean` content audited by the model. A property, not a
+   * read of the constant, so a harness can pin it to 0 or 1.
+   */
+  public triageAuditRate = MODERATION_TRIAGE_AUDIT_RATE;
 
   /** R14c: when a fallback was last served, and for what. */
   private lastFallback: { at: string; context: string } | null = null;
@@ -936,6 +964,56 @@ export class AIService {
     });
   }
 
+  /** MOD1: count one triage outcome, and which signals sent it to the model. */
+  public noteModerationTriage(result: TriageResult): void {
+    if (result.verdict === "clean") {
+      this.metrics.moderationTriageClean++;
+      return;
+    }
+    this.metrics.moderationTriageSuspicious++;
+    for (const s of result.signals) this.triageSignals[s] = (this.triageSignals[s] ?? 0) + 1;
+  }
+
+  /**
+   * MOD1: have the model check content the triage passed as `clean`, after it
+   * was published. Measures the triage instead of trusting it: a miss is
+   * counted, logged with the model's reason, and hidden like a re-check would
+   * hide it. Never throws — it runs detached from the publish path.
+   *
+   * An audit with no verdict is counted and dropped, NOT escalated: the
+   * content already passed triage, and filing every sampled message for human
+   * review during an AI outage would bury the real reports.
+   */
+  public async auditTriagedContent(
+    content: string,
+    applyUnsafe: (reason: string) => Promise<void>,
+    escalate: (reason: string) => void | Promise<void>,
+  ): Promise<void> {
+    this.metrics.moderationTriageAudited++;
+    let result: ModerationResult;
+    try {
+      result = await this.moderate(content);
+    } catch (err) {
+      this.metrics.moderationTriageAuditsUnavailable++;
+      this.logger.warn({ err }, "MOD1: triage audit failed to run");
+      return;
+    }
+    if (result.verdict === "unavailable") {
+      this.metrics.moderationTriageAuditsUnavailable++;
+      return;
+    }
+    if (result.verdict === "safe") return;
+
+    this.metrics.moderationTriageMisses++;
+    this.logger.warn({ reason: result.reason }, "MOD1: triage passed content the model judged UNSAFE — hiding it");
+    try {
+      await applyUnsafe(result.reason);
+    } catch (err) {
+      this.logger.error({ err, reason: result.reason }, "MOD1: triage miss could not be hidden — it is still published");
+      await this.escalate(escalate, `judged unsafe (${result.reason}) by the triage audit, but hiding it failed`);
+    }
+  }
+
   /**
    * R14c: record that a caller fell back to static content.
    *
@@ -988,6 +1066,7 @@ export class AIService {
       ...this.metrics,
       // R14c: exposed so an outage is legible without reading logs.
       lastFallback: this.lastFallback,
+      moderationTriageSignals: { ...this.triageSignals },
       queueDepth: this.requestQueue.length,
       activeRequests: this.activeRequests,
       cacheHitRate:

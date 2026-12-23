@@ -188,13 +188,19 @@ export class MessageService {
         where: { userId: senderId },
       });
 
-      // Apply censorship filtering
+      // Apply censorship filtering — to the subject too. MOD1 found mail
+      // subjects bypassing BOTH censorship and moderation: a player could put
+      // anything in a subject over a harmless body and it was delivered as-is.
       let filteredContent = options.content;
+      let filteredSubject = options.subject || "";
       try {
         const { filterContentOrThrow } = await import("./censorshipService");
         filteredContent = await filterContentOrThrow(options.content, {
           userId: senderId,
         });
+        if (filteredSubject) {
+          filteredSubject = await filterContentOrThrow(filteredSubject, { userId: senderId });
+        }
       } catch (err) {
         // A9: FAIL CLOSED. Swallowing here published the raw message AND
         // suppressed the censorship alert that feeds DarkNet discovery.
@@ -252,7 +258,7 @@ export class MessageService {
         data: {
           senderId,
           recipientId,
-          subject: options.subject || "", // Empty string for chat messages
+          subject: filteredSubject, // Empty string for chat messages
           content: finalContent,
           isRead: false,
           isEncrypted,
@@ -276,7 +282,7 @@ export class MessageService {
       // the call is the entire point; awaiting it where it stood just added
       // latency. Anything asserting this must assert POSITION.
       const moderation = await moderateBeforePublish(
-        filteredContent,
+        filteredSubject ? `${filteredSubject}\n${filteredContent}` : filteredContent,
         this.logger,
         async (reason) => {
           await prisma.message.update({ where: { id: message.id }, data: { isHidden: true } });
@@ -287,6 +293,7 @@ export class MessageService {
           });
         },
         (reason) => this.fileModerationEscalation(message.id, reason),
+        "message",
       );
 
       // Blocked content is never delivered or broadcast. The row stays (hidden)
@@ -317,12 +324,12 @@ export class MessageService {
       await this.logMessageActivity(senderId, "send", message.id);
 
       // Emit new_mail event for messages with subjects (mail, not chat)
-      if (options.subject && options.subject !== "") {
+      if (filteredSubject !== "") {
         this.io.to(`user:${recipientId}`).emit("message:new_mail", {
           id: message.id,
           senderId,
           senderUsername: sender.username,
-          subject: options.subject,
+          subject: filteredSubject,
           timestamp: message.timestamp,
           isEncrypted,
           messageType: options.messageType || "private",
@@ -356,7 +363,7 @@ export class MessageService {
       // Fire post-send hooks (e.g., tutorial system listens for messages to AI personas)
       for (const cb of this.messageSentCallbacks) {
         try {
-          cb(senderId, recipientId, finalContent, options.subject);
+          cb(senderId, recipientId, finalContent, filteredSubject);
         } catch {
           // Hook errors should not break message sending
         }

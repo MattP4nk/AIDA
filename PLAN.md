@@ -4920,11 +4920,45 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       A `msg` took 2-3s in the browser; under chat load it starves generation, and a wait past
       `MODERATION_DELIVERY_TIMEOUT_MS` (10s) publishes unmoderated AND queues a re-check — a
       second call.
-      - **MOD1 — local triage first.** A cheap, synchronous classifier decides `clean` /
+      - **MOD1 — local triage first. DONE 2026-12-23.** A cheap, synchronous classifier decides `clean` /
         `suspicious`; only `suspicious` content reaches the model. Signals: URLs/IPs/emails/phone
         numbers (PII), censorship-rule near-misses, length, repetition/flooding, encoding tricks
         (base64, zero-width chars, homoglyphs). Short plain chat never costs a call. Forum posts
         (public, persistent) may use a lower bar than 1:1 chat.
+        - **Built:** `utils/moderationTriage.ts`; `moderateBeforePublish` takes a required
+          `surface` (`message` | `forum`) and returns a fourth verdict, `clean`, with no call.
+          Each signal maps onto a category the moderation prompt can flag: links, email, phone,
+          street address, an English + Spanish lexicon (self-harm, threats, hate, sexual,
+          personal info, real-world systems, spam), CVE ids, flooding, encoded text, hidden
+          characters, mixed-script words, non-Latin letters, and length (400 for messages, 200
+          for forum posts). The lexicon matches after undoing leetspeak, spaced-out letters,
+          repeated letters, accents and fullwidth forms.
+        - **Two proposed signals were dropped, on purpose.** IPs, because the prompt says in-game
+          IPs are gameplay, so the call's answer is known in advance. Censorship near-misses,
+          because the rules are faction lore (Garrison redacts "AIDA"), not real-world harm.
+        - **`clean` is counted, and a sample is audited.** 5% of clean content
+          (`MODERATION_TRIAGE_AUDIT_RATE`) is checked by the model after publishing. A miss is
+          hidden and counted as `moderationTriageMisses`, so the triage's error rate is measured,
+          not assumed. An audit that gets no verdict is counted and not escalated: the content
+          already passed triage. Every counter, plus a per-signal breakdown, is on `/health`.
+        - **Also fixed: mail subjects skipped censorship and moderation entirely.** A harmful
+          subject over a harmless body was stored raw and pushed raw in `message:new_mail`. The
+          subject is now censored, moderated together with the body, and the event carries the
+          filtered text.
+        - **What `clean` can still miss:** harm in words the lexicon does not hold, such as
+          another language written in Latin letters, a new slur, or a threat with no trigger
+          word. The audit counter measures exactly this. **Next action:** after real play, read
+          `moderationTriageMisses` and `moderationTriageSignals` on `/health` and tune the lexicon.
+        - **Verify:** `verify-mod1-moderation-triage` (85 checks). Covers the shared policy cases
+          (`scripts/lib/moderation-cases.ts`, also used by the live eval), 17 gameplay lines that
+          must stay clean, every signal, six evasions, zero calls for clean text, exactly one for
+          suspicious text, the audit, mail subjects, and the forum bar. Negative controls, all red
+          then restored: the HEAD gate + message service gave 18 red; no evasion normalisation
+          gave 4 red; forum replies on the message bar gave 1 red.
+        - **Harness adjusted deliberately:** `verify-phase7-s7-moderation-queue` sent "hello" /
+          "buy now" through the gate to test the post-model paths. Plain text is now `clean`
+          and never reaches those paths, so it uses triage-suspicious text, with a precondition
+          asserting that.
       - **MOD2 — a dedicated moderation lane.** Its own slot pool and its own small model
         (configurable `AI_MODERATION_MODEL`), so moderation never queues behind generation and
         generation never waits on chat. The re-check queue moves to this lane too.

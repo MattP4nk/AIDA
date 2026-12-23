@@ -259,6 +259,7 @@ export class ForumService extends EventEmitter {
           });
         },
         (reason) => this.fileModerationEscalation({ forumId, postId: post.id }, reason),
+        "forum",
       );
 
       // Emit event — skipped entirely for blocked content.
@@ -480,6 +481,7 @@ export class ForumService extends EventEmitter {
           });
         },
         (reason) => this.fileModerationEscalation({ forumId, replyId: reply.id }, reason),
+        "forum",
       );
 
       // Emit event — skipped entirely for blocked content.

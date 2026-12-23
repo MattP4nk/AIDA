@@ -177,9 +177,17 @@ async function main() {
   }
 
   // ── 6. The gate wires escalation into every path ─────────────────────
+  // MOD1: plain text such as "hello" now passes the local triage and never
+  // reaches these paths. Every gate call below uses text the triage SENDS to
+  // the model, and asserts that first — otherwise these checks would pass on
+  // `clean` without testing the post-triage path at all.
+  const SUSPICIOUS = "check out my shop at www.fixture.example";
   console.log("\nS7-8 — the gate: abandoned re-check and failed hide both escalate");
   {
     const { moderateBeforePublish } = await import("../src/utils/moderationGate");
+    const { triageForModeration } = await import("../src/utils/moderationTriage");
+    check("PRECONDITION (MOD1): the fixture text is sent to the model, not passed by triage",
+      triageForModeration(SUSPICIOUS, "message").verdict === "suspicious");
     const quiet: any = { warn: () => {}, error: () => {}, info: () => {}, debug: () => {} };
     const realModerate = ai.moderateForDelivery;
     const realQueue = ai.queueModerationRecheck;
@@ -189,7 +197,7 @@ async function main() {
       ai.moderateForDelivery = async () => ({ verdict: "unavailable", reason: "timeout" });
       ai.queueModerationRecheck = (_c: string, _v: unknown, onAbandoned: any) => { captured = onAbandoned; };
       const esc1 = spy();
-      const r1 = await moderateBeforePublish("hello", quiet, async () => {}, esc1.fn);
+      const r1 = await moderateBeforePublish(SUSPICIOUS, quiet, async () => {}, esc1.fn, "message");
       check("unavailable still publishes", r1.verdict === "unavailable");
       check("the gate passed the queue an escalation path", typeof captured === "function");
       await captured?.("queue full");
@@ -200,7 +208,7 @@ async function main() {
       // unsafe + failing hide -> escalate
       ai.moderateForDelivery = async () => ({ verdict: "unsafe", reason: "spam" });
       const esc2 = spy();
-      const r2 = await moderateBeforePublish("buy now", quiet, async () => { throw new Error("P2025"); }, esc2.fn);
+      const r2 = await moderateBeforePublish(SUSPICIOUS, quiet, async () => { throw new Error("P2025"); }, esc2.fn, "message");
       check("unsafe still suppresses delivery", r2.verdict === "unsafe");
       check("a failed hide is filed for review", esc2.calls.some((c) => c.includes("hiding it failed")),
         JSON.stringify(esc2.calls));
@@ -208,7 +216,7 @@ async function main() {
       // POSITIVE CONTROL: safe content is never filed.
       ai.moderateForDelivery = async () => ({ verdict: "safe" });
       const esc3 = spy();
-      await moderateBeforePublish("hi", quiet, async () => {}, esc3.fn);
+      await moderateBeforePublish(SUSPICIOUS, quiet, async () => {}, esc3.fn, "message");
       check("safe content is not escalated", esc3.calls.length === 0);
     } finally {
       ai.moderateForDelivery = realModerate;
@@ -233,7 +241,7 @@ async function main() {
       reset();
       ai.moderateForDelivery = async () => ({ verdict: "unavailable", reason: "timeout" });
       const before = ai.getMetrics().moderationEscalationsFailed;
-      await moderateBeforePublish("hello", quiet, async () => {}, failing);
+      await moderateBeforePublish(SUSPICIOUS, quiet, async () => {}, failing, "message");
       // queueModerationRecheck enqueues after an `await import(...)`. Wait on
       // TIME, not a tick count: under a full suite's load the import outlasted
       // 50 ticks and this run crashed on the line below.
@@ -250,7 +258,7 @@ async function main() {
       // (b) unsafe verdict, hide fails, filing fails.
       ai.moderateForDelivery = async () => ({ verdict: "unsafe", reason: "spam" });
       const b2 = ai.getMetrics().moderationEscalationsFailed;
-      const r = await moderateBeforePublish("buy now", quiet, failing, failing);
+      const r = await moderateBeforePublish(SUSPICIOUS, quiet, failing, failing, "message");
       check("unsafe still suppresses delivery", r.verdict === "unsafe");
       check("unsafe + failed hide + failed filing is COUNTED",
         ai.getMetrics().moderationEscalationsFailed === b2 + 1,
@@ -260,7 +268,7 @@ async function main() {
       reset();
       ai.moderateForDelivery = async () => ({ verdict: "unavailable", reason: "timeout" });
       const esc = spy();
-      await moderateBeforePublish("later bad", quiet, failing, esc.fn);
+      await moderateBeforePublish(SUSPICIOUS, quiet, failing, esc.fn, "message");
       await waitForQueue();
       const entry = q()[0];
       check("PRECONDITION: re-check queued", !!entry);

@@ -697,3 +697,22 @@ export const SKILL_AWARD_MAX = 2;
 export const SKILL_AWARD_HARD_FAILURE = 1;
 /** Free skill points granted per level gained. */
 export const SKILL_POINTS_PER_LEVEL = 1;
+
+// ─── Moderation triage (MOD1, decided 2026-12-22) ────────────────────────────
+//
+// utils/moderationTriage.ts decides, without a model call, whether player text
+// carries anything the moderator could flag. Only `suspicious` text costs a
+// call. Longer text is sent regardless: there is more room in it for harm the
+// local lexicon cannot read. Forum posts are public and persistent, so their
+// bar is lower than 1:1 mail and chat.
+
+/** Messages (chat and mail) longer than this always reach the model. */
+export const MODERATION_TRIAGE_MAX_CLEAN_MESSAGE = 400;
+/** Forum posts and replies longer than this always reach the model. */
+export const MODERATION_TRIAGE_MAX_CLEAN_FORUM = 200;
+/**
+ * Share of `clean` content the model still checks, in the background, so the
+ * triage's miss rate is MEASURED (`moderationTriageMisses`) instead of assumed.
+ * A miss is hidden the same way a re-check hides content.
+ */
+export const MODERATION_TRIAGE_AUDIT_RATE = 0.05;

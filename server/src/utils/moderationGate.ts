@@ -48,10 +48,21 @@
  * by name: a CRASH (graceful shutdown escalates, a kill -9 cannot), and an
  * escalation whose own DB write fails — counted as
  * `moderationEscalationsFailed` on the admin health endpoint.
+ *
+ * MOD1 adds a FOURTH outcome, ahead of the model:
+ *
+ *   clean       -> publish with no model call. utils/moderationTriage.ts found
+ *                  nothing the moderator could flag (most short chat). Counted
+ *                  (`moderationTriageClean`), and a sample is still checked by
+ *                  the model in the background (`auditTriagedContent`); a miss
+ *                  is hidden like a re-check would hide it, and counted as
+ *                  `moderationTriageMisses`. `suspicious` content takes the
+ *                  three-way path above exactly as before.
  */
 import type { Logger } from "pino";
 import type { AIService } from "../services/aiService";
 import { AI_SERVICE } from "../di/tokens";
+import { triageForModeration, type ModerationSurface } from "./moderationTriage";
 
 /**
  * Moderate `content` and, if it is unsafe, run `applyUnsafe` before returning.
@@ -71,7 +82,18 @@ export async function moderateBeforePublish(
    * finish on content that is already out.
    */
   escalate: (reason: string) => Promise<void>,
-): Promise<{ verdict: "safe" | "unsafe" | "unavailable" }> {
+  /** Where the content is going; forum posts get the lower triage bar. */
+  surface: ModerationSurface,
+): Promise<{
+  verdict: "clean" | "safe" | "unsafe" | "unavailable";
+  /** MOD1: the background audit of a `clean` verdict, when this one was sampled. */
+  audit?: Promise<void>;
+}> {
+  // MOD1: no model call for content with nothing the moderator could flag.
+  // It runs before the service is resolved: `clean` needs no model, so it
+  // needs no review either, even if the service is missing.
+  const triage = triageForModeration(content, surface);
+
   // Filing for review must not throw into the publish path — but a FAILED
   // filing must be counted. With no aiService (only reachable when it cannot
   // be resolved) there is nothing to count it on, so that path logs.
@@ -88,6 +110,10 @@ export async function moderateBeforePublish(
     const { getService } = await import("../di/container");
     aiService = getService<AIService>(AI_SERVICE);
   } catch (err) {
+    if (triage.verdict === "clean") {
+      logger.error({ err }, "S7: moderation service could not be resolved — content passed triage, published");
+      return { verdict: "clean" };
+    }
     // No service means no re-check either — this used to return here with
     // nothing queued and nothing recorded: a silent, permanent fail-open.
     logger.error({ err }, "S7: moderation service could not be resolved — publishing, filed for review");
@@ -96,10 +122,21 @@ export async function moderateBeforePublish(
   }
 
   if (!aiService) {
+    if (triage.verdict === "clean") return { verdict: "clean" };
     await fileWithoutService("moderation service unavailable; published without any review");
     return { verdict: "unavailable" };
   }
   const ai = aiService;
+  ai.noteModerationTriage(triage);
+
+  if (triage.verdict === "clean") {
+    if (Math.random() >= ai.triageAuditRate) return { verdict: "clean" };
+    const audit = ai.auditTriagedContent(content, applyUnsafe, escalate).catch((err) => {
+      logger.error({ err }, "MOD1: triage audit threw");
+    });
+    return { verdict: "clean", audit };
+  }
+
   // Through aiService.escalate: it never throws, and it COUNTS a failure.
   const fileForReview = (reason: string): Promise<void> => ai.escalate(escalate, reason);
 
