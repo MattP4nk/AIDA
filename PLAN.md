@@ -4710,9 +4710,20 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       attacker is named only when the evidence is high.
 - [ ] **MD4 — KEEP the `missions` state slice.** All UI and HUDs will be updated; it gets a reader
       then. Not dead code — a planned consumer.
-- [ ] **MD5 — Dialog auto-open:** mail must NOT open the mail dialog automatically; an incoming
-      CHAT message SHOULD open the chat dialog. Delete the unreachable server `openDialog` on
-      forum/chat results as part of this.
+- [x] **MD5 — Dialog auto-open. DONE 2026-12-22.** Mail already opened nothing by itself (kept,
+      now pinned). An incoming CHAT opens the chat dialog ON its sender — unless that would
+      interrupt: another dialog open, a hack/connection/file challenge running, a command
+      executing, or text in the input; then the toast announces it and a click opens it. The
+      backlog present at mount never auto-opens. Rule: `chatAutoOpenFocus` (commandResult.ts);
+      wiring: `Terminal.maybeOpenChatFor` → `ChatDialog focus`. Also:
+      - `chat <user>` opens the dialog on that conversation (was a server usage error);
+        `inbox <x>` opens the dialog (the server ignored the argument).
+      - `openDialog` DELETED from `CommandResult` and all 27 server sites — dialogs are the
+        client's call. The reachable ones (`contact`, `inbox <x>`) opened a dialog over the answer.
+      - Found on the way: ChatDialog filed every MAIL into the sender's conversation; and
+        `chat history` came newest-first, so every conversation rendered upside down. Both fixed.
+      Pinned: `verify-md5-dialog-open` (16; old code 0/10), TS-1 routes, CD-3 chronology.
+      Browser-checked with two players: chat opens on sender, mail does not, typing blocks it.
 - [ ] **MD6 (= U5) — `whois` credits: gate behind a skill.** Defence-based; when the target is
       extra hard, a minigame. Holding evidence or traces of that player's hacking makes it easier.
 - [ ] **MD7 (= A6) — capacity.** Maintainer asked how many concurrent players one instance holds.

@@ -220,6 +220,13 @@ async function main() {
     check("CONTROL: a forbidden character in the command NAME is still refused",
       refused.success === false && /invalid characters/i.test(replyText(refused)), replyText(refused).slice(0, 60));
 
+    // The conversation as ChatDialog loads it: oldest first (it came newest
+    // first, so every conversation rendered upside down — MD5, 2026-12-22).
+    const hist = await run(b, "chat", "history", a.id);
+    const times = (hist.data?.messages ?? []).map((x) => new Date(x.timestamp).getTime());
+    check("`chat history` is chronological (oldest first)",
+      times.length >= 2 && times.every((t, i) => i === 0 || t >= times[i - 1]!), `${times.length} messages`);
+
     // Mail, encrypted. Encryption needs cryptography >= 10 (level = skill/10);
     // a fresh player has less, so the fixture sender is given some — on its
     // OWN progress row, deleted with it.

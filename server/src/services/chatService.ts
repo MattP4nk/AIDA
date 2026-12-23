@@ -74,6 +74,11 @@ export class ChatService {
         take: limit,
       });
 
+      // `desc` + `take` picks the LATEST `limit`; the conversation reads
+      // oldest-first. Returned as fetched, ChatDialog rendered every
+      // conversation upside down (found 2026-12-22, MD5).
+      messages.reverse();
+
       const formattedMessages = messages.map((msg) => ({
         id: msg.id,
         senderId: msg.senderId,

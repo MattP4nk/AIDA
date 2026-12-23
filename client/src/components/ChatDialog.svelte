@@ -3,7 +3,7 @@
     import { createEventDispatcher } from "svelte";
     import AsciiDialog from "./AsciiDialog.svelte";
     import { terminalService } from "../services/terminal";
-    import { outputText } from "../services/commandResult";
+    import { outputText, type ChatFocus } from "../services/commandResult";
     import {
         socketService,
         liveMessages,
@@ -16,6 +16,11 @@
     // ==================== PROPS ====================
 
     export let visible: boolean = false;
+    /**
+     * The conversation to open on (MD5): `chat <user>`, or the sender of an
+     * incoming chat. Matched by id, else by username (case-insensitive).
+     */
+    export let focus: ChatFocus | null = null;
     // `initialData` DELETED 2026-12-22: this dialog read `contacts` and
     // `recentMessages` from it, which nothing ever put there (from the terminal
     // it was `{ command }`), so the contact list was always empty. It now
@@ -91,9 +96,32 @@
     // ==================== LIFECYCLE ====================
 
     onMount(() => {
-        loadContacts();
+        void loadContacts().then(applyFocus);
         setupRealtimeListeners();
     });
+
+    function applyFocus() {
+        if (!focus) return;
+        const wanted = focus;
+        const name = wanted.username?.toLowerCase();
+        const match = contacts.find((c) =>
+            (wanted.id && c.id === wanted.id) || (name && c.username.toLowerCase() === name));
+        if (match) {
+            void selectContact(match);
+            return;
+        }
+        // The sender of a chat that just arrived, before the conversation list
+        // caught up: both halves are known, so the conversation can open.
+        if (wanted.id && wanted.username) {
+            const contact: Contact = { id: wanted.id, username: wanted.username, isOnline: true, unreadCount: 0 };
+            contacts = [contact, ...contacts];
+            void selectContact(contact);
+            return;
+        }
+        // `chat <user>` with nobody of that name in the list: there is no
+        // conversation to open, and the history needs an id we do not have.
+        error = `No conversation with ${wanted.username ?? "that contact"} yet. Start one with: msg ${wanted.username ?? "<user>"} <text>`;
+    }
 
     onDestroy(() => {
         if (unsubscribeMessages) unsubscribeMessages();
@@ -111,6 +139,10 @@
         // Subscribe to live messages from socket service
         unsubscribeMessages = liveMessages.subscribe((messages) => {
             messages.forEach((msg) => {
+                // liveMessages carries MAIL too (a subject marks it): it was
+                // filed into the conversation with its sender, subject dropped
+                // and ciphertext shown as chat (found 2026-12-22, MD5).
+                if (msg.subject && msg.subject.trim() !== "") return;
                 addMessageToHistory(msg);
             });
         });

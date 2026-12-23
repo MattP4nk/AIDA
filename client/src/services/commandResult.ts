@@ -32,7 +32,9 @@ const DIALOG_COMMANDS: Record<string, DialogRoute> = {
   // opens the dialog. The dialog loads its own contacts by running `chat`.
   msg: { dialog: "chat", passCommand: false },
   message: { dialog: "chat", passCommand: false },
-  chat: { dialog: "chat", passCommand: false },
+  // `chat <user>` opens the dialog ON that conversation (MD5). The server has
+  // no `chat <user>`: sent there it was a usage error.
+  chat: { dialog: "chat", passCommand: true },
   dm: { dialog: "chat", passCommand: false },
   mail: { dialog: "mail", passCommand: false },
   inbox: { dialog: "mail", passCommand: false },
@@ -49,13 +51,13 @@ const DIALOG_COMMANDS: Record<string, DialogRoute> = {
 /**
  * Dialog commands that run on the SERVER when given arguments. Since v1.0
  * every one of these opened its dialog bare, and no dialog read what was
- * typed — so `msg bob hello`, `mail bob "subj" body`, `mail decrypt <id>` and
- * `chat <user>` typed in the terminal silently did nothing (msg/dm/message
- * found 2026-12-22; mail/chat/inbox by the end-of-Phase-7 review). Bare, they
- * still open the dialog. All six are server commands (socialCommands);
- * `messages` is not, so it only ever opens the dialog.
+ * typed — so `msg bob hello`, `mail bob "subj" body` and `mail decrypt <id>`
+ * typed in the terminal silently did nothing (msg/dm/message found
+ * 2026-12-22; mail by the end-of-Phase-7 review). Bare, they still open the
+ * dialog. Not `inbox` (the server ignores its arguments, so the dialog is the
+ * better answer) and not `chat` (its argument picks the conversation — MD5).
  */
-const SEND_WITH_ARGS = new Set(["msg", "message", "dm", "mail", "inbox", "chat"]);
+const SEND_WITH_ARGS = new Set(["msg", "message", "dm", "mail"]);
 
 export function resolveDialogCommand(
   command: string,
@@ -69,6 +71,45 @@ export function resolveDialogCommand(
   if (SEND_WITH_ARGS.has(name) && cmdParts.length > 1) return null;
   const route = DIALOG_COMMANDS[name]!;
   return route.passCommand ? { dialog: route.dialog, data: { command: cmdParts } } : { dialog: route.dialog };
+}
+
+/** Which conversation the chat dialog should open on. */
+export interface ChatFocus {
+  id?: string;
+  username?: string;
+}
+
+/** `chat <user>` / `chat history <id> [username]`: the conversation named. */
+export function chatFocusFromCommand(command: string[] | undefined): ChatFocus | null {
+  if (!command || command.length < 2) return null;
+  const rest = command.slice(1);
+  if (rest[0]!.toLowerCase() === "history") {
+    // ChatDialog's own form is `chat history <contactId> <username>`.
+    if (rest.length < 2) return null;
+    return rest[2] ? { id: rest[1]!, username: rest[2] } : { id: rest[1]!, username: rest[1]! };
+  }
+  return { username: rest[0]! };
+}
+
+/**
+ * MD5 (maintainer, 2026-12-22): an incoming CHAT message opens the chat
+ * dialog on its sender; MAIL never opens anything by itself.
+ *
+ * It must not hijack the player: not over another dialog, not during a hack /
+ * connection / file challenge (a modal over a timed challenge costs the
+ * challenge), not while a command runs, and not while they are typing a
+ * command. In those cases the toast still announces it and a click opens it.
+ * Messages already present when the terminal mounted (offline backlog) are
+ * never auto-opened — `seen` covers them.
+ */
+export function chatAutoOpenFocus(
+  msg: { id: string; subject?: string | null; senderId: string; senderUsername?: string | null },
+  state: { seen: boolean; dialogOpen: boolean; challengeActive: boolean; executing: boolean; typing: boolean },
+): ChatFocus | null {
+  if (state.seen) return null;
+  if (msg.subject && msg.subject.trim() !== "") return null; // mail
+  if (state.dialogOpen || state.challengeActive || state.executing || state.typing) return null;
+  return msg.senderUsername ? { id: msg.senderId, username: msg.senderUsername } : { id: msg.senderId };
 }
 
 /** A command's output as one message (it arrives as lines). */

@@ -55,13 +55,15 @@ async function main() {
       // msg/message/dm WITH arguments go to the server since 2026-12-22: the
       // chat dialog never read the command, so `msg alice hi` sent nothing.
       // Bare, they open the dialog, which loads its own contacts.
-      ["msg alice hi", null, false], ["message", "chat", false], ["chat", "chat", false], ["dm bob", null, false],
+      ["msg alice hi", null, false], ["message", "chat", false], ["dm bob", null, false],
       ["MSG", "chat", false],
-      // mail/inbox/chat likewise (end-of-Phase-7 review): `mail bob "s" body`,
-      // `mail decrypt <id>` and `chat alice` opened a bare dialog and dropped
-      // the arguments. `messages` is no server command — always the dialog.
-      ["chat alice", null, false], ['mail bob "subj" body', null, false], ["mail decrypt m1", null, false],
-      ["inbox 2", null, false], ["messages 2", "mail", false],
+      // mail likewise (end-of-Phase-7 review): `mail bob "s" body` and
+      // `mail decrypt <id>` opened a bare dialog and dropped the arguments.
+      ['mail bob "subj" body', null, false], ["mail decrypt m1", null, false],
+      // `chat <user>` opens the dialog ON that conversation (MD5) — the
+      // server has no such subcommand. `inbox` ignores arguments: the dialog.
+      ["chat", "chat", true], ["chat alice", "chat", true],
+      ["inbox 2", "mail", false], ["messages 2", "mail", false],
       ["mail", "mail", false], ["inbox", "mail", false], ["messages", "mail", false],
       ["forum list", "forum", true], ["forums", "forum", true],
       ["scan", null, false], ["connect 10.0.0.1", null, false], ["shopping", null, false], ["  mail  ", "mail", false],

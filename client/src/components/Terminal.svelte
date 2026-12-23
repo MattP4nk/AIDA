@@ -22,6 +22,9 @@
     import { liveMessages, socketService, activeProcesses } from "../services/socket";
     import {
         resolveDialogCommand,
+        chatFocusFromCommand,
+        chatAutoOpenFocus,
+        type ChatFocus,
         applyChallengeState,
         extractSuggestedCommand,
     } from "../services/commandResult";
@@ -265,8 +268,16 @@
         | "shop"
         | "equipment"
         | "message" = "none";
-    /** Only ForumDialog takes data: the command that was typed. */
-    let dialogData: { command: string[] } | null = null;
+    /**
+     * ForumDialog takes the command that was typed; ChatDialog the
+     * conversation to open on — named by `chat <user>`, or the sender of an
+     * incoming chat (MD5).
+     */
+    let dialogData: { command?: string[]; focus?: ChatFocus } | null = null;
+    $: chatFocus = dialogData?.focus ?? chatFocusFromCommand(dialogData?.command);
+    /** Chat ids already handled — the first liveMessages value is the backlog. */
+    const chatSeen = new Set<string>();
+    let chatPrimed = false;
 
     // Notification panel state
     let showNotifications = false;
@@ -452,6 +463,7 @@
             if (messages.length > 0) {
                 playNotificationSound();
             }
+            maybeOpenChatFor(messages);
         });
 
         // Request notification permission
@@ -785,13 +797,6 @@
             // Execute the command on the server (send terminal width for adaptive output)
             const result = await terminalService.executeCommand(command, undefined, terminalCols);
 
-            // Check if command wants to open a dialog
-            if (result && result.openDialog) {
-                // Each dialog loads its own data; the result's `data` was passed
-                // as initialData, which no dialog's reads matched.
-                openDialog(result.openDialog);
-            }
-
             // Start, advance or clear a connection / hack / file challenge.
             applyChallengeState(result.data, {
                 activeProcesses,
@@ -972,7 +977,7 @@
 
     function openDialog(
         type: "mail" | "chat" | "forum" | "shop" | "equipment" | "message",
-        data?: { command: string[] },
+        data?: { command?: string[]; focus?: ChatFocus },
     ) {
         activeDialog = type;
         dialogData = data ?? null;
@@ -980,6 +985,26 @@
         if (terminalElement) {
             terminalElement.classList.add("dialog-active");
         }
+    }
+
+    /** MD5: an incoming chat opens the chat dialog on its sender — see chatAutoOpenFocus. */
+    function maybeOpenChatFor(messages: Array<{ id: string; subject: string | null; senderId: string; senderUsername: string }>) {
+        if (!chatPrimed) {
+            for (const m of messages) chatSeen.add(m.id);
+            chatPrimed = true;
+            return;
+        }
+        const latest = messages[0];
+        if (!latest) return;
+        const focus = chatAutoOpenFocus(latest, {
+            seen: chatSeen.has(latest.id),
+            dialogOpen: activeDialog !== "none",
+            challengeActive: !!($activeHackSession?.active || $activeConnectionSession?.active || $activeFileChallenge?.active),
+            executing: isExecuting,
+            typing: inputValue.trim() !== "",
+        });
+        for (const m of messages) chatSeen.add(m.id);
+        if (focus) openDialog("chat", { focus });
     }
 
     function closeDialog() {
@@ -1654,7 +1679,7 @@
 {#if activeDialog === "mail"}
     <MailDialog visible={true} on:close={closeDialog} />
 {:else if activeDialog === "chat"}
-    <ChatDialog visible={true} on:close={closeDialog} />
+    <ChatDialog visible={true} focus={chatFocus} on:close={closeDialog} />
 {:else if activeDialog === "forum"}
     <ForumDialog
         visible={true}

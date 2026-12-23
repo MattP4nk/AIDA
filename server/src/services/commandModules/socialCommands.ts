@@ -459,7 +459,6 @@ export class SocialCommandsModule implements CommandModule {
       success: true,
       output: render(list("INBOX", items, 50)).split("\n"),
       data: { messages: result.data.messages as MessageData[] },
-      openDialog: "mail",
       timestamp: new Date(),
     };
   }
@@ -487,7 +486,6 @@ export class SocialCommandsModule implements CommandModule {
       return {
         success: true,
         output: render(list("CONTACTS", items, 44)).split("\n"),
-        openDialog: "chat", // Contacts often managed in chat UI
         timestamp: new Date(),
       };
     }
@@ -563,7 +561,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -594,7 +591,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -674,7 +670,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -693,7 +688,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Successfully registered on forum as '${handle}'`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -737,7 +731,6 @@ export class SocialCommandsModule implements CommandModule {
             `Title: ${post.title}`,
             `Post ID: ${post.id}`,
           ],
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -793,7 +786,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -827,7 +819,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -852,7 +843,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Reply posted successfully`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -885,7 +875,6 @@ export class SocialCommandsModule implements CommandModule {
           return {
             success: true,
             output: `✓ Vote recorded. Reply now has ${result.newVoteCount} votes`,
-            openDialog: "forum",
             timestamp: new Date(),
           };
         } else {
@@ -912,7 +901,6 @@ export class SocialCommandsModule implements CommandModule {
           return {
             success: true,
             output: `✓ Vote recorded. Post now has ${result.newVoteCount} votes`,
-            openDialog: "forum",
             timestamp: new Date(),
           };
         }
@@ -946,7 +934,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -972,7 +959,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Report submitted`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1005,7 +991,6 @@ export class SocialCommandsModule implements CommandModule {
           return {
             success: true,
             output: render(output).split("\n"),
-            openDialog: "forum",
             timestamp: new Date(),
           };
         }
@@ -1026,7 +1011,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1055,7 +1039,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Report resolved`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1074,7 +1057,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Post ${post.isPinned ? "pinned" : "unpinned"}`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1093,7 +1075,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Thread ${(post as any).isLocked ? "locked" : "unlocked"}`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1112,7 +1093,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Member '${handle}' banned`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1131,7 +1111,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Member '${handle}' unbanned`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1150,7 +1129,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Post deleted`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1175,7 +1153,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: `✓ Post updated`,
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1209,7 +1186,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1247,7 +1223,6 @@ export class SocialCommandsModule implements CommandModule {
         return {
           success: true,
           output: render(output).split("\n"),
-          openDialog: "forum",
           timestamp: new Date(),
         };
       }
@@ -1499,7 +1474,6 @@ export class SocialCommandsModule implements CommandModule {
             `Retrieved ${historyResult.data?.messages?.length || 0} messages with contact`,
           ],
           data: { messages: historyResult.data?.messages || [] },
-          openDialog: "chat",
           timestamp: new Date(),
         };
       } catch (error) {
@@ -1520,7 +1494,6 @@ export class SocialCommandsModule implements CommandModule {
           success: true,
           output: ["Chat contacts loaded."],
           data: { contacts: contactsResult.data?.contacts || [] },
-          openDialog: "chat",
           timestamp: new Date(),
         };
       } catch (error) {

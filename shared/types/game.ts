@@ -45,7 +45,12 @@ export interface CommandResult {
   error?: string;
   timestamp: Date;
   executionTime?: number;
-  openDialog?: "mail" | "chat" | "forum";
+  // `openDialog` DELETED 2026-12-22 (MD5): 27 server results asked the client
+  // to open mail/chat/forum. Most were unreachable (the client routes those
+  // commands to a dialog before the server sees them); the reachable ones
+  // (`contact`, `inbox <x>`) opened a dialog over the answer the terminal had
+  // just printed. Dialogs are the CLIENT's call: a bare dialog command, a
+  // click, a shortcut, or an incoming chat (Terminal.maybeOpenChatFor).
   terminalId?: string;
   suggestedCommand?: string;
   soundEvent?: "submit" | "success" | "error" | "connected" | "hackSuccess" | "processComplete" | "levelUp" | "alert" | "notification";
