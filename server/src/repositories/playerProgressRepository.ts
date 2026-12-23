@@ -38,6 +38,7 @@ import { EventEmitter } from "events";
 import { Prisma, PrismaClient, type PlayerProgress } from "@prisma/client";
 import { Logger } from "pino";
 import { LOGGER, PRISMA_CLIENT } from "../di/tokens";
+import { SKILL_POINTS_PER_LEVEL } from "../config/gameBalance";
 
 /**
  * Anything with the Prisma model methods on it — the real client or an
@@ -345,13 +346,21 @@ export class PlayerProgressRepository extends EventEmitter {
     // internal listener fires twice. The conditional update is already the
     // arbiter: exactly one writer matches `level < newLevel` and raises it, and
     // that writer is the one entitled to announce it.
+    //
+    // MD8: the raising writer also grants the free skill points for the levels
+    // it raised. `level` on the right of SET is the row's OLD value (Postgres
+    // evaluates SET against the pre-update row), so a racing writer that got
+    // part of the way first is credited for its part and this one for the rest
+    // — never both for the same level.
     let raised = false;
     if (newLevel > previousLevel) {
-      const rows = await db.playerProgress.updateMany({
-        where: { userId, level: { lt: newLevel } },
-        data: { level: newLevel },
-      });
-      raised = rows.count > 0;
+      const count = await db.$executeRaw`
+        UPDATE player_progress
+           SET skill_points = skill_points + (${newLevel}::int - level) * ${SKILL_POINTS_PER_LEVEL}::int,
+               level = ${newLevel}::int
+         WHERE user_id = ${userId} AND level < ${newLevel}::int
+      `;
+      raised = count > 0;
     }
 
     const level = Math.max(previousLevel, newLevel);
@@ -432,6 +441,62 @@ export class PlayerProgressRepository extends EventEmitter {
       result[skill] = await this.addSkill(userId, skill, delta, tx);
     }
     return result;
+  }
+
+  // ── FREE SKILL POINTS (MD8) ───────────────────────────────────────────
+
+  /**
+   * Add to the free pool (mission `skillPoints` rewards, the dungeon's intel
+   * package). Level-ups add theirs inside `addExperience`. Returns the new pool.
+   */
+  public async addSkillPoints(userId: string, amount: number, tx?: PrismaLike): Promise<number> {
+    if (!Number.isInteger(amount) || amount <= 0) {
+      throw new Error(`addSkillPoints: amount must be a positive integer, got ${amount}`);
+    }
+    const rows = await this.db(tx).$queryRaw<{ value: number }[]>`
+      UPDATE player_progress SET skill_points = skill_points + ${amount}::int
+       WHERE user_id = ${userId}
+      RETURNING skill_points AS value
+    `;
+    if (!rows[0]) {
+      this.logger.debug({ userId, amount }, "addSkillPoints: no PlayerProgress row");
+      return 0;
+    }
+    return rows[0].value;
+  }
+
+  /**
+   * Spend `amount` free points on `skill` — all or nothing, in ONE statement:
+   * the pool must cover it and the skill must have the headroom, both checked
+   * against the row version being written. Two concurrent spends cannot
+   * overdraw the pool, and a point is never spent into a skill already at 100
+   * (the clamp in `addSkill` would silently eat it).
+   */
+  public async allocateSkillPoints(
+    userId: string,
+    skill: SkillName,
+    amount: number,
+  ): Promise<{ ok: true; value: number; pool: number } | { ok: false; pool: number; value: number }> {
+    if (!Number.isInteger(amount) || amount <= 0) {
+      throw new Error(`allocateSkillPoints: amount must be a positive integer, got ${amount}`);
+    }
+    const column = SKILL_COLUMNS[skill];
+    if (!column) throw new Error(`allocateSkillPoints: unknown skill "${skill}"`);
+    const rows = await this.prisma.$queryRawUnsafe<{ value: number; pool: number }[]>(
+      `UPDATE player_progress
+          SET skill_points = skill_points - $1::int, "${column}" = "${column}" + $1::int
+        WHERE user_id = $2 AND skill_points >= $1::int AND "${column}" + $1::int <= $3::int
+       RETURNING "${column}" AS value, skill_points AS pool`,
+      amount,
+      userId,
+      SKILL_MAX,
+    );
+    if (rows[0]) {
+      this.announce({ userId, skill: { name: skill, value: rows[0].value } });
+      return { ok: true, value: rows[0].value, pool: rows[0].pool };
+    }
+    const cur = await this.get(userId);
+    return { ok: false, pool: cur?.skillPoints ?? 0, value: cur?.[skill] ?? 0 };
   }
 
   // ── COUNTERS ──────────────────────────────────────────────────────────

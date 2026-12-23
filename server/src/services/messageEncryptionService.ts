@@ -17,6 +17,7 @@ import { LOGGER, PLAYER_PROGRESS_REPOSITORY } from "../di/tokens";
 import type PlayerProgressRepository from "../repositories/playerProgressRepository";
 
 import type { MessageOperationResult, EncryptionResult } from "./messageService";
+import { bandForChance, skillAward } from "../utils/skillAward";
 
 import {
   encryptContent as encryptPayload,
@@ -286,14 +287,11 @@ export class MessageEncryptionService {
       if (success) {
         // Award XP for successful crack
         const xpGain = message.encryptionLevel! * 10;
-        // D8 — the `Math.min(2, encryptionLevel)` here caps the GRANT, not the
-        // resulting skill, so cryptography had no 100 ceiling on this path at
-        // all. D5 — the XP now goes through the repository so `level` tracks it.
-        await this.playerProgress.addSkill(
-          userId,
-          "cryptography",
-          Math.min(2, message.encryptionLevel!),
-        );
+        // MD8: by the chance this attempt had. It was `min(2, encryptionLevel)`,
+        // so a level-5 message taught a cryptography-90 player as much as a
+        // novice. D5 — the XP goes through the repository so `level` tracks it.
+        const skillGained = skillAward(bandForChance(successChance / 100), { success: true });
+        if (skillGained > 0) await this.playerProgress.addSkill(userId, "cryptography", skillGained);
         await this.playerProgress.addExperience(userId, xpGain);
 
         // Actually decrypt the content using the stored encryption key
@@ -315,7 +313,7 @@ export class MessageEncryptionService {
           data: {
             content: decryptedContent,
             xpGained: xpGain,
-            skillGained: Math.min(2, message.encryptionLevel!),
+            skillGained,
           },
         };
       } else {

@@ -4,6 +4,7 @@ import type { HackAttempt, HackResult, HackSessionInfo, MinigameChallenge, Playe
 import { HackMethod } from "../types/game";
 import { injectable, inject } from "tsyringe";
 import { safeExecute } from "../utils/safeExecute";
+import { bandForChance, skillAward } from "../utils/skillAward";
 import { Logger } from "pino";
 import { BACKDOOR_SERVICE, LOGGER, MISSION_INTEGRATION_SERVICE, PERSONA_SERVICE, PLAYER_PROGRESS_REPOSITORY, PROGRESS_SERVICE, REPUTATION_ENGINE, SERVER_SERVICE, TRACE_SERVICE, WARFARE_SERVICE, HACK_COUNTERMEASURE_SERVICE, FILE_SERVICE } from "../di/tokens";
 import { getService } from "../di/resolve";
@@ -267,6 +268,7 @@ class HackService extends EventEmitter {
         serverName: server.name,
         tools,
         successRate: calculation.successRate,
+        detectionRate: calculation.detectionRate,
       });
 
       const executionTime = Date.now() - startTime;
@@ -1026,6 +1028,7 @@ class HackService extends EventEmitter {
       serverName: server.name,
       tools: session.tools,
       successRate: calculation.successRate,
+      detectionRate: finalDetectionRate,
       factionId: server.factionId,
       layersSolved,
       totalLayers,
@@ -1160,6 +1163,8 @@ class HackService extends EventEmitter {
     serverName: string;
     tools: string[];
     successRate: number;
+    /** The probability the detection roll used (MD8: stealth is judged by it). */
+    detectionRate: number;
     factionId?: string | null;
     layersSolved?: number;
     totalLayers?: number;
@@ -1179,6 +1184,7 @@ class HackService extends EventEmitter {
       serverName,
       tools,
       successRate,
+      detectionRate,
       factionId,
       layersSolved,
       totalLayers,
@@ -1263,12 +1269,13 @@ class HackService extends EventEmitter {
     }
 
     // 6. Award experience
-    await this.awardExperience(
-      attackerId,
+    await this.awardExperience(attackerId, {
       successRate,
-      result.success,
-      xpMultiplier ?? 1,
-    );
+      detectionRate,
+      success: result.success,
+      detected,
+      multiplier: xpMultiplier ?? 1,
+    });
 
     // 7. Security alert via ServerService (if detected)
     if (detected) {
@@ -1593,16 +1600,34 @@ class HackService extends EventEmitter {
    */
   private async awardExperience(
     attackerId: string,
-    difficulty: number,
-    success: boolean,
-    multiplier = 1,
+    outcome: {
+      /** The chance this attempt had — the player-relative difficulty. */
+      successRate: number;
+      /** The chance it had of being noticed. */
+      detectionRate: number;
+      success: boolean;
+      detected: boolean;
+      multiplier?: number;
+    },
   ): Promise<void> {
     await safeExecute({
       fn: async () => {
-        const baseHackGain = success ? Math.ceil(difficulty * 2) : 1;
-        const baseStealthGain = Math.ceil(difficulty * 1.5);
-        const hackingGain = Math.ceil(baseHackGain * multiplier);
-        const stealthGain = Math.ceil(baseStealthGain * multiplier);
+        // ── MD8: relative awards (utils/skillAward) ─────────────────────────
+        // This took `successRate` in a parameter named `difficulty` and paid
+        // `ceil(difficulty * 2)`: +2 for an easy hack, +1 for a hard one —
+        // exactly inverted — and +1 or +2 stealth on EVERY attempt, caught or
+        // not. Now hacking pays by how hard the target was for you (a hard
+        // failure still teaches 1), and stealth only when you went unnoticed,
+        // by how likely you were to be noticed.
+        const multiplier = outcome.multiplier ?? 1;
+        const hackingGain = skillAward(bandForChance(outcome.successRate), {
+          success: outcome.success,
+          multiplier,
+          failureTeaches: true,
+        });
+        const stealthGain = outcome.detected
+          ? 0
+          : skillAward(bandForChance(1 - outcome.detectionRate), { success: true, multiplier });
 
         // ── D8: the cap is the database's job ──────────────────────────────
         // This was `increment: Math.min(gain, 100 - progress.hacking)` with
@@ -1623,7 +1648,7 @@ class HackService extends EventEmitter {
         // levelling anyone up.
         const xp = await this.playerProgress.addExperience(
           attackerId,
-          Math.ceil((success ? 50 : 10) * multiplier),
+          Math.ceil((outcome.success ? 50 : 10) * multiplier),
         );
         if (xp.leveledUp) {
           this.emit("player:levelup", {

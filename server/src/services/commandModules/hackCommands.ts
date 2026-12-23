@@ -28,6 +28,7 @@ import { successResult, errorResult, lockedPathRefusal, refreshComputerSpec } fr
 import logger from "../../logger";
 import { publicChallenge } from "../../utils/publicChallenge";
 import { backdoors as backdoorsSvc, hacks, memory, messageEncryption, missionIntegration, servers, shop, traces } from "./deps";
+import { bandForChance, skillAward, skillAwardLine, trainForDifficulty } from "../../utils/skillAward";
 
 /**
  * HackCommandsModule
@@ -1050,15 +1051,10 @@ export class HackCommandsModule implements CommandModule {
         );
       }
 
-      // Award XP
-      const xpGain = 5 + (crackSession.challenge.difficulty * 2) + (isCorrect ? 5 : 0);
+      // MD8: by the chance this attempt had (was a flat 5 + 2×difficulty, +5).
+      const gained = skillAward(bandForChance(finalChance), { success: true });
       try {
-        // D8 — previously uncapped.
-        await context.playerProgress.addSkill(
-          context.userId,
-          "cryptography",
-          xpGain,
-        );
+        if (gained > 0) await context.playerProgress.addSkill(context.userId, "cryptography", gained);
       } catch (err) { logger.warn({ err }, "hackCommands.handleCrackStrategy: non-critical step failed"); }
 
       activeFileCrackSessions.delete(context.userId);
@@ -1068,7 +1064,7 @@ export class HackCommandsModule implements CommandModule {
         success: true,
         output: `Encryption cracked! ${strategyLabel}\n` +
           `File '${crackSession.challenge.metadata?.fileName}' is now readable.\n` +
-          `+${xpGain} cryptography XP`,
+          skillAwardLine("cryptography", gained),
         data: { fileAccessResolved: true },
         timestamp: new Date(),
       };
@@ -1266,20 +1262,20 @@ export class HackCommandsModule implements CommandModule {
       // Remove protection
       await context.fileService.setNodeFlags(stormSession.fileId, { isProtected: false });
 
-      // Award big XP
+      // MD8: relative to each skill (was a flat +25 cryptography, +15 hacking:
+      // four storms maxed a skill).
+      const gained = { cryptography: 0, hacking: 0 };
       try {
-        // D8 — previously uncapped on both columns.
-        await context.playerProgress.addSkills(context.userId, {
-          cryptography: 25,
-          hacking: 15,
-        });
+        const d = stormSession.challenge.difficulty;
+        gained.cryptography = await trainForDifficulty(context.playerProgress, context.userId, "cryptography", d);
+        gained.hacking = await trainForDifficulty(context.playerProgress, context.userId, "hacking", d);
       } catch (err) { logger.warn({ err }, "hackCommands.handleCrackStormSubmit: non-critical step failed"); }
 
       return {
         success: true,
         output: "PROTECTION BREACHED.\n" +
           `File '${stormSession.filePath.split("/").pop()}' is now accessible.\n` +
-          "+25 cryptography XP, +15 hacking XP",
+          `${skillAwardLine("cryptography", gained.cryptography)}\n${skillAwardLine("hacking", gained.hacking)}`,
         data: { fileAccessResolved: true },
         timestamp: new Date(),
       };

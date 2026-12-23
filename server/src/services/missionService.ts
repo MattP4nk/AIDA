@@ -1288,7 +1288,7 @@ class MissionService extends EventEmitter {
       this.cacheService.del(`mission:${missionId}`);
 
       // Grant rewards
-      await this.grantRewards(userId, rewards);
+      await this.grantRewards(userId, rewards, { type: mission.type, difficulty: mission.difficulty });
 
       // Roll for bonus token drop
       try {
@@ -1480,6 +1480,8 @@ class MissionService extends EventEmitter {
   public async grantRewards(
     userId: string,
     rewards: MissionRewards,
+    /** MD8: what was completed — its type names the skill it trains. */
+    mission?: { type: string; difficulty: number },
   ): Promise<void> {
     try {
       // ── D5: increments, not absolute writes ────────────────────────────
@@ -1546,12 +1548,30 @@ class MissionService extends EventEmitter {
         }
       }
 
+      // ── MD8: skills ────────────────────────────────────────────────────
+      // Free points: the toast below has announced "+N Skill Points" all along
+      // and nothing granted them. Directed: the mission's skill, by how hard
+      // `difficulty × 10` was against the player's level in it.
+      const freePoints = Math.floor(rewards.skillPoints ?? 0);
+      if (freePoints > 0) {
+        await this.playerProgress.addSkillPoints(userId, freePoints);
+      }
+      let directed: { skill: SkillName; points: number } | null = null;
+      const trained = mission ? MISSION_SKILL[mission.type] : undefined;
+      if (mission && trained) {
+        directed = {
+          skill: trained,
+          points: await trainForDifficulty(this.playerProgress, userId, trained, mission.difficulty),
+        };
+      }
+
       // Send reward notification toast
-      if (this.io && (rewards.xp > 0 || rewards.credits > 0)) {
+      if (this.io && (rewards.xp > 0 || rewards.credits > 0 || freePoints > 0 || (directed?.points ?? 0) > 0)) {
         const parts: string[] = [];
         if (rewards.xp > 0) parts.push(`+${rewards.xp} XP`);
         if (rewards.credits > 0) parts.push(`+${rewards.credits} Credits`);
-        if (rewards.skillPoints && rewards.skillPoints > 0) parts.push(`+${rewards.skillPoints} Skill Points`);
+        if (directed && directed.points > 0) parts.push(`+${directed.points} ${SKILL_LABEL[directed.skill]}`);
+        if (freePoints > 0) parts.push(`+${freePoints} Skill Points (spend: skills allocate)`);
         await notifyUser(this.io, userId, {
           type: "reward",
           category: "mission",
@@ -1955,6 +1975,8 @@ import { requiredObjectivesComplete } from "../utils/missionCompletion";
 import { BASELINE_COMPLETION_BONUS, MAX_ACTIVE_MISSIONS, MISSION_EXPIRATION_INTERVAL_MS } from "../config/gameBalance";
 import { boundMissionRewards, boundMissionDifficulty } from "../utils/missionRewards";
 import { resolveIdOrPrefix } from "../utils/idPrefix";
+import { MISSION_SKILL, SKILL_LABEL, trainForDifficulty } from "../utils/skillAward";
+import type { SkillName } from "../repositories/playerProgressRepository";
 export const missionService = new Proxy({} as MissionService, {
   get(_target, prop) {
     const instance = container.resolve(MISSION_SERVICE as any);

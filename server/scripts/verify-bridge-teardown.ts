@@ -50,6 +50,8 @@ async function main() {
   let foreignFired = 0;
   const foreign = () => { foreignFired++; };
 
+  /** The handlers the bridge registered — captured in BT-1, read in BT-2. */
+  let bridgeHandlers = new Set<unknown>();
   console.log("\nBT-1 — a foreign subscriber survives shutdown");
   {
     const bridgeProgress = progressRepo.listenerCount("progress:changed");
@@ -65,24 +67,31 @@ async function main() {
     missionRepo.on("missions:changed", foreign);
     shop.on("purchase:complete", foreign);
 
-    gsm.stop();
+    // Exact sets, not counts: the bridge is not the only subscriber on these
+    // buses (MD8, 2026-12-23: MissionIntegrationService listens on
+    // progress:changed for skill objectives). What stop() must do is remove
+    // exactly the handlers the bridge registered and leave every other one.
+    bridgeHandlers = new Set<unknown>((gsm.bridgeSubscriptions as Array<{ handler: unknown }>).map((b) => b.handler));
+    const buses: Array<[string, any, string]> = [
+      ["progress", progressRepo, "progress:changed"],
+      ["mission", missionRepo, "missions:changed"],
+      ["shop", shop, "purchase:complete"],
+    ];
+    const others = new Map(buses.map(([name, bus, ev]) =>
+      [name, (bus.listeners(ev) as unknown[]).filter((h) => !bridgeHandlers.has(h))]));
 
-    check(
-      "the foreign progress listener is still registered",
-      progressRepo.listenerCount("progress:changed") === 1,
-      `${progressRepo.listenerCount("progress:changed")} listeners left — ` +
-      "removeAllListeners takes every subscriber, not just the bridge's",
-    );
-    check(
-      "the foreign mission listener is still registered",
-      missionRepo.listenerCount("missions:changed") === 1,
-      `${missionRepo.listenerCount("missions:changed")}`,
-    );
-    check(
-      "the foreign shop listener is still registered",
-      shop.listenerCount("purchase:complete") === 1,
-      `${shop.listenerCount("purchase:complete")}`,
-    );
+    gsm.stop();
+    const sameSet = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((h) => b.includes(h));
+
+    for (const [name, bus, ev] of buses) {
+      const left = bus.listeners(ev) as unknown[];
+      check(
+        `every non-bridge ${name} listener is still registered (the probe included)`,
+        sameSet(left, others.get(name)!) && left.includes(foreign),
+        `${left.length} left, ${others.get(name)!.length} expected — ` +
+        "removeAllListeners takes every subscriber, not just the bridge's",
+      );
+    }
 
     // Registered is not the same as working.
     foreignFired = 0;
@@ -98,19 +107,11 @@ async function main() {
 
   console.log("\nBT-2 — but the bridge's own subscriptions ARE gone");
   {
-    check(
-      "the bridge no longer listens for progress changes",
-      progressRepo.listenerCount("progress:changed") === 1,
-      "exactly the foreign one remains, so stop() removed its own and nothing else",
-    );
-    check(
-      "nor for mission changes",
-      missionRepo.listenerCount("missions:changed") === 1,
-    );
-    check(
-      "nor for shop events",
-      shop.listenerCount("purchase:complete") === 1,
-    );
+    const still = (bus: any, ev: string) => (bus.listeners(ev) as unknown[]).filter((h) => bridgeHandlers.has(h)).length;
+    check("PRECONDITION: the bridge's handlers were captured", bridgeHandlers.size >= 3, `${bridgeHandlers.size}`);
+    check("the bridge no longer listens for progress changes", still(progressRepo, "progress:changed") === 0);
+    check("nor for mission changes", still(missionRepo, "missions:changed") === 0);
+    check("nor for shop events", still(shop, "purchase:complete") === 0);
   }
 
   console.log("\nBT-3 — the teardown is scoped, not blanket");

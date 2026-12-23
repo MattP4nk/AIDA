@@ -1228,10 +1228,8 @@ Respond ONLY with JSON:
           await this.playerProgress.addExperience(userId, data.xp);
         }
         if (data.skillPoints > 0) {
-          await db.client.playerProgress.updateMany({
-            where: { userId },
-            data: { skillPoints: { increment: data.skillPoints } },
-          });
+          // MD8: through the repository, the one writer of the free pool.
+          await this.playerProgress.addSkillPoints(userId, Math.floor(data.skillPoints));
         }
       }
       },

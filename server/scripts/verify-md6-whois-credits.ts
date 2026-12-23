@@ -227,7 +227,13 @@ async function main() {
     const right = await run("whois.extract", (answer ?? "").split(" "));
     check("the real answer decrypts the wallet", right.success && right.output.includes(N) && right.data?.fileAccessResolved === true, right.output);
     const after = (await prisma.playerProgress.findUnique({ where: { userId: viewer.id } }))!.socialEng;
-    check("  and trains social eng by 3 + difficulty", after - before === 9, `${before} -> ${after}`);
+    // MD8 (2026-12-23): by the relative bands, not the old flat 3 + difficulty.
+    const { bandForDifficulty, skillAward } = await import("../src/utils/skillAward");
+    const d = Number(ch?.difficulty);
+    check("PRECONDITION: the challenge carries its difficulty", Number.isFinite(d) && d >= 1, String(ch?.difficulty));
+    const expected = skillAward(bandForDifficulty(d, before), { success: true });
+    check("  and trains social eng by the MD8 band", after - before === expected, `${before} -> ${after}, expected +${expected}`);
+    check("  and says so", expected > 0 ? right.output.includes(`+${expected} Social Eng`) : /No Social Eng gained/.test(right.output), right.output);
     const gone = await run("whois.extract", (answer ?? "").split(" "));
     check("  the crack is spent (no replay)", !gone.success && /No wallet crack/.test(gone.output), gone.output);
     // Exhaustion: difficulty 6 -> 2 attempts.

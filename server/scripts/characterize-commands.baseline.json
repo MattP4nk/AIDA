@@ -39,7 +39,7 @@
   },
   "05:playerInfoCommands:skills": {
     "dataKeys": null,
-    "output": "╔══════════════════════════════════════════════╗\n║ PLAYER SKILLS                                ║\n╠══════════════════════════════════════════════╣\n║   Hacking:            [█░░░░░░░░░] <pct>  10/1 ║\n║   Networking:         [█░░░░░░░░░] <pct>  10/1 ║\n║   Cryptography:       [█░░░░░░░░░] <pct>   5/10 ║\n║   Stealth:            [█░░░░░░░░░] <pct>  10/1 ║\n║   Social Eng:         [█░░░░░░░░░] <pct>   5/10 ║\n║   Forensics:          [█░░░░░░░░░] <pct>   5/10 ║\n╚══════════════════════════════════════════════╝",
+    "output": "╔══════════════════════════════════════════════╗\n║ PLAYER SKILLS                                ║\n╠══════════════════════════════════════════════╣\n║   Hacking:            [█░░░░░░░░░] <pct>  10/1 ║\n║   Networking:         [█░░░░░░░░░] <pct>  10/1 ║\n║   Cryptography:       [█░░░░░░░░░] <pct>   5/10 ║\n║   Stealth:            [█░░░░░░░░░] <pct>  10/1 ║\n║   Social Eng:         [█░░░░░░░░░] <pct>   5/10 ║\n║   Forensics:          [█░░░░░░░░░] <pct>   5/10 ║\n║   Free points:        0                      ║\n╚══════════════════════════════════════════════╝",
     "outputType": "string",
     "success": true
   },

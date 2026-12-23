@@ -21,6 +21,7 @@ import { generateMemoryTraceChallenge, validateAnswer } from "../hackMinigameGen
 import logger from "../../logger";
 import { publicChallenge } from "../../utils/publicChallenge";
 import { servers } from "./deps";
+import { skillAwardLine, trainForDifficulty } from "../../utils/skillAward";
 
 // ═══════════════════════════════════════════════════════════════════
 // Session Management
@@ -269,21 +270,17 @@ export class FileAccessCommandsModule implements CommandModule {
         (session as any).revealedFileIds = updated;
       }
 
-      // Award forensics XP
+      // MD8: relative to forensics (was a flat 5 + difficulty).
+      let gained = 0;
       try {
-        // D8 — previously uncapped.
-        await context.playerProgress.addSkill(
-          context.userId,
-          "forensics",
-          5 + sweepSession.challenge.difficulty,
-        );
+        gained = await trainForDifficulty(context.playerProgress, context.userId, "forensics", sweepSession.challenge.difficulty);
       } catch (err) { logger.warn({ err }, "fileAccessCommands.handleSweepReveal: non-critical step failed"); }
 
       activeSweepSessions.delete(context.userId);
       return {
         success: true,
         output: `Sweep successful! ${sweepSession.hiddenFileIds.length} hidden entries revealed.\n` +
-          "Use 'ls -a' to see them.",
+          "Use 'ls -a' to see them.\n" + skillAwardLine("forensics", gained),
         data: { fileAccessResolved: true },
         timestamp: new Date(),
       };
@@ -401,10 +398,12 @@ export class FileAccessCommandsModule implements CommandModule {
       if (!(await context.fileService.grantBreach(context.userId, breach.serverId, breach.dirId))) {
         return resolved("You are no longer connected to that server. Breach lost.", false);
       }
+      // MD8: relative to hacking (was a flat 5 + difficulty).
+      let gained = 0;
       try {
-        await context.playerProgress.addSkill(context.userId, "hacking", 5 + breach.challenge.difficulty);
+        gained = await trainForDifficulty(context.playerProgress, context.userId, "hacking", breach.challenge.difficulty);
       } catch (err) { logger.warn({ err }, "fileAccessCommands.handleBreachExtract: non-critical step failed"); }
-      return resolved(`${feedback}\n${breach.path} is open until you leave this server.`, true);
+      return resolved(`${feedback}\n${breach.path} is open until you leave this server.\n${skillAwardLine("hacking", gained)}`, true);
     }
 
     breach.attemptsLeft--;

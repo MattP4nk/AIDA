@@ -11,6 +11,7 @@ import {
 } from "./asciiBox";
 import { ai, fragments, servers, users } from "./deps";
 import logger from "../../logger";
+import { bandForChance, skillAward, skillAwardLine } from "../../utils/skillAward";
 
 
 export class FragmentCommandsModule implements CommandModule {
@@ -651,14 +652,11 @@ export class FragmentCommandsModule implements CommandModule {
       // Remove protection — fragment survives
       await context.fileService.setNodeFlags(fileNode.id, { isProtected: false });
 
-      // Award XP
+      // MD8: by the chance this attempt had. It was a flat +20 (D8 capped the
+      // result at 100; the award itself stayed a farming loop).
+      const gained = skillAward(bandForChance(successChance), { success: true });
       try {
-        // D8 — this was `increment: 20` with NO CAP AT ALL, and the audit
-        // called it out specifically: `fragment.crack`'s success chance is
-        // `0.4 + (hacking/100)*0.3` and is unclamped, so an uncapped +20 per
-        // success was an unbounded skill-farming loop. The repository clamps to
-        // 0..100 inside the UPDATE.
-        await context.playerProgress.addSkill(context.userId, "hacking", 20);
+        if (gained > 0) await context.playerProgress.addSkill(context.userId, "hacking", gained);
       } catch (err) { logger.warn({ err }, "fragmentCommands.handleFragmentCrack: non-critical step failed"); }
 
       return {
@@ -667,7 +665,7 @@ export class FragmentCommandsModule implements CommandModule {
           "The fragment pulses with energy...\n" +
           "Protection layer SHATTERED.\n" +
           `File '${fileName}' is now accessible.\n` +
-          "Fragment intact. +20 hacking XP.",
+          `Fragment intact. ${skillAwardLine("hacking", gained)}`,
         renderMode: "cinematic" as const,
         timestamp: new Date(),
       };

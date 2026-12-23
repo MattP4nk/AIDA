@@ -310,7 +310,7 @@ export const OBJECTIVE_TYPES: Map<string, ObjectiveTypeDefinition> = new Map<
     },
   ],
 
-  // ── Progression (tracked by onSkillUpdate / onCreditsTransaction) ───
+  // ── Progression (tracked by onSkillLevel / onXpGained / onCreditsTransaction) ───
 
   [
     "skill_level",
@@ -318,7 +318,7 @@ export const OBJECTIVE_TYPES: Map<string, ObjectiveTypeDefinition> = new Map<
       type: "skill_level",
       description: "Reach a skill level",
       progressType: "count",
-      trackedBy: "onSkillUpdate",
+      trackedBy: "onSkillLevel",
       requiredMetadata: ["skill"],
       exampleTarget: 5,
     },
@@ -329,7 +329,7 @@ export const OBJECTIVE_TYPES: Map<string, ObjectiveTypeDefinition> = new Map<
       type: "gain_xp",
       description: "Gain experience points",
       progressType: "count",
-      trackedBy: "onSkillUpdate",
+      trackedBy: "onXpGained",
       requiredMetadata: [],
       exampleTarget: 1000,
     },
@@ -530,30 +530,6 @@ export const OBJECTIVE_TYPES: Map<string, ObjectiveTypeDefinition> = new Map<
     },
   ],
 ]);
-
-// ---------------------------------------------------------------------------
-// Reverse-Lookup: Hook → Objective Types
-// ---------------------------------------------------------------------------
-
-/**
- * Reverse lookup map from `MissionIntegrationService` hook name to the array
- * of objective type keys it is responsible for tracking.
- *
- * Built automatically from {@link OBJECTIVE_TYPES} so it never drifts out of
- * sync with the canonical list.
- */
-export const OBJECTIVE_TYPES_BY_HOOK: Map<string, string[]> = (() => {
-  const hookMap = new Map<string, string[]>();
-  for (const [key, def] of OBJECTIVE_TYPES) {
-    const existing = hookMap.get(def.trackedBy);
-    if (existing) {
-      existing.push(key);
-    } else {
-      hookMap.set(def.trackedBy, [key]);
-    }
-  }
-  return hookMap;
-})();
 
 // ---------------------------------------------------------------------------
 // Category Groupings

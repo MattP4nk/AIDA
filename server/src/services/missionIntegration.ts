@@ -1,6 +1,8 @@
 import { injectable, inject } from "tsyringe";
 import { db } from "../database/client";
-import { MISSION_SERVICE, LOGGER, FACTION_KNOWLEDGE_SERVICE } from "../di/tokens";
+import { MISSION_SERVICE, LOGGER, FACTION_KNOWLEDGE_SERVICE, PLAYER_PROGRESS_REPOSITORY } from "../di/tokens";
+import type PlayerProgressRepository from "../repositories/playerProgressRepository";
+import type { ProgressChange } from "../repositories/playerProgressRepository";
 import MissionService from "./missionService";
 import type { Logger } from "pino";
 import type { FactionKnowledgeService } from "./factionKnowledgeService";
@@ -86,8 +88,21 @@ export class MissionIntegrationService {
     @inject(MISSION_SERVICE) private missionService: MissionService,
     @inject(FACTION_KNOWLEDGE_SERVICE)
     factionKnowledgeService?: FactionKnowledgeService,
+    @inject(PLAYER_PROGRESS_REPOSITORY)
+    progressRepo?: PlayerProgressRepository,
   ) {
     this.factionKnowledge = factionKnowledgeService || null;
+    // MD8: `skill_level` objectives ("reach Hacking 30") are fed by the
+    // repository's own change event, which every skill write announces. They
+    // used to hang off `rewards:xp_granted`, whose only emitter sends
+    // skillName "general" and the player's LEVEL — no objective's
+    // `metadata.skill` could ever match, so none could complete.
+    progressRepo?.on("progress:changed", (change: ProgressChange) => {
+      if (!change.skill) return;
+      this.onSkillLevel(change.userId, change.skill.name, change.skill.value).catch((err) =>
+        this.logger.error({ err, hook: "progress:changed" }, "Mission integration event listener error"),
+      );
+    });
     // Subscribe to MissionService reward events for objective tracking
     this.missionService.on(
       "rewards:xp_granted",
@@ -97,12 +112,7 @@ export class MissionIntegrationService {
         newLevel: number;
         xpGained: number;
       }) => {
-        this.onSkillUpdate(
-          data.userId,
-          data.skillName,
-          data.newLevel,
-          data.xpGained,
-        ).catch((err) =>
+        this.onXpGained(data.userId, data.xpGained).catch((err) =>
           this.logger.error(
             { err, hook: "rewards:xp_granted" },
             "Mission integration event listener error",
@@ -692,67 +702,42 @@ export class MissionIntegrationService {
   }
 
   /**
-   * Handle skill level up event
-   * Updates objectives: reach skill level, gain XP, etc.
+   * MD8: a skill moved to `value`. Completes any active "reach <skill> N"
+   * objective it now satisfies. `metadata.skill` is compared loosely — AI
+   * missions write "social_engineering" or "Hacking" as readily as "socialEng".
    */
-  public async onSkillUpdate(
-    userId: string,
-    skillName: string,
-    newLevel: number,
-    xpGained: number,
-  ): Promise<void> {
+  public async onSkillLevel(userId: string, skill: string, value: number): Promise<void> {
+    const norm = (x: unknown) => String(x ?? "").toLowerCase().replace(/[^a-z]/g, "").replace(/^socialengineering$/, "socialeng");
+    const missions = await this.getActiveMissionsWithObjectiveTypes(userId, ["skill_level"]);
+    for (const mission of missions) {
+      for (const objective of mission.objectives) {
+        if (objective.type !== "skill_level" || objective.completed) continue;
+        if (norm(objective.metadata?.skill) !== norm(skill)) continue;
+        if (value < Number(objective.target)) continue;
+        await this.missionService.updateObjective(userId, mission.missionId, objective.id, value);
+      }
+    }
+  }
+
+  /**
+   * XP was granted: credits `gain_xp` objectives. (`skill_level` is not
+   * handled here — see onSkillLevel.)
+   */
+  public async onXpGained(userId: string, xpGained: number): Promise<void> {
     await safeExecute({
       fn: async () => {
-        const missions = await this.missionService.getPlayerMissions(userId);
-        const activeMissions = missions.filter((m: any) => m.status === "active");
-
-        for (const mission of activeMissions) {
-          if (!mission.objectives || !Array.isArray(mission.objectives)) continue;
-
+        const missions = await this.getActiveMissionsWithObjectiveTypes(userId, ["gain_xp"]);
+        for (const mission of missions) {
           for (const objective of mission.objectives) {
-            let shouldUpdate = false;
-            let newProgress: number | string | boolean = objective.current;
-            // D3 pass 2: counts are credited as a DELTA, not an absolute
-            // computed from `objective.current` — that read sits outside any
-            // lock, so two concurrent credits collapsed into one.
-            let delta: number | null = null;
-
-            const objType = objective.type as string;
-
-            if (objType === "skill_level") {
-              if (
-                (objective as any).metadata?.skill === skillName &&
-                newLevel >= (objective.target as number)
-              ) {
-                newProgress = newLevel;
-                shouldUpdate = true;
-              }
-            } else if (objType === "gain_xp") {
-              delta = xpGained;
-              shouldUpdate = true;
-            }
-
-            if (shouldUpdate) {
-              if (delta !== null) {
-                await this.missionService.creditObjective(
-                  userId,
-                  mission.missionId,
-                  objective.id,
-                  delta,
-                );
-              } else {
-                await this.missionService.updateObjective(
-                  userId,
-                  mission.missionId,
-                  objective.id,
-                  newProgress,
-                );
-              }
-            }
+            // D3 pass 2: credited as a DELTA, not an absolute computed from
+            // `objective.current` — that read sits outside any lock, so two
+            // concurrent credits collapsed into one.
+            if ((objective.type as string) !== "gain_xp") continue;
+            await this.missionService.creditObjective(userId, mission.missionId, objective.id, xpGained);
           }
         }
       },
-      context: "onSkillUpdate",
+      context: "onXpGained",
       logger: this.logger,
       silent: true,
     })();

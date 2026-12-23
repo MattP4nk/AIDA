@@ -674,3 +674,26 @@ export const REPUTATION_MIN = -100;
 export const REPUTATION_MAX = 100;
 export const REPUTATION_ALLIED_THRESHOLD = 30;
 export const REPUTATION_HOSTILE_THRESHOLD = -30;
+
+// ─── Skill economy (MD8, maintainer decisions 2026-08-31 and 2026-12-23) ─────
+//
+// Two channels. DIRECTED points land in the skill the activity trains, sized
+// by how hard it was FOR THIS PLAYER (utils/skillAward.ts). FREE points (the
+// `skillPoints` pool) come from mission rewards, the dungeon and level-ups, and
+// the player spends them with `skills allocate <skill> <n>`.
+
+/** At or above this chance of success the activity is routine: 0 points. */
+export const SKILL_AWARD_ROUTINE_CHANCE = 0.85;
+/** Below this chance it was genuinely hard for the player: the top award. */
+export const SKILL_AWARD_HARD_CHANCE = 0.5;
+/** The most one activity can teach, AFTER any multiplier (a full breach is ×1.5). */
+export const SKILL_AWARD_MAX = 2;
+/**
+ * A FAILED hack on a hard target still teaches this much; an easy failure
+ * teaches nothing. Only hacks: each attempt costs a cooldown and a detection
+ * roll. A minigame or mission can be failed again at no cost, so a failure
+ * award there would let a player grind a skill up to the challenge's level.
+ */
+export const SKILL_AWARD_HARD_FAILURE = 1;
+/** Free skill points granted per level gained. */
+export const SKILL_POINTS_PER_LEVEL = 1;

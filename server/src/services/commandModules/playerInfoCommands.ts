@@ -27,6 +27,20 @@ import type { MinigameChallenge } from "../../../../shared/types";
 import { publicChallenge } from "../../utils/publicChallenge";
 import type { CreditIntel } from "../../utils/whoisIntel";
 import { achievements, bounties as bountiesSvc, factionKnowledge, factions as factionsSvc, fragments, leaderboard, missionIntegration as missionIntegrationSvc, missions as missionsSvc, presence, servers, topology, users } from "./deps";
+import { SKILL_LABEL, skillAwardLine, trainForDifficulty } from "../../utils/skillAward";
+import type { SkillName } from "../../repositories/playerProgressRepository";
+
+/** What a player may type for each skill in `skills allocate`. */
+const ALLOCATE_SKILL: Readonly<Record<string, SkillName>> = {
+  hacking: "hacking",
+  networking: "networking",
+  cryptography: "cryptography",
+  crypto: "cryptography",
+  stealth: "stealth",
+  socialeng: "socialEng",
+  social: "socialEng",
+  forensics: "forensics",
+};
 
 /**
  * MD6: a `whois.crack` in progress — the wallet of ONE target, per viewer.
@@ -124,9 +138,9 @@ export class PlayerInfoCommandsModule implements CommandModule {
       {
         command: "skills",
         category: "player",
-        description: "Show player skills and levels",
-        usage: "skills",
-        examples: ["skills"],
+        description: "Show your skills and free points; spend free points with 'skills allocate'",
+        usage: "skills [allocate <skill> <points>]",
+        examples: ["skills", "skills allocate hacking 2"],
       },
       {
         command: "players",
@@ -360,9 +374,12 @@ export class PlayerInfoCommandsModule implements CommandModule {
   }
 
   private async handleSkills(
-    _command: Command,
+    command: Command,
     context: CommandContext,
   ): Promise<CommandResult> {
+    if ((command.args?.[0] ?? "").toLowerCase() === "allocate") {
+      return this.handleSkillsAllocate(command.args.slice(1), context);
+    }
     const progress = await context.playerProgress.get(context.userId);
 
     if (!progress) {
@@ -397,16 +414,45 @@ export class PlayerInfoCommandsModule implements CommandModule {
             label: pad("Forensics:", 20),
             value: `${progressBar(progress.forensics / 100)} ${padRight(String(progress.forensics), 3)}/100`,
           },
+          {
+            label: pad("Free points:", 20),
+            value: String(progress.skillPoints),
+          },
         ],
         44,
       ),
-    );
+    ) + (progress.skillPoints > 0 ? "\nSpend free points: skills allocate <skill> <points>" : "");
 
     return {
       success: true,
       output,
       timestamp: new Date(),
     };
+  }
+
+  /**
+   * MD8: spend free skill points. All or nothing — the repository checks the
+   * pool and the skill's headroom inside one UPDATE.
+   */
+  private async handleSkillsAllocate(args: string[], context: CommandContext): Promise<CommandResult> {
+    const usage = "Usage: skills allocate <skill> <points>\n" +
+      "Skills: hacking, networking, cryptography, stealth, socialeng, forensics";
+    const skill = ALLOCATE_SKILL[(args[0] ?? "").toLowerCase()];
+    const raw = args[1] ?? "";
+    const amount = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!skill || !Number.isInteger(amount) || amount <= 0) return errorResult(usage);
+
+    const result = await context.playerProgress.allocateSkillPoints(context.userId, skill, amount);
+    if (result.ok) {
+      return successResult(
+        `${SKILL_LABEL[skill]} ${result.value - amount} → ${result.value}. ` +
+        `${result.pool} free point${result.pool === 1 ? "" : "s"} left.`,
+      );
+    }
+    if (result.pool < amount) {
+      return errorResult(`You have ${result.pool} free point${result.pool === 1 ? "" : "s"}; ${amount} requested.`);
+    }
+    return errorResult(`${SKILL_LABEL[skill]} is ${result.value}/100 — room for ${Math.max(0, 100 - result.value)} more.`);
   }
 
   private async handlePlayers(
@@ -726,10 +772,12 @@ export class PlayerInfoCommandsModule implements CommandModule {
       activeWalletCracks.delete(context.userId);
       const details = await presence().getPlayerDetails(crack.targetId);
       if (!details) return resolved(`${feedback}\nThe wallet vanished before you could read it.`, false);
+      // MD8: relative to social engineering (was a flat 3 + difficulty).
+      let gained = 0;
       try {
-        await context.playerProgress.addSkill(context.userId, "socialEng", 3 + crack.challenge.difficulty);
+        gained = await trainForDifficulty(context.playerProgress, context.userId, "socialEng", crack.challenge.difficulty);
       } catch (err) { logger.warn({ err }, "playerInfoCommands.handleWhoisExtract: non-critical step failed"); }
-      return resolved(`${feedback}\nWallet decrypted: ${crack.targetName} holds ${details.credits} credits.`, true);
+      return resolved(`${feedback}\nWallet decrypted: ${crack.targetName} holds ${details.credits} credits.\n${skillAwardLine("socialEng", gained)}`, true);
     }
 
     crack.attemptsLeft--;

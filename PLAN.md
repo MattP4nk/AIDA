@@ -4824,8 +4824,38 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       Run: `RATE_LIMIT_MAX_REQUESTS=5000 SOCKET_MAX_PER_IP=1000 npm run dev`, then
       `npx tsx scripts/load-test.ts [--steps 10,25,50,100,150] [--step-seconds 90]`. It waits for
       the mission backlog to drain before deleting its players.
-- [ ] **MD8 — Skill economy: relative awards, failures included.** Failing a hard target teaches
-      (+1), failing an easy one does not; missions compare `difficulty * 10` with the named skill.
+- [x] **MD8 — Skill economy: relative awards, failures included. DONE 2026-12-23.** Maintainer
+      picks (2026-12-23): missions train by type; build the free-point pool; minigames under the same
+      bands; stealth only when undetected. One rule, `utils/skillAward.ts` + constants in
+      `gameBalance.ts` (SKILL_AWARD_*): chance ≥0.85 → 0, ≥0.50 → 1, below → 2, capped at 2 after any
+      multiplier. Rolled activities use their own chance; difficulty-only ones use
+      `0.5 + (skill − difficulty×10)/100` (the model message decryption already used).
+      - **Hacks** — the award was exactly inverted (`successRate` in a parameter named `difficulty`:
+        easy +2, hard +1) and paid +1/+2 stealth on every attempt. Now hacking by the attempt's
+        chance, a hard failure teaches 1, stealth only when undetected, by `1 − detectionRate` (both
+        paths now pass the rate their roll used).
+      - **Missions** — `grantRewards(userId, rewards, {type, difficulty})`: hack/mixed→hacking,
+        explore→networking, steal→stealth, social→socialEng; story/tutorial train none.
+      - **Free points** — the toast announced "+N Skill Points" and NOTHING granted them (templates
+        1–5, tutorial 5). Now granted (`addSkillPoints`); level-ups add SKILL_POINTS_PER_LEVEL per
+        level inside the level-raising UPDATE (from the row's old level, so racing grants credit each
+        level once — controlled: the naive form credited 7 for 4 levels); the dungeon goes through
+        the repository. Spend: `skills allocate <skill> <n>` — one UPDATE checks pool and headroom.
+      - **Minigames** — flat +25/+15 (storm), +20 (fragment.crack), 5+2d(+5) (crack), 5+d
+        (sweep/breach), 3+d (whois.extract), min(2,lvl) (decrypt) → the same bands; each prints what
+        it actually awarded. **Failures teach only on hacks**: a minigame or mission can be failed
+        again at no cost, so a failure award there grinds a skill up to the challenge's level.
+      - **Found on the way:** `skill_level` objectives could never complete — their only feed
+        (`rewards:xp_granted`) sent skill "general" and the player's LEVEL. Now fed by the repository's
+        `progress:changed` skill events (`onSkillLevel`, loose skill-name match). `onSkillUpdate` →
+        `onXpGained`. Deleted `OBJECTIVE_TYPES_BY_HOOK` (zero consumers). The `skills` panel row
+        overflowed its box with the hint — moved below.
+      Pinned: verify-md8-skill-economy (38; controls: old hackService 5 red, old missionService 3,
+      old missionIntegration 1, old minigame sites 6, old level raise 2, no pool check 4).
+      Harnesses adjusted: verify-md6-whois-credits now asserts the MD8 band (was the flat 3+d);
+      verify-bridge-teardown compares exact handler SETS — it counted listeners and assumed the
+      bridge was the only subscriber on `progress:changed` (6 red with removeAllListeners). Golden
+      re-recorded: `skills` gained the "Free points" row, nothing else changed.
 - [ ] **MD9 — Deploy target / CI images:** decide after all changes are finished.
 - [ ] **GEN — CONTENT GENERATION CONTROL for a shared world (raised 2026-12-22).** Most players
       share one world, so content should be generated once per world object, not once per
@@ -4929,7 +4959,9 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
 Things the game *advertises* but doesn't do. These are the highest-value additions because the
 UI, copy, and data already exist — only the behaviour is missing.
 
-- [ ] **SKILL ECONOMY — two award channels (maintainer decision 2026-08-31).**
+- [x] **SKILL ECONOMY — two award channels (maintainer decision 2026-08-31). DONE as MD8
+      (2026-12-23)** — steps 1, 3, 4, 6 as written; 2 and 5 superseded: missions name their skill by
+      type and templates keep `skillPoints` as FREE points (now actually granted).
       *Missions grant **defined** skill points (e.g. +10 hacking); levelling up grants **free** points
       the player assigns themselves.* This is the missing half of R8 — the column is absent, but the
       deeper problem is that the whole economy is inert.
