@@ -9,6 +9,8 @@ import {
   boxCenter,
   render,
 } from "./asciiBox";
+import { WALLET_LEVEL_NAMES, WALLET_MAX_LEVEL, WALLET_SECURITY_BY_LEVEL, WALLET_UPGRADE_PRICES } from "../../config/gameBalance";
+import { walletDefence } from "../../utils/whoisIntel";
 import { missionIntegration, users } from "./deps";
 import logger from "../../logger";
 
@@ -21,6 +23,7 @@ import logger from "../../logger";
  *   safevault     — Manage encrypted vault (move files in/out)
  *   honeypot      — Toggle honeypot decoy directory
  *   upgrade       — Purchase defense upgrades
+ *   wallet        — The wallet app: balance, its security, how readable it is (MD6)
  */
 
 export class DefenseCommandsModule implements CommandModule {
@@ -31,6 +34,7 @@ export class DefenseCommandsModule implements CommandModule {
     "safevault",
     "honeypot",
     "upgrade",
+    "wallet",
   ]);
 
   public async execute(
@@ -48,6 +52,8 @@ export class DefenseCommandsModule implements CommandModule {
         return await this.handleHoneypot(command, context);
       case "upgrade":
         return await this.handleUpgrade(command, context);
+      case "wallet":
+        return await this.handleWallet(context);
       default:
         return errorResult(`Unknown command: ${command.command}`);
     }
@@ -104,6 +110,12 @@ export class DefenseCommandsModule implements CommandModule {
     const hpEnabled = progress.homeHoneypot;
     lines.push(boxRow(` Honeypot: ${hpEnabled ? "ACTIVE" : "INACTIVE"}`, W));
     lines.push(boxRow(`   ${hpEnabled ? "Decoy ~/downloads/ folder deployed" : "No decoys — attackers find real files"}`, W));
+    lines.push(boxDivider(W));
+
+    // Wallet app (MD6)
+    const wLevel = progress.homeWallet;
+    lines.push(boxRow(` Wallet: Level ${wLevel} (${WALLET_LEVEL_NAMES[wLevel] ?? "?"})`, W));
+    lines.push(boxRow(`   Hides your balance from whois — strength ${walletDefence(progress.cryptography, wLevel)}`, W));
     lines.push(boxDivider(W));
 
     // Protected folders
@@ -338,6 +350,42 @@ export class DefenseCommandsModule implements CommandModule {
     return errorResult("Usage: honeypot [status|refresh]");
   }
 
+  // ── wallet — the wallet app (MD6) ──
+  //
+  // Maintainer, 2026-12-22: the wallet is "an in game app with some minimal
+  // security that the player could improve". Strength = cryptography + the
+  // app's level bonus; `whois` readers need social eng (plus evidence they hold
+  // on you) to match it, or within 25 of it to try a crack.
+  private async handleWallet(context: CommandContext): Promise<CommandResult> {
+    const progress = await context.playerProgress.get(context.userId);
+    if (!progress) return errorResult("No player data found.");
+    const level = progress.homeWallet;
+    const strength = walletDefence(progress.cryptography, level);
+    const W = 54;
+    const lines: string[] = [];
+    lines.push(boxTop(W));
+    lines.push(boxCenter("WALLET", W));
+    lines.push(boxDivider(W));
+    lines.push(boxRow(` Balance:     ${progress.credits} credits`, W));
+    lines.push(boxRow(` App:         Level ${level} — ${WALLET_LEVEL_NAMES[level] ?? "?"}`, W));
+    lines.push(boxRow(` Strength:    ${strength}  (cryptography ${progress.cryptography} + app ${WALLET_SECURITY_BY_LEVEL[level] ?? 0})`, W));
+    lines.push(boxDivider(W));
+    lines.push(boxRow(` A 'whois' on you shows your balance only to a`, W));
+    lines.push(boxRow(` reader whose social eng reaches ${strength}. Within 25`, W));
+    lines.push(boxRow(` below it they can try to crack the app.`, W));
+    lines.push(boxRow(` Evidence of your hacking against them helps them.`, W));
+    lines.push(boxDivider(W));
+    if (level < WALLET_MAX_LEVEL) {
+      const next = level + 1;
+      lines.push(boxRow(` Next: 'upgrade wallet ${next}' — ${WALLET_LEVEL_NAMES[next]},`, W));
+      lines.push(boxRow(`   ${WALLET_UPGRADE_PRICES[next]}c, strength ${walletDefence(progress.cryptography, next)}`, W));
+    } else {
+      lines.push(boxRow(" Fully upgraded. Training cryptography still helps.", W));
+    }
+    lines.push(boxBottom(W));
+    return successResult(render(lines));
+  }
+
   // ── upgrade — purchase defense upgrades ──
   private async handleUpgrade(command: Command, context: CommandContext): Promise<CommandResult> {
     const defense = command.args[0]?.toLowerCase();
@@ -363,6 +411,10 @@ export class DefenseCommandsModule implements CommandModule {
       lines.push(boxDivider(W));
       lines.push(boxRow(" upgrade honeypot", W));
       lines.push(boxRow("   5000c — decoy files to waste attackers", W));
+      lines.push(boxDivider(W));
+      lines.push(boxRow(" upgrade wallet <2|3|4>", W));
+      lines.push(boxRow(`   L2: ${WALLET_UPGRADE_PRICES[2]}c  L3: ${WALLET_UPGRADE_PRICES[3]}c  L4: ${WALLET_UPGRADE_PRICES[4]}c`, W));
+      lines.push(boxRow("   Hides your balance from whois", W));
       lines.push(boxBottom(W));
       return successResult(render(lines));
     }
@@ -456,7 +508,25 @@ export class DefenseCommandsModule implements CommandModule {
       return successResult(`Honeypot installed! (-${HONEYPOT_PRICE}c)\nDecoy files deployed in ~/downloads/.\nAttackers who target decoys waste time and trigger alerts.`);
     }
 
-    return errorResult(`Unknown defense: ${defense}. Options: firewall, vault, ids, honeypot`);
+    if (defense === "wallet") {
+      const level = parseInt(levelStr || "0");
+      if (level < 2 || level > WALLET_MAX_LEVEL) {
+        return errorResult(`Usage: upgrade wallet <2|3|4> — level 1 is the stock app you already have.`);
+      }
+      if (progress.homeWallet >= level) {
+        return errorResult(`Already at wallet level ${progress.homeWallet}.`);
+      }
+      const price = WALLET_UPGRADE_PRICES[level]!;
+      const bought = await this.purchaseDefense(context, "wallet", level, price);
+      if (!bought.ok) return errorResult(bought.message);
+      missionIntegration().onDefenseEvent(context.userId, "wallet", level).catch((err) => logger.warn({ err }, "defenseCommands.handleUpgrade: onDefenseEvent failed"));
+      return successResult(
+        `Wallet upgraded to Level ${level} (${WALLET_LEVEL_NAMES[level]})! (-${price}c)\n` +
+        `Encryption strength now ${walletDefence(progress.cryptography, level)}. Run 'wallet' to see it.`,
+      );
+    }
+
+    return errorResult(`Unknown defense: ${defense}. Options: firewall, vault, ids, honeypot, wallet`);
   }
 
   /**
@@ -476,7 +546,7 @@ export class DefenseCommandsModule implements CommandModule {
    */
   private async purchaseDefense(
     context: CommandContext,
-    defense: "firewall" | "vault" | "ids" | "honeypot",
+    defense: "firewall" | "vault" | "ids" | "honeypot" | "wallet",
     level: number,
     price: number,
   ): Promise<{ ok: true } | { ok: false; message: string }> {
@@ -565,7 +635,8 @@ export class DefenseCommandsModule implements CommandModule {
       { command: "protect", category: "defense", description: "Toggle protection on a directory", usage: "protect <directory>", examples: ["protect downloads", "protect .vault"] },
       { command: "safevault", category: "defense", description: "Manage encrypted vault", usage: "safevault [status|move <file>|retrieve <file>]", examples: ["safevault status", "safevault move secret.txt", "safevault retrieve secret.txt"] },
       { command: "honeypot", category: "defense", description: "Manage honeypot decoy system", usage: "honeypot [status|refresh]", examples: ["honeypot status", "honeypot refresh"] },
-      { command: "upgrade", category: "defense", description: "Purchase defense upgrades", usage: "upgrade <firewall|vault|ids|honeypot> [level]", examples: ["upgrade firewall 1", "upgrade vault 2", "upgrade ids 3", "upgrade honeypot"] },
+      { command: "upgrade", category: "defense", description: "Purchase defense upgrades", usage: "upgrade <firewall|vault|ids|honeypot|wallet> [level]", examples: ["upgrade firewall 1", "upgrade vault 2", "upgrade ids 3", "upgrade honeypot", "upgrade wallet 2"] },
+      { command: "wallet", category: "defense", description: "Your wallet app: balance, security, and who can read it", usage: "wallet", examples: ["wallet"] },
     ];
   }
 }

@@ -477,6 +477,19 @@ export const WHOIS_TRACE_BONUS = 15;
 /** Evidence can close a gap, not erase skill: the bonus is capped. */
 export const WHOIS_EVIDENCE_BONUS_CAP = 50;
 
+// The wallet is an in-game app (maintainer, 2026-12-22: "keep wallet relatively
+// safe … an in game app with some minimal security that the player could
+// improve"). Its level adds to the owner's cryptography as the defence. Every
+// player starts at level 1 (schema default), so a fresh wallet (5 + 15 = 20
+// against a fresh reader's 5) is crackable, not open.
+/** Security each wallet-app level adds to the owner's cryptography; index = level. */
+export const WALLET_SECURITY_BY_LEVEL: readonly number[] = [0, 15, 25, 40, 60];
+export const WALLET_MAX_LEVEL = 4;
+/** `upgrade wallet <level>` prices; level 1 is the stock app everyone has. */
+export const WALLET_UPGRADE_PRICES: Readonly<Record<number, number>> = { 2: 2500, 3: 6000, 4: 15000 };
+/** What each level is called in `wallet` and `defenses`. */
+export const WALLET_LEVEL_NAMES: readonly string[] = ["", "Stock", "Hardened", "Encrypted", "Cold storage"];
+
 /**
  * First evidence level that earns a bounty. DERIVED, not independent.
  *

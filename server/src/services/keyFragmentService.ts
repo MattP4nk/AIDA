@@ -195,7 +195,7 @@ export class KeyFragmentService extends EventEmitter {
     currentHolder?: string;
     alreadyHeld?: boolean;
   }> {
-    return await safeExecute({
+    const result = await safeExecute({
       fn: async () => {
         return await this.changeFragmentOwnership({
           newOwnerId: userId,
@@ -285,6 +285,64 @@ export class KeyFragmentService extends EventEmitter {
       currentHolder?: string;
       alreadyHeld?: boolean;
     };
+    // Held by someone else: the player has just learned where a piece of AIDA
+    // is and who holds it (`cat` prints "[INTEL] …", the forum emits
+    // story:fragment-intel). That IS the AIDA intel hasFragmentAccess counts.
+    if (!result.claimed && result.currentHolder) {
+      await this.recordFragmentIntel(userId, fragmentId, result.currentHolder, method);
+    }
+    return result;
+  }
+
+  /**
+   * MD6 follow-up: an `aida` IntelligenceReport for a located fragment — once
+   * per player and fragment — then the unlock announcement.
+   *
+   * Before this, nothing in src/ wrote an IntelligenceReport at all, so the
+   * "AIDA intel" half of hasFragmentAccess could never be true in play: a
+   * player told by `cat` exactly where a fragment was still got "Command not
+   * found" from `fragments`. Failures are logged as errors and do not fail the
+   * read that triggered them.
+   */
+  async recordFragmentIntel(userId: string, fragmentId: string, holder: string, method: string): Promise<void> {
+    await safeExecute({
+      fn: async () => {
+        const fragment = await this.prisma.keyFragment.findUnique({
+          where: { id: fragmentId },
+          select: { name: true, keyType: true },
+        });
+        if (!fragment) return;
+        const title = `Fragment located: ${fragment.name}`;
+        const known = await this.prisma.intelligenceReport.findFirst({
+          where: { userId, category: "aida", title },
+          select: { id: true },
+        });
+        if (!known) {
+          await this.prisma.intelligenceReport.create({
+            data: {
+              userId,
+              category: "aida",
+              title,
+              content: `${fragment.name} (${fragment.keyType}) is held by ${holder}.`,
+              source: method,
+              importance: 4,
+            },
+          });
+        }
+        this.announceFragmentAccess(userId);
+      },
+      context: "Record AIDA fragment intel",
+      logger: this.logger,
+    })();
+  }
+
+  /**
+   * Tell the player's clients that the fragment commands exist for them now,
+   * so they join Tab completion, the palette and clickable output. Idempotent
+   * on the client; sent on every grant rather than tracking "first".
+   */
+  private announceFragmentAccess(userId: string): void {
+    this.io.to(`user:${userId}`).emit("commands:unlocked", { group: "fragment" });
   }
 
   // ── STEAL — Take a fragment from another player ──────────────────
@@ -1247,6 +1305,9 @@ export class KeyFragmentService extends EventEmitter {
 
     // Extract __aborted flag from the success result before returning
     const { __aborted, ...successResult } = result;
+
+    // The new holder now has a discovery row, so hasFragmentAccess is true.
+    this.announceFragmentAccess(newOwnerId);
 
     // Post-transaction side effects (notifications, counters, events)
     await onSuccess(successResult.fragment);

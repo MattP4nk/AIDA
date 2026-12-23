@@ -152,6 +152,7 @@ model PlayerProgress {
   homeVault    Int     @default(0) @map("home_vault") // Encrypted vault dir — multi-layer minigame to crack
   homeIds      Int     @default(0) @map("home_ids") // Intrusion Detection: 1=alert on complete, 2=alert on start, 3=reveal attacker IP
   homeHoneypot Boolean @default(false) @map("home_honeypot") // Creates decoy downloads folder to waste attacker time
+  homeWallet   Int     @default(1) @map("home_wallet") // Wallet app security, 1 (stock) to 4; adds to cryptography against `whois` credit reads (MD6)
 
   // Inventory and Skills
   inventory Json @default("{}") @map("inventory")

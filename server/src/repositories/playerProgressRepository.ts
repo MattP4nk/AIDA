@@ -245,7 +245,7 @@ export class PlayerProgressRepository extends EventEmitter {
    */
   public async purchaseHomeDefense(
     userId: string,
-    defense: "firewall" | "vault" | "ids" | "honeypot",
+    defense: "firewall" | "vault" | "ids" | "honeypot" | "wallet",
     level: number,
     price: number,
   ): Promise<{ ok: true; balance: number } | { ok: false; reason: "INSUFFICIENT"; balance: number } | { ok: false; reason: "ALREADY_OWNED" }> {
@@ -258,11 +258,13 @@ export class PlayerProgressRepository extends EventEmitter {
           defense === "honeypot" ? { userId, homeHoneypot: false }
           : defense === "firewall" ? { userId, homeFirewall: { lt: level } }
           : defense === "vault" ? { userId, homeVault: { lt: level } }
+          : defense === "wallet" ? { userId, homeWallet: { lt: level } }
           : { userId, homeIds: { lt: level } };
         const data =
           defense === "honeypot" ? { homeHoneypot: true }
           : defense === "firewall" ? { homeFirewall: level }
           : defense === "vault" ? { homeVault: level }
+          : defense === "wallet" ? { homeWallet: level }
           : { homeIds: level };
         const applied = await tx.playerProgress.updateMany({ where, data });
         if (applied.count === 0) throw ALREADY_OWNED;

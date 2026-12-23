@@ -4,6 +4,7 @@
     import AuthDialog from "./components/AuthDialog.svelte";
     import { apiClient } from "./services/api";
     import { socketService } from "./services/socket";
+    import type { AuthAck } from "../../shared/types/socketEvents";
     import { terminalTabsStore } from "./services/terminalTabs";
 
     let isAuthenticated = false;
@@ -83,14 +84,12 @@
                     };
                     socket.once("connect_error", tempErrorHandler);
 
-                    socket.emit("authenticate:request", (response: any) => {
+                    socket.emit("authenticate:request", (response: AuthAck) => {
                         clearTimeout(timeout);
                         socket.off("connect_error", tempErrorHandler);
                         if (response && response.success) {
-                            // Set userId for hack alert targeting
-                            if (response.userId) {
-                                socketService.setUserId(response.userId);
-                            }
+                            // userId (alert targeting) and fragment access
+                            socketService.applyAuthAck(response);
                             resolve();
                         } else {
                             reject(

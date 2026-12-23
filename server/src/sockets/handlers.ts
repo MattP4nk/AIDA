@@ -11,6 +11,7 @@ import {
   PLAYER_PRESENCE_SERVICE,
   FORUM_SERVICE,
   TUTORIAL_SERVICE,
+  KEY_FRAGMENT_SERVICE,
 } from "../di/tokens";
 
 import type GameStateManager from "../services/gameStateManager";
@@ -18,6 +19,7 @@ import type ProgressService from "../services/progressService";
 import type CommandProcessor from "../services/commandProcessor";
 import type PlayerPresenceService from "../services/playerPresenceService";
 import type ForumService from "../services/forumService";
+import type { KeyFragmentService } from "../services/keyFragmentService";
 import { validateCommandInput, validateCommandArgs, sanitizeSocketInput } from "../utils/inputValidation";
 import type { CommandReply } from "../../../shared/types";
 
@@ -30,6 +32,7 @@ interface SocketServices {
   commandProcessor: CommandProcessor;
   presenceService: PlayerPresenceService;
   forumService: ForumService;
+  keyFragmentService: KeyFragmentService;
 }
 
 function resolveServices(): SocketServices {
@@ -39,6 +42,7 @@ function resolveServices(): SocketServices {
     commandProcessor: getService<CommandProcessor>(COMMAND_PROCESSOR),
     presenceService: getService<PlayerPresenceService>(PLAYER_PRESENCE_SERVICE),
     forumService: getService<ForumService>(FORUM_SERVICE),
+    keyFragmentService: getService<KeyFragmentService>(KEY_FRAGMENT_SERVICE),
   };
 }
 
@@ -576,7 +580,7 @@ function setupAuthMiddleware(socket: GameSocket): void {
 async function handleAuthentication(
   socket: GameSocket,
   _io: GameIO,
-  { gameStateManager, presenceService, progressService, forumService }: SocketServices,
+  { gameStateManager, presenceService, progressService, forumService, keyFragmentService }: SocketServices,
   callback?: unknown,
 ): Promise<void> {
   const userId = socket.data.user?.id;
@@ -778,8 +782,19 @@ async function handleAuthentication(
       timestamp: new Date(),
     });
 
+    // Whether the client may offer the fragment commands (MD6 follow-up). A
+    // failure hides them — the safe side for a secret — and is logged as an
+    // error, not swallowed: the player would otherwise lose Tab completion for
+    // commands they own with no trace of why.
+    let fragmentAccess = false;
+    try {
+      fragmentAccess = await keyFragmentService.hasFragmentAccess(userId);
+    } catch (err) {
+      logger.error({ err, userId }, "Could not read fragment access at login; fragment commands hidden in the client");
+    }
+
     // Respond
-    respond({ success: true, userId, username });
+    respond({ success: true, userId, username, fragmentAccess });
 
     logger.info({ username }, "User authenticated and session ready");
   } catch (error) {

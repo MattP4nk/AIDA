@@ -80,6 +80,8 @@ export interface PresencePayload {
 
 /** Sent by the server, listened for by the client. */
 export interface ServerToClientEvents {
+  /** keyFragmentService.announceFragmentAccess — a claim, steal, transfer or AIDA intel. */
+  "commands:unlocked": (payload: CommandsUnlocked) => void;
   // ── terminal ───────────────────────────────────────────────────────────
   "command:result": (data: CommandPush) => void;
   "terminal:created": (data: { success: true } & TerminalTab) => void;
@@ -277,6 +279,19 @@ export interface AuthAck {
   userId?: string | undefined;
   username?: string | undefined;
   error?: string | undefined;
+  /**
+   * Whether the fragment commands exist for this player yet (the server's
+   * `hasFragmentAccess`). The client keeps them out of Tab completion,
+   * the palette and clickable output until it is true (maintainer, 2026-12-22:
+   * "keep those commands hidden until the player actually has said information
+   * about them"). Later grants arrive as `commands:unlocked`.
+   */
+  fragmentAccess?: boolean | undefined;
+}
+
+/** A command group became available to this player mid-session. */
+export interface CommandsUnlocked {
+  group: "fragment";
 }
 
 /** Sent by the client, listened for by the server. */

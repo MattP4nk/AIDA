@@ -7,7 +7,8 @@
  * of said player hacking."
  *
  *   attack  = the viewer's social engineering
- *   defence = the target's cryptography (their wallet's encryption)
+ *   defence = the target's cryptography + their wallet app's security
+ *             (WALLET_SECURITY_BY_LEVEL: +15 stock … +60 at level 4)
  *   bonus   = evidence the viewer HOLDS on the target: the best evidence left
  *             by the target's detected hacks on the viewer's servers (/2), and
  *             a trace the viewer is running on them (+15) — capped at 50
@@ -21,6 +22,8 @@
  * Pure, so a harness can drive every band without a database.
  */
 import {
+  WALLET_MAX_LEVEL,
+  WALLET_SECURITY_BY_LEVEL,
   WHOIS_CRACKABLE_MARGIN,
   WHOIS_EVIDENCE_BONUS_CAP,
   WHOIS_EVIDENCE_DIVISOR,
@@ -35,6 +38,12 @@ export interface CreditIntel {
   evidenceBonus: number;
   /** Memory-trace difficulty for the crackable band (4..9); 0 otherwise. */
   minigameDifficulty: number;
+}
+
+/** The wallet's defence: the owner's cryptography plus the app's security. */
+export function walletDefence(cryptography: number, walletLevel: number): number {
+  const level = Math.max(1, Math.min(WALLET_MAX_LEVEL, Math.round(walletLevel)));
+  return cryptography + WALLET_SECURITY_BY_LEVEL[level]!;
 }
 
 /** What the viewer's evidence on the target is worth. */

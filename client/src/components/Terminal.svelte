@@ -19,7 +19,7 @@
     import { settings, setSetting } from "../stores/settings";
     import CommandPalette from "./CommandPalette.svelte";
     // Socket service for real-time notifications
-    import { liveMessages, socketService, activeProcesses } from "../services/socket";
+    import { liveMessages, socketService, activeProcesses, fragmentAccess } from "../services/socket";
     import {
         resolveDialogCommand,
         chatFocusFromCommand,
@@ -117,6 +117,7 @@
         "safevault",
         "honeypot",
         "upgrade",
+        "wallet",
         "msg",
         "mail",
         "inbox",
@@ -188,9 +189,6 @@
         "breach.extract",
         "leaderboard",
         "achievements",
-        "fragment",
-        "fragments",
-        "endgame",
         "gear",
         "settings",
         "clear",
@@ -207,7 +205,18 @@
 
     // Command palette state (Ctrl+K)
     let showPalette = false;
-    const paletteCommands = KNOWN_COMMANDS.map((name) => ({
+    /**
+     * The fragment module's commands. The server answers "Command not found"
+     * for all six until the player has AIDA intel or a fragment
+     * (keyFragmentService.hasFragmentAccess), so they stay out of Tab, the
+     * palette and clickable output until `fragmentAccess` says so (maintainer,
+     * 2026-12-22). They used to sit in KNOWN_COMMANDS — three of them — so Tab
+     * completion told every new player the secret.
+     */
+    const FRAGMENT_COMMANDS = ["fragment", "fragments", "endgame", "fragment.crack", "collar.shield", "key.contact"];
+    $: knownCommands = $fragmentAccess ? [...KNOWN_COMMANDS, ...FRAGMENT_COMMANDS] : KNOWN_COMMANDS;
+
+    $: paletteCommands = knownCommands.map((name) => ({
         name,
         description: getCommandDescription(name),
         category: getCommandCategory(name),
@@ -219,11 +228,11 @@
             network: ["scan","servers","connect","disconnect","traceroute","probe","netmap","handshake.ack","signal.trace","connect.abort","tap","tap.remove"],
             hack: ["hack","crack","exploit","backdoor","rootkit","firewall.knock","memory.extract","hack.hint","hack.status","hack.abort","crack.submit","crack.dict","crack.mask","crack.pattern","crack.protected","crack.storm","crack.storm.submit","backdoor.list","backdoor.use","backdoor.remove","security.scan","trace.status","trace.evade"],
             file: ["upload","download","encrypt","decrypt","analyze","sweep","sweep.reveal","breach","breach.extract"],
-            defense: ["defenses","protect","safevault","honeypot","upgrade"],
+            defense: ["defenses","protect","safevault","honeypot","upgrade","wallet"],
             social: ["msg","message","dm","mail","inbox","contact","chat","forum","proxy"],
             shop: ["shop","buy","sell","use","equip","unequip","equipment","gear","scripts"],
             mission: ["missions","mission","accept","abandon","progress","stories","story"],
-            fragment: ["fragment","fragments","endgame"],
+            fragment: ["fragment","fragments","endgame","fragment.crack","collar.shield","key.contact"],
             player: ["status","skills","players","who","whois","whois.crack","whois.extract","share_intel","bounties","bounty","leaderboard","achievements","report"],
             help: ["help","man","history","stats"],
             process: ["ps","top","kill","pkill","nice","renice","free","uptime","specs"],
@@ -851,7 +860,7 @@
             }
 
             // Suggested command — server field, else a guarded regex fallback.
-            const suggestion = extractSuggestedCommand(result, KNOWN_COMMANDS);
+            const suggestion = extractSuggestedCommand(result, knownCommands);
             if (suggestion) suggestedCommand = suggestion;
 
             // Update context from server data if available
@@ -1238,7 +1247,7 @@
             if (prefix !== lastTabPrefix) {
                 lastTabPrefix = prefix;
                 tabOriginalInput = input;
-                tabMatches = KNOWN_COMMANDS.filter((c) =>
+                tabMatches = knownCommands.filter((c) =>
                     c.startsWith(prefix.toLowerCase()),
                 );
                 tabIndex = -1;
@@ -1456,7 +1465,8 @@
 
     // ==================== CLICKABLE INLINE COMMANDS ====================
 
-    const COMMAND_SET = new Set(KNOWN_COMMANDS);
+    // Reactive: a command unlocked mid-session links in output from then on.
+    $: COMMAND_SET = new Set(knownCommands);
 
     /**
      * Parse output text and wrap recognized commands in clickable spans.
@@ -1472,7 +1482,7 @@
             .replace(/"/g, "&quot;");
 
         // Match patterns like: command arg1 arg2 (e.g., "hack 10.0.0.1", "connect.abort")
-        // Only match at word boundaries, and the command must be in KNOWN_COMMANDS
+        // Only match at word boundaries, and the command must be in knownCommands
         return escaped.replace(
             /\b([a-z][a-z0-9_.]+(?:\s+(?:\d{1,3}(?:\.\d{1,3}){1,3}|[a-z0-9_.-]+))*)\b/gi,
             (match, group) => {

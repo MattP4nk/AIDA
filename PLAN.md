@@ -4758,15 +4758,27 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       list). (2) `getPlayerDetails` used `||` for skills/credits, so a skill at 0 displayed as the
       default 10/5; now `??`. Its catch logged at debug, so a DB failure read as "Failed to retrieve
       player information" with no log line — now error.
-      **Balance note:** fresh players are 5 vs 5, so every new wallet starts clear and closes as the
-      owner trains cryptography. Intended reading of "gate behind a skill"? Say if new wallets should
-      start closed (e.g. a base defence).
-      **Open question (from the command-list sync):** every fragment command answers "Command not
-      found" until the player has AIDA intel, but the client's static list already offers `fragment`,
-      `fragments`, `endgame` (and withholds `fragment.crack`, `collar.shield`, `key.contact`). Either the
-      secret leaks through Tab completion or it isn't a secret. Options: drop all six from the static
-      list and add them client-side once the player has access; or offer all six. The check prints this
-      as PENDING (not counted) until decided.
+      **Decided 2026-12-22 and done (MD6 follow-up):**
+      (1) "Keep wallet relatively safe … an in game app with some minimal security that the player
+      could improve." `PlayerProgress.homeWallet` (1..4, default 1 — `db:push`, additive). Defence =
+      cryptography + WALLET_SECURITY_BY_LEVEL[level] (+15/+25/+40/+60; `walletDefence`). A fresh wallet
+      is 5+15 = 20 against a fresh reader's 5: crackable at −15, not open. `wallet` shows the app
+      (balance, level, strength, who can read it, next upgrade); `upgrade wallet <2|3|4>`
+      (2500/6000/15000c) goes through the D4 atomic `purchaseHomeDefense`; `defenses` lists it.
+      Pinned: verify-md6-whois-credits W-6 (42 checks total).
+      (2) "Keep those commands hidden until the player actually has said information about them."
+      Client: the six fragment commands left KNOWN_COMMANDS for FRAGMENT_COMMANDS, merged only when
+      the `fragmentAccess` store is true — set from the auth ack (`AuthAck.fragmentAccess`, both auth
+      paths via `socketService.applyAuthAck`), raised by the new `commands:unlocked` event, reset on
+      teardown. Server: `changeFragmentOwnership` announces to the new holder (claim/steal/transfer);
+      `claimFragment` finding the fragment held by someone else now writes ONE `aida`
+      IntelligenceReport (`recordFragmentIntel`) and announces. **That fixed a dead path:** nothing in
+      src/ ever wrote an IntelligenceReport, so the "AIDA intel" half of `hasFragmentAccess` was
+      unreachable in play — `cat` told a player exactly where a fragment was and `fragments` still
+      said "Command not found". Pinned: verify-fragment-command-visibility (15; 8 red on the old
+      server) and verify-client-command-list CL-3 (10 red on the old client). Browser: no intel → Tab
+      on `frag` completes nothing; the live unlock event → completes; reload without intel → hidden;
+      reload with intel → completes and `fragments` runs.
 - [ ] **MD7 (= A6) — capacity.** Maintainer asked how many concurrent players one instance holds.
       Not measured — needs a load test (N socket clients, realistic command mix; p95 latency,
       event-loop lag, DB pool wait, AI queue depth). See the AI-lane finding below; that is the

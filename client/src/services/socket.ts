@@ -1,5 +1,5 @@
 import { io, type Socket } from "socket.io-client";
-import type { ClientToServerEvents, ServerToClientEvents } from "../../../shared/types/socketEvents";
+import type { AuthAck, ClientToServerEvents, ServerToClientEvents } from "../../../shared/types/socketEvents";
 import type { MissionInfo } from "../../../shared/types/mission";
 import {
   toNotificationCategory,
@@ -108,6 +108,14 @@ export const activeConnectionSession = writable<{
   challenge?: any;
   sessionId?: string;
 } | null>(null);
+
+/**
+ * Whether this player may see the fragment commands (MD6 follow-up). They answer
+ * "Command not found" until the player has AIDA intel or a fragment, so the
+ * terminal keeps them out of Tab, the palette and clickable output until then.
+ * Set from the auth ack; raised by `commands:unlocked`; reset on teardown.
+ */
+export const fragmentAccess = writable(false);
 
 // Active file access challenge store (sweep/crack/storm/breach panels)
 export const activeFileChallenge = writable<{
@@ -256,6 +264,8 @@ class SocketService {
 
   public disconnect(): void {
     this.authenticated = false;
+    // A different player may log in next; their access arrives in their ack.
+    fragmentAccess.set(false);
     if (this.socket) {
       this.cancelAuthRetry();
       this.failPendingCommands();
@@ -369,10 +379,10 @@ class SocketService {
 
     this.socket?.emit(
       "authenticated",
-      (response: { success: boolean; error?: string; userId?: string }) => {
+      (response: AuthAck) => {
         if (response?.success) {
           socketError.set(null);
-          if (response.userId) this.setUserId(response.userId);
+          this.applyAuthAck(response);
           this.markAuthenticated();
           return;
         }
@@ -609,6 +619,12 @@ class SocketService {
     });
 
     // ==================== FRAGMENT / ENDGAME EVENTS ====================
+
+    // MD6 follow-up: a claim, steal, transfer or AIDA intel opened the
+    // fragment commands for this player.
+    this.on("commands:unlocked", (data) => {
+      if (data.group === "fragment") fragmentAccess.set(true);
+    });
 
     this.on("story:key-fragment", async (data) => {
       const ns = await getNotifService();
@@ -1341,6 +1357,16 @@ class SocketService {
   /** Called by auth success handler to set the current user's ID for hack alerts. */
   public setUserId(id: string | null): void {
     this.userId = id;
+  }
+
+  /**
+   * What a successful auth ack carries for the client. ONE place, because two
+   * paths authenticate (this service's retry loop and App.svelte's bootstrap)
+   * and either may be the one that wins.
+   */
+  public applyAuthAck(response: AuthAck): void {
+    if (response.userId) this.setUserId(response.userId);
+    fragmentAccess.set(response.fragmentAccess === true);
   }
 
   /** Last resync request, so a burst of bad deltas cannot hammer the server. */

@@ -3,7 +3,7 @@ import { prisma } from "../database/client";
 import { injectable, inject } from "tsyringe";
 import { LOGGER } from "../di/tokens";
 import { safeExecute } from "../utils/safeExecute";
-import { creditIntel, whoisEvidenceBonus, type CreditIntel } from "../utils/whoisIntel";
+import { creditIntel, walletDefence, whoisEvidenceBonus, type CreditIntel } from "../utils/whoisIntel";
 
 /**
  * Online player information
@@ -422,7 +422,7 @@ export class PlayerPresenceService {
     if (viewerId === targetId) return creditIntel(0, 0, 0); // your own wallet
     const [viewer, target, best, trace] = await Promise.all([
       prisma.playerProgress.findUnique({ where: { userId: viewerId }, select: { socialEng: true } }),
-      prisma.playerProgress.findUnique({ where: { userId: targetId }, select: { cryptography: true } }),
+      prisma.playerProgress.findUnique({ where: { userId: targetId }, select: { cryptography: true, homeWallet: true } }),
       prisma.hackLog.aggregate({
         where: { attackerId: targetId, targetId: viewerId, detected: true },
         _max: { evidenceLeft: true },
@@ -433,7 +433,7 @@ export class PlayerPresenceService {
       }),
     ]);
     const bonus = whoisEvidenceBonus(best._max.evidenceLeft ?? null, !!trace);
-    return creditIntel(viewer?.socialEng ?? 0, target?.cryptography ?? 0, bonus);
+    return creditIntel(viewer?.socialEng ?? 0, walletDefence(target?.cryptography ?? 0, target?.homeWallet ?? 1), bonus);
   }
 
   /**

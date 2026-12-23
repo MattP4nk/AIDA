@@ -65,7 +65,7 @@ async function main() {
   const { Server: SocketIOServer } = await import("socket.io");
   const loggerMod: any = await import("../src/logger");
   setupContainer(new SocketIOServer() as any, prisma as any, (loggerMod.default ?? loggerMod) as any);
-  const { creditIntel, whoisEvidenceBonus } = await import("../src/utils/whoisIntel");
+  const { creditIntel, walletDefence, whoisEvidenceBonus } = await import("../src/utils/whoisIntel");
   const B = await import("../src/config/gameBalance");
 
   console.log("\nW-1 — the rule");
@@ -109,7 +109,8 @@ async function main() {
       return u;
     };
     const viewer = await mk("v", { socialEng: 20 });
-    const target = await mk("t", { cryptography: 50, credits: CREDITS });
+    // Every wallet starts as the stock app (+15), so cryptography 35 defends at 50.
+    const target = await mk("t", { cryptography: 35, credits: CREDITS });
     const third = await mk("x", {});
     const mkServer = async (tag: string, ownerId: string) => {
       const s = await prisma.gameServer.create({
@@ -128,7 +129,7 @@ async function main() {
 
     console.log("\nW-2 — the evidence is the viewer's");
     let i = await intel();
-    check("baseline: social eng 20 vs cryptography 50 is sealed (margin -30)", i.band === "sealed" && i.margin === -30, JSON.stringify(i));
+    check("baseline: social eng 20 vs cryptography 35 + stock wallet 15 is sealed (margin -30)", i.band === "sealed" && i.margin === -30, JSON.stringify(i));
     await log(target.id, viewer.id, vServer.id, false, 90);
     await log(target.id, third.id, xServer.id, true, 90);
     await log(viewer.id, target.id, xServer.id, true, 90);
@@ -186,28 +187,28 @@ async function main() {
     console.log("\nW-3 — whois shows the balance only when clear");
     // Evidence bonus is now 30; viewer social eng 20.
     let out = await whois();
-    check("clear (crypto 50): the balance is shown", out.includes(N) && !out.includes("[ENCRYPTED]"), out.split("\n").find((l) => l.includes("Credits")) ?? "");
+    check("clear (defence 50): the balance is shown", out.includes(N) && !out.includes("[ENCRYPTED]"), out.split("\n").find((l) => l.includes("Credits")) ?? "");
     await prisma.playerProgress.update({ where: { userId: target.id }, data: { forensics: 0 } });
     out = await whois();
     const fLine = out.split("\n").find((l) => l.includes("Forensics:")) ?? "";
     check("a skill trained to 0 shows as 0, not the default (was `|| 5`)", /Forensics:\s+0\s/.test(fLine), fLine.trim());
-    await setCrypto(60); // margin -10: crackable
+    await setCrypto(45); // defence 60, margin -10: crackable
     out = await whois();
-    check("crackable (crypto 60): [ENCRYPTED], the number never appears", out.includes("[ENCRYPTED]") && !out.includes(N));
+    check("crackable (defence 60): [ENCRYPTED], the number never appears", out.includes("[ENCRYPTED]") && !out.includes(N));
     check("  and it names the way in", out.includes(`whois.crack ${target.username}`));
-    await setCrypto(90); // margin -40: sealed
+    await setCrypto(75); // defence 90, margin -40: sealed
     out = await whois();
-    check("sealed (crypto 90): [ENCRYPTED], no crack offered, evidence named",
+    check("sealed (defence 90): [ENCRYPTED], no crack offered, evidence named",
       out.includes("[ENCRYPTED]") && !out.includes(N) && !out.includes("whois.crack") && /Evidence/.test(out));
 
     console.log("\nW-4 — whois.crack / whois.extract");
     let r = await run("whois.crack", [target.username]);
     check("sealed: whois.crack refuses and opens nothing",
       !r.success && /beyond your social engineering/.test(r.output) && !r.data?.fileAccessSessionId, r.output);
-    await setCrypto(50);
+    await setCrypto(35);
     r = await run("whois.crack", [target.username]);
     check("clear: nothing to crack", r.success && /open to you/.test(r.output) && !r.data?.fileAccessSessionId, r.output);
-    await setCrypto(60);
+    await setCrypto(45);
     r = await run("whois.crack", [target.username]);
     const ch = r.data?.challenge;
     check("crackable: a memory-trace panel opens, typed `whois`",
@@ -236,6 +237,47 @@ async function main() {
     check("attempts run out: the crack ends, resolved", !last.success && /exhausted/.test(last.output) && last.data?.fileAccessResolved === true, last.output);
     const after2 = await run("whois.extract", ["0x000000", "00000000"]);
     check("  and nothing is left to submit to", /No wallet crack/.test(after2.output), after2.output);
+
+    console.log("\nW-6 — the wallet app (maintainer: minimal security the player can improve)");
+    const stock = walletDefence(5, 1), top = walletDefence(5, 4);
+    check("the app adds 15 / 25 / 40 / 60 by level; out-of-range levels clamp",
+      stock === 20 && walletDefence(5, 2) === 30 && walletDefence(5, 3) === 45 && top === 65 &&
+      walletDefence(5, 0) === 20 && walletDefence(5, 9) === 65, `${stock} … ${top}`);
+    const fresh = creditIntel(5, stock, 0);
+    check("a NEW wallet is crackable, not open (fresh reader 5 vs 5 + stock 15)",
+      fresh.band === "crackable" && fresh.margin === -15, JSON.stringify(fresh));
+    const { DefenseCommandsModule } = await import("../src/services/commandModules/defenseCommands");
+    const def: any = new DefenseCommandsModule();
+    const asTarget = (command: string, args: string[]) => def.execute(
+      { command, args, terminalId: "md6" },
+      { userId: target.id, terminalWidth: 80, playerProgress: getService<any>(TOKENS.PLAYER_PROGRESS_REPOSITORY), gameStateManager: { getSession: () => null } },
+    );
+    const progressOf = () => prisma.playerProgress.findUnique({ where: { userId: target.id }, select: { credits: true, homeWallet: true, cryptography: true } });
+    const p0 = (await progressOf())!;
+    check("PRECONDITION: the fixture has the stock app", p0.homeWallet === 1, String(p0.homeWallet));
+    const app = await asTarget("wallet", []);
+    const strength = walletDefence(p0.cryptography, 1);
+    check("`wallet` shows the balance, the app and its strength",
+      app.success && app.output.includes(String(p0.credits)) && /Level 1 — Stock/.test(app.output) &&
+      new RegExp(`Strength:\\s+${strength}\\b`).test(app.output) && /upgrade wallet 2/.test(app.output),
+      (app.output.split("\n").find((l: string) => l.includes("Strength")) ?? "").trim());
+    const marginBefore = (await intel()).margin;
+    const up = await asTarget("upgrade", ["wallet", "2"]);
+    const p1 = (await progressOf())!;
+    check("`upgrade wallet 2` charges 2500 and raises the app", up.success && p1.homeWallet === 2 && p0.credits - p1.credits === 2500,
+      `${up.output.split("\n")[0]}; ${p0.credits} -> ${p1.credits}`);
+    check("  and readers lose 10 points of margin (15 -> 25)", (await intel()).margin === marginBefore - 10);
+    const rebuy = await asTarget("upgrade", ["wallet", "2"]);
+    const p2 = (await progressOf())!;
+    check("buying the same level again is refused and charges nothing", !rebuy.success && p2.credits === p1.credits, rebuy.output);
+    const bad = [await asTarget("upgrade", ["wallet", "1"]), await asTarget("upgrade", ["wallet", "5"])];
+    check("level 1 (stock) and level 5 are refused", bad.every((r: any) => !r.success && /Usage: upgrade wallet/.test(r.output)));
+    await prisma.playerProgress.update({ where: { userId: target.id }, data: { credits: 100 } });
+    const poor = await asTarget("upgrade", ["wallet", "3"]);
+    const p3 = (await progressOf())!;
+    check("without the credits: refused, nothing changes", !poor.success && /Not enough credits/.test(poor.output) && p3.homeWallet === 2 && p3.credits === 100, poor.output);
+    const defs = await asTarget("defenses", []);
+    check("`defenses` lists the wallet", /Wallet: Level 2 \(Hardened\)/.test(defs.output));
 
     console.log("\nW-5 — the wiring");
     const term = read("client/src/components/Terminal.svelte");
