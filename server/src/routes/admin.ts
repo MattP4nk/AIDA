@@ -2,7 +2,8 @@ import { Router } from "express";
 import { db } from "../database/client";
 import { authenticateToken, requireRole } from "../middleware/auth";
 import { getService } from "../di/container";
-import { AI_SERVICE, GAME_STATE_MANAGER, MISSION_GENERATOR_SERVICE } from "../di/tokens";
+import { AI_SERVICE, CONTENT_QUEUE_SERVICE, GAME_STATE_MANAGER, MISSION_GENERATOR_SERVICE } from "../di/tokens";
+import type { ContentQueueService } from "../services/contentQueueService";
 import type GameStateManager from "../services/gameStateManager";
 import type { AIService } from "../services/aiService";
 import type { MissionGeneratorService } from "../services/missionGenerator";
@@ -50,6 +51,19 @@ function missionBatches(): number | null {
   }
 }
 
+/**
+ * The server-content queue: backlog, jobs done/failed, and (GEN3) how many
+ * enqueues needed no job. `getStatus()` existed with zero callers, so the
+ * queue's backlog was visible nowhere (found 2026-12-23).
+ */
+function contentQueueStatus(): ReturnType<ContentQueueService["getStatus"]> | null {
+  try {
+    return getService<ContentQueueService>(CONTENT_QUEUE_SERVICE).getStatus();
+  } catch {
+    return null;
+  }
+}
+
 /** Live game sessions; null before the state manager is up. */
 function sessionCount(): number | null {
   try {
@@ -91,6 +105,7 @@ router.get("/health", async (_req, res) => {
       memory: memoryMb(),
       sessions: sessionCount(),
       missionBatchesInFlight: missionBatches(),
+      contentQueue: contentQueueStatus(),
     },
   });
 });

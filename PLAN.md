@@ -4877,6 +4877,32 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
         accept) > ambient world (forums, personas) > pre-warm (scan). Ambient yields first.
       - **GEN3 — generate once, reuse:** persisted enrichment flag; content-hash reuse for
         repeated prompts; seeded/static pools first, AI as enrichment, never the only source.
+        - **GEN3a — persisted provisioning, one job per server. DONE 2026-12-23.**
+          - `GameServer.aiEnrichedAt` (Tier 2 applied — by the direct path or the retry queue's
+            callback) and `GameServer.staticContentAt` (Tier 1 applied), via `db:push`.
+            `ServerContentService.wantsEnrichment(server)` = no record AND not attempted in this
+            process (the old Set, kept as the in-flight guard). A restart, a revisit or a forced
+            Tier 1 re-apply no longer re-enriches.
+          - **Found: readiness was "more than 12 files", which 35 of 45 servers never reached.**
+            Their static tier is 3-12 files, so every connect and scan queued them again and
+            re-applied Tier 1 (Training Terminal: 43 jobs in a day; Garrison Firewall 41;
+            Underground Hub 38), and every restart re-enriched them. Readiness is now the
+            `staticContentAt` record; a server seeded with a full set (> `SEEDED_CONTENT_FILES` = 12,
+            no record) counts and gets recorded. `enqueueAllUnpopulated` (was `<= 8 files`, so 9-12
+            were never batch-provisioned yet never "ready") now takes every unrecorded server once.
+          - `ContentQueueService.enqueue` creates NO job for a finished server (returns null,
+            counted as `skippedFinished`): each no-op job still started the 15 s cooldown ahead of
+            real work. `ensureReady` answers at once for one.
+          - **Found: a race made duplicate jobs.** The dedup is an in-memory lookup with awaits
+            between it and the push, so simultaneous connects each created a job (2 for 5 in the
+            harness; 20 for 20 with the fix removed). `enqueue` is now serialized per server.
+          - **Found: `getStatus()` had zero callers** — the queue's backlog was visible nowhere. It
+            is on `/health` as `load.contentQueue`.
+          - Verified: `verify-gen3-enrich-once` 26/0 (G-1..G-6; three runs). 9 negative controls,
+            each red on its own check then restored (`cmp`). `verify-mission-targets` 30/0,
+            `verify-tutorial-altpath` 12/12.
+          - **Still open in GEN3:** content-hash reuse for repeated prompts, static pools first
+            (with SEED1), and mission infrastructure generated per player (`generatedForUserId`).
       - **Verify:** a restart does not re-enrich; N players connecting to one server cause one
         generation; an exhausted budget degrades to static content.
 - [ ] **SEED — the seed, for generation and interaction (raised 2026-12-22).** The seed
@@ -5068,9 +5094,9 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
           `resolveReport` and its doc; `verify-doc-attachment`), fixed. Final: suite 104 ok / 0
           fail (1893 checks), golden 23/0, tsc + eslint clean, client svelte-check 0 errors / 25
           warnings (baseline). The client's notice now says "held for moderator review" for a hold.
-        - **Open for the maintainer:** should a RELEASED message credit mission progress? It does
-          now (so a legitimate message held by mistake costs the player nothing); say if a held
-          item should forfeit it.
+        - **Decided (maintainer, 2026-12-23): a released item keeps its credit.** A RELEASED message
+          or post credits mission progress (and a post its reputation), so a legitimate item held
+          by mistake costs the player nothing.
 
 
 - [ ] **HACK ALERTS NEVER REACH THE VICTIM (found 2026-09-24, A3 orphan audit).**

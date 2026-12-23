@@ -214,6 +214,14 @@ model GameServer {
   // reads it to remove what was made for that account (scripts/lib/
   // delete-fixture-user.ts). Recorded 2026-10-09.
   generatedForUserId String? @map("generated_for_user_id")
+  /// GEN3 (2026-12-23): when Tier 2 AI content was applied to this server. Set,
+  /// the server is never enriched again — the in-memory set that guarded it
+  /// was forgotten on every restart, so every revisited server re-generated.
+  aiEnrichedAt       DateTime? @map("ai_enriched_at")
+  /// GEN3: when Tier 1 (static) content was applied. Readiness used to be
+  /// "more than 12 files", which 35 of 45 servers never reach — so they were
+  /// re-provisioned on every visit and scan (one had 43 jobs in a day).
+  staticContentAt    DateTime? @map("static_content_at")
   accessRules        Json     @default("[]") @map("access_rules")
   isOnline           Boolean  @default(true) @map("is_online")
   maxConnections     Int      @default(10) @map("max_connections")

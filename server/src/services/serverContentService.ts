@@ -139,6 +139,17 @@ export const PROVISIONED_OBJECTIVE_TYPES: ReadonlySet<string> = new Set([
   "exfiltrate_data",
 ]);
 
+/**
+ * GEN3: content that predates the `staticContentAt` record — the seed writes
+ * full file sets directly. Past this many files a server is not re-provisioned.
+ * Exported for the content queue, so both agree on what "provisioned" means.
+ */
+export const SEEDED_CONTENT_FILES = 12;
+export async function hasSeededContent(prisma: PrismaClient, serverId: string): Promise<boolean> {
+  const files = await prisma.fileSystemNode.count({ where: { serverId, type: "file" } });
+  return files > SEEDED_CONTENT_FILES;
+}
+
 @injectable()
 export class ServerContentService {
   private prisma: PrismaClient;
@@ -155,8 +166,32 @@ export class ServerContentService {
   // Public API
   // ========================================================================
 
-  /** Track which servers have had AI enrichment to avoid duplicate AI calls. */
+  /**
+   * Servers whose AI enrichment was ATTEMPTED in this process (in flight,
+   * done, or given up to the retry queue). Not the record of what is done —
+   * that is `GameServer.aiEnrichedAt`, which survives a restart; this set
+   * only stops a second attempt while the first is running or failing.
+   */
   private aiEnrichedServers = new Set<string>();
+
+  /**
+   * GEN3: does this server still want AI enrichment? Persisted `aiEnrichedAt`
+   * means never again; an attempt in this process means not now. The content
+   * queue asks before enqueueing, so a finished server costs no job at all.
+   */
+  public wantsEnrichment(server: { id: string; aiEnrichedAt: Date | null }): boolean {
+    return server.aiEnrichedAt === null && !this.aiEnrichedServers.has(server.id);
+  }
+
+  /** GEN3: record that Tier 1 (static) content is on this server. */
+  private async markStatic(serverId: string): Promise<void> {
+    await this.prisma.gameServer.update({ where: { id: serverId }, data: { staticContentAt: new Date() } });
+  }
+
+  /** GEN3: record that AI content landed on this server, for good. */
+  private async markEnriched(serverId: string): Promise<void> {
+    await this.prisma.gameServer.update({ where: { id: serverId }, data: { aiEnrichedAt: new Date() } });
+  }
 
   /**
    * Provision server content using the 4-tier approach:
@@ -190,15 +225,18 @@ export class ServerContentService {
         return;
       }
 
-      // Check if Tier 1 already applied (count files only, not directories)
-      const fileCount = await this.prisma.fileSystemNode.count({
-        where: { serverId, type: "file" },
-      });
+      // GEN3: Tier 1 is done when it is RECORDED. It used to be inferred from
+      // "more than 12 files" (an estimate of scaffold + static content), which
+      // 35 of 45 servers never reach: they were re-provisioned on every visit.
+      // A server seeded with more than that (no record) counts, and is recorded.
+      const provisioned =
+        server.staticContentAt !== null || (await hasSeededContent(this.prisma, serverId));
+      if (provisioned && server.staticContentAt === null) await this.markStatic(serverId);
 
-      if (!options.force && fileCount > 12) {
-        // Tier 1 already applied (base scaffold ~7 + static content ~8-15 = ~15-22)
-        // Only try Tier 2 AI enrichment if not already done
-        if (!options.skipAI && !this.aiEnrichedServers.has(serverId)) {
+      if (!options.force && provisioned) {
+        // Only try Tier 2 AI enrichment if not already done (GEN3: ever, not
+        // just in this process)
+        if (!options.skipAI && this.wantsEnrichment(server)) {
           this.provisionAIContent(serverId, server).catch((err) => {
             this.logger.debug({ err, serverId }, "Tier 2 AI enrichment failed (non-critical)");
           });
@@ -242,6 +280,7 @@ export class ServerContentService {
 
       // Apply Tier 1 content immediately (awaited — player sees files right away)
       await this.applyContentPlan(serverId, server.ownerId || "system", staticPlan);
+      await this.markStatic(serverId);
 
       this.logger.info(
         {
@@ -255,8 +294,9 @@ export class ServerContentService {
       );
 
       // ═══ TIER 2: AI Enrichment (fire-and-forget) ═══
-      // Adds unique AI-generated files in the background.
-      if (!options.skipAI) {
+      // Adds unique AI-generated files in the background — once per server,
+      // even when Tier 1 is re-applied with `force`.
+      if (!options.skipAI && this.wantsEnrichment(server)) {
         this.provisionAIContent(serverId, server).catch((err) => {
           this.logger.debug({ err, serverId }, "Tier 2 AI enrichment failed (non-critical)");
         });
@@ -278,8 +318,9 @@ export class ServerContentService {
     serverId: string,
     server: any,
   ): Promise<void> {
-    // Deduplicate: only enrich once per server per runtime
-    if (this.aiEnrichedServers.has(serverId)) return;
+    // Deduplicate: once per server, ever (aiEnrichedAt), and one attempt at a
+    // time in this process (the set).
+    if (!this.wantsEnrichment(server)) return;
     this.aiEnrichedServers.add(serverId);
 
     const networkCtx = await this.buildNetworkContext(server);
@@ -332,9 +373,12 @@ export class ServerContentService {
             const retryPlan = validateOrRetry(response, validateContentPlan);
             if (retryPlan) {
               await this.applyContentPlan(sId, ownerId, retryPlan);
+              await this.markEnriched(sId);
               this.logger.info({ serverId: sId, files: retryPlan.files.length }, "Tier 2 retry: AI content applied from queue");
             }
-          } catch { /* retry callback failed — non-critical */ }
+          } catch (err) {
+            this.logger.warn({ err, serverId: sId }, "Tier 2 retry: applying the queued AI content failed");
+          }
         });
       }
       return;
@@ -342,6 +386,7 @@ export class ServerContentService {
 
     // Apply AI-generated content on top of existing Tier 1 content
     await this.applyContentPlan(serverId, server.ownerId || "system", aiPlan);
+    await this.markEnriched(serverId);
 
     this.logger.info(
       {

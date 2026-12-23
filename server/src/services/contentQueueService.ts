@@ -18,6 +18,7 @@ import type { Logger } from "pino";
 import type { GameIO } from "../sockets/types";
 import { PRISMA_CLIENT, LOGGER, SOCKET_IO } from "../di/tokens";
 import type { ServerContentService } from "./serverContentService";
+import { hasSeededContent, SEEDED_CONTENT_FILES } from "./serverContentService";
 
 // ═══════════════════════════════════════════════════════════════════
 // Types
@@ -60,13 +61,16 @@ export class ContentQueueService {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private completedCount = 0;
   private failedCount = 0;
+  /** The enqueue in progress per server — enqueue() runs them one at a time. */
+  private enqueuing = new Map<string, Promise<string | null>>();
+  /** GEN3: enqueue calls that needed no job (the server was finished). */
+  private skippedFinished = 0;
 
   // Configuration
   private readonly POLL_INTERVAL_MS = 10_000;       // 10s between polls (was 5s)
   private readonly MAX_ATTEMPTS = 3;
   private readonly URGENT_TIMEOUT_MS = 30_000;
   private readonly BACKOFF_BASE_MS = 10_000;
-  private readonly CONTENT_THRESHOLD = 12;
   private readonly CLEANUP_AGE_MS = 24 * 60 * 60 * 1000; // 24h
   private readonly COOLDOWN_MS = 15_000;             // 15s cooldown between jobs to avoid flooding AI
   private lastJobCompletedAt = 0;
@@ -169,13 +173,43 @@ export class ContentQueueService {
    * Enqueue a server for content generation.
    * Deduplicates: if a job for this serverId is already pending/processing,
    * upgrades priority if the new one is more urgent.
+   *
+   * GEN3: returns null — and creates no job — when the server has nothing
+   * left to generate: its static content is in and its AI enrichment is done
+   * (or not wanted). Every scan and every player's first visit used to queue
+   * a job here, and each no-op job still started the 15s cooldown that holds
+   * back the next real one.
+   *
+   * Serialized per server. The duplicate check below is in memory, but awaits
+   * (the finished check, the DB insert) sit between it and the push, so
+   * players connecting to one server at the same moment all passed it and
+   * each created a job (found 2026-12-23 by the GEN3 harness: 2 jobs for 5
+   * concurrent connects).
    */
   async enqueue(
     serverId: string,
     priority: ContentJobPriority | number = ContentJobPriority.NORMAL,
     options: ContentJobOptions = {},
     requestedBy?: string,
-  ): Promise<string> {
+  ): Promise<string | null> {
+    const previous = this.enqueuing.get(serverId) ?? Promise.resolve(null);
+    const mine = previous
+      .catch(() => null) // a failed earlier enqueue must not fail this one
+      .then(() => this.enqueueNow(serverId, priority, options, requestedBy));
+    this.enqueuing.set(serverId, mine);
+    try {
+      return await mine;
+    } finally {
+      if (this.enqueuing.get(serverId) === mine) this.enqueuing.delete(serverId);
+    }
+  }
+
+  private async enqueueNow(
+    serverId: string,
+    priority: ContentJobPriority | number,
+    options: ContentJobOptions,
+    requestedBy?: string,
+  ): Promise<string | null> {
     // Deduplication
     const existing = this.queue.find(
       j => j.serverId === serverId && (j.status === "pending" || j.status === "processing"),
@@ -191,6 +225,11 @@ export class ContentQueueService {
         this.logger.debug({ jobId: existing.id, serverId, newPriority: priority }, "Content queue: upgraded priority");
       }
       return existing.id;
+    }
+
+    if (!options.force && (await this.isFinished(serverId, options))) {
+      this.skippedFinished++;
+      return null;
     }
 
     const dbJob = await this.prisma.contentJob.create({
@@ -228,7 +267,7 @@ export class ContentQueueService {
   async enqueueAllUnpopulated(): Promise<number> {
     const servers = await this.prisma.gameServer.findMany({
       where: { isPlayerHome: false, type: { notIn: ["player_home"] } },
-      select: { id: true },
+      select: { id: true, staticContentAt: true },
     });
 
     const fileCounts = await this.prisma.fileSystemNode.groupBy({
@@ -241,7 +280,10 @@ export class ContentQueueService {
     let enqueued = 0;
     for (const server of servers) {
       const fileCount = fileCountMap.get(server.id) ?? 0;
-      if (fileCount <= 8) {
+      // GEN3: everything not yet provisioned — recorded, or seeded with a
+      // full file set. This was `<= 8 files`, while readiness was `> 12`: a
+      // server with 9-12 files was skipped here and re-queued on every visit.
+      if (server.staticContentAt === null && fileCount <= SEEDED_CONTENT_FILES) {
         await this.enqueue(server.id, ContentJobPriority.LOW, { skipAI: true });
         enqueued++;
       }
@@ -268,6 +310,7 @@ export class ContentQueueService {
     if (ready) return true;
 
     const jobId = await this.enqueue(serverId, ContentJobPriority.URGENT, {}, userId);
+    if (jobId === null) return true; // finished since the fast path looked
     const job = this.queue.find(j => j.id === jobId);
     if (!job) return false;
     if (job.status === "completed") return true;
@@ -292,24 +335,50 @@ export class ContentQueueService {
     });
   }
 
-  /** Check if server has enough content (fileCount > threshold). */
-  async checkReady(serverId: string): Promise<boolean> {
-    const fileCount = await this.prisma.fileSystemNode.count({
-      where: { serverId, type: "file" },
+  /**
+   * GEN3: nothing for a job to do — the static tier is in and either AI is
+   * not wanted or enrichment is done (persisted) or already attempted in this
+   * process. A server that does not exist is finished too: its job would only
+   * log "not found".
+   */
+  private async isFinished(serverId: string, options: ContentJobOptions): Promise<boolean> {
+    const server = await this.prisma.gameServer.findUnique({
+      where: { id: serverId },
+      select: { id: true, aiEnrichedAt: true },
     });
-    return fileCount > this.CONTENT_THRESHOLD;
+    if (!server) return true;
+    if (!(await this.checkReady(serverId))) return false;
+    if (options.skipAI) return true;
+    return this.serverContentService
+      ? !this.serverContentService.wantsEnrichment(server)
+      : server.aiEnrichedAt !== null;
+  }
+
+  /**
+   * Has the server's static content been applied? GEN3: recorded in
+   * `staticContentAt`, or (before the record existed) a seeded full file set.
+   * It was "more than 12 files", which 35 of 45 servers never reach.
+   */
+  async checkReady(serverId: string): Promise<boolean> {
+    const server = await this.prisma.gameServer.findUnique({
+      where: { id: serverId },
+      select: { staticContentAt: true },
+    });
+    if (!server) return false;
+    return server.staticContentAt !== null || hasSeededContent(this.prisma, serverId);
   }
 
   // ═══════════════════════════════════════════════════════════════════
   // Status
   // ═══════════════════════════════════════════════════════════════════
 
-  getStatus(): { queueLength: number; processing: string | null; completed: number; failed: number } {
+  getStatus(): { queueLength: number; processing: string | null; completed: number; failed: number; skippedFinished: number } {
     return {
       queueLength: this.queue.filter(j => j.status === "pending").length,
       processing: this.processing?.serverId ?? null,
       completed: this.completedCount,
       failed: this.failedCount,
+      skippedFinished: this.skippedFinished,
     };
   }
 
