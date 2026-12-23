@@ -2,6 +2,7 @@ import type { GameIO, GameSocket } from "./types";
 import type { AuthAck } from "../../../shared/types/socketEvents";
 import { toNotificationCategory, toNotificationPriority } from "../../../shared/types/notification";
 import logger from "../logger";
+import { config } from "../config/environment";
 import { verifySocketToken } from "../middleware/auth";
 import { getService } from "../di/container";
 import {
@@ -141,8 +142,11 @@ const ipSockets = new Map<string, Set<string>>();
 
 /** Most players use one tab; a few use two. Beyond this is abuse, not use. */
 const MAX_SOCKETS_PER_USER = 4;
-/** Generous enough for a shared NAT / household, tight enough to bound a flood. */
-const MAX_SOCKETS_PER_IP = 12;
+/**
+ * Generous enough for a shared NAT / household, tight enough to bound a flood.
+ * Configurable since MD7 (SOCKET_MAX_PER_IP, default 12).
+ */
+const MAX_SOCKETS_PER_IP = config.SOCKET_MAX_PER_IP;
 
 function limitersFor(userId: string): UserLimiters {
   let limiters = userLimiters.get(userId);

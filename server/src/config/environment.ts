@@ -24,11 +24,12 @@ interface EnvironmentConfig {
   // Rate limiting
   RATE_LIMIT_WINDOW_MS: number;
   RATE_LIMIT_MAX_REQUESTS: number;
+  /** Live sockets one client IP may hold (players behind one NAT share it). */
+  SOCKET_MAX_PER_IP: number;
 
   // Game settings
   MAX_CONCURRENT_PLAYERS: number;
   SESSION_TIMEOUT_MINUTES: number;
-  HACK_COOLDOWN_SECONDS: number;
 
   // Multiplayer settings
   AUTO_SAVE_INTERVAL_SECONDS: number;
@@ -99,11 +100,14 @@ export const config: EnvironmentConfig = {
   // Rate limiting
   RATE_LIMIT_WINDOW_MS: getEnvNumber("RATE_LIMIT_WINDOW_MS", 15 * 60 * 1000), // 15 minutes
   RATE_LIMIT_MAX_REQUESTS: getEnvNumber("RATE_LIMIT_MAX_REQUESTS", 100),
+  // MD7: was a hard-coded 12 in sockets/handlers.ts. One NAT (a school, an
+  // office, a LAN party) is one IP, so this is a capacity limit as well as a
+  // flood bound — and a load test from one host needs it raised.
+  SOCKET_MAX_PER_IP: getEnvNumber("SOCKET_MAX_PER_IP", 12),
 
   // Game settings
   MAX_CONCURRENT_PLAYERS: getEnvNumber("MAX_CONCURRENT_PLAYERS", 100),
   SESSION_TIMEOUT_MINUTES: getEnvNumber("SESSION_TIMEOUT_MINUTES", 60),
-  HACK_COOLDOWN_SECONDS: getEnvNumber("HACK_COOLDOWN_SECONDS", 30),
 
   // Multiplayer settings
   AUTO_SAVE_INTERVAL_SECONDS: getEnvNumber("AUTO_SAVE_INTERVAL_SECONDS", 60),

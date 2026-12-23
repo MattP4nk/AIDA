@@ -89,12 +89,46 @@ export class MissionGeneratorService {
   // ==================== MISSION GENERATION ====================
 
   /**
-   * Generate missions for a player
+   * Batches running now, by player (MD7, 2026-12-22).
+   *
+   * A batch is minutes of wall-clock under load: every mission provisions a
+   * target server whose content waits on the AI lane. And the player's offers
+   * list only changes when the batch ENDS (the mutateAll below), so `missions`
+   * keeps seeing "no open offers" for that whole time and used to start another
+   * batch on every call — measured: four `missions` a few seconds apart made 16
+   * missions where 5 were meant, each one more job on the shared AI queue. A
+   * load test of 150 players kept generating for minutes after it stopped.
    */
-  public async generateMissionsForPlayer(
-    userId: string,
-    count: number = 5,
-  ): Promise<string[]> {
+  private readonly inFlight = new Map<string, Promise<string[]>>();
+
+  /** For /health: player batches still generating. */
+  public get generationsInFlight(): number {
+    return this.inFlight.size;
+  }
+
+  /**
+   * Generate missions for a player. A call while that player's batch is still
+   * running joins it (and gets its ids) instead of starting a second one.
+   */
+  public generateMissionsForPlayer(userId: string, count: number = 5): Promise<string[]> {
+    const running = this.inFlight.get(userId);
+    if (running) return running;
+    const run = this.runGeneration(userId, count).finally(() => this.inFlight.delete(userId));
+    this.inFlight.set(userId, run);
+    return run;
+  }
+
+  /**
+   * A batch outlives the request that started it by minutes under load, and
+   * its player can be deleted meanwhile. Provisioning already declines a
+   * missing player, but the insert went ahead and failed on the creator FK —
+   * once per remaining mission, each logged as an error (MD7 load test: 86).
+   */
+  private async playerExists(userId: string): Promise<boolean> {
+    return (await db.client.user.count({ where: { id: userId } })) > 0;
+  }
+
+  private async runGeneration(userId: string, count: number): Promise<string[]> {
     return await safeExecute({
       fn: async () => {
       // Get player progress
@@ -118,6 +152,7 @@ export class MissionGeneratorService {
 
       // Generate template-based missions
       for (let i = 0; i < templateMissionCount; i++) {
+        if (!(await this.playerExists(userId))) break;
         const template = this.selectTemplate(
           playerLevel,
           undefined,
@@ -135,7 +170,7 @@ export class MissionGeneratorService {
       }
 
       // Generate AI missions (if enabled and available)
-      if (aiMissionCount > 0) {
+      if (aiMissionCount > 0 && (await this.playerExists(userId))) {
         try {
           const aiMission = await this.generateAIMission(userId, playerLevel);
           if (aiMission) {

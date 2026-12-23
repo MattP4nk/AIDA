@@ -138,7 +138,13 @@ async function main() {
     check("it calls checkHealth()", /aiService\.checkHealth\(\)/.test(src),
       "previously getMetrics/checkHealth had zero callers outside a script");
     check("it includes the metrics", /aiService\.getMetrics\(\)/.test(src));
-    check("the response carries an `ai` block", /\bai,\s*\}\);/.test(src));
+    // The keys of the /health handler's response object — not "`ai,` is the
+    // last line": MD7 (2026-12-23) added a `load` block after it, and the
+    // end-anchored form read that as `ai` being gone.
+    const start = src.indexOf('router.get("/health"');
+    const body = start < 0 ? "" : src.slice(start, src.indexOf("\n});", start));
+    check("PRECONDITION: the /health handler was found", body.includes(".json({"));
+    check("the response carries an `ai` block", /^\s*ai,$/m.test(body.slice(body.indexOf(".json({"))));
     check(
       "an AI outage reports 'degraded' rather than flipping the status to unhealthy",
       /ai\.status === "connected" \? "healthy" : "degraded"/.test(src),

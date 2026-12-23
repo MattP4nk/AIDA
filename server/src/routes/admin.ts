@@ -2,9 +2,11 @@ import { Router } from "express";
 import { db } from "../database/client";
 import { authenticateToken, requireRole } from "../middleware/auth";
 import { getService } from "../di/container";
-import { AI_SERVICE, GAME_STATE_MANAGER } from "../di/tokens";
+import { AI_SERVICE, GAME_STATE_MANAGER, MISSION_GENERATOR_SERVICE } from "../di/tokens";
 import type GameStateManager from "../services/gameStateManager";
 import type { AIService } from "../services/aiService";
+import type { MissionGeneratorService } from "../services/missionGenerator";
+import { eventLoopWindow, memoryMb } from "../utils/runtimeMetrics";
 
 const router = Router();
 
@@ -39,11 +41,32 @@ async function getAiHealthCached(): Promise<Record<string, unknown>> {
   return value;
 }
 
+/** Players whose mission batch is still generating (MD7 backlog signal). */
+function missionBatches(): number | null {
+  try {
+    return getService<MissionGeneratorService>(MISSION_GENERATOR_SERVICE).generationsInFlight;
+  } catch {
+    return null;
+  }
+}
+
+/** Live game sessions; null before the state manager is up. */
+function sessionCount(): number | null {
+  try {
+    return getService<GameStateManager>(GAME_STATE_MANAGER).getStats().activePlayers;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * GET /health — public health check (no auth required)
  */
 router.get("/health", async (_req, res) => {
+  // MD7: timed, so pool wait is visible under load (see utils/runtimeMetrics).
+  const dbStart = performance.now();
   const dbHealth = await db.healthCheck();
+  const dbLatencyMs = Math.round((performance.now() - dbStart) * 10) / 10;
 
   // R14c: the Phase 6 gate is "an AI outage is visible in logs AND on the
   // health endpoint". This route reported the database only, while
@@ -62,6 +85,13 @@ router.get("/health", async (_req, res) => {
     timestamp: new Date().toISOString(),
     database: dbHealth ? "connected" : "disconnected",
     ai,
+    load: {
+      dbLatencyMs,
+      eventLoop: eventLoopWindow(),
+      memory: memoryMb(),
+      sessions: sessionCount(),
+      missionBatchesInFlight: missionBatches(),
+    },
   });
 });
 

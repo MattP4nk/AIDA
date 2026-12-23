@@ -4779,10 +4779,51 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       server) and verify-client-command-list CL-3 (10 red on the old client). Browser: no intel → Tab
       on `frag` completes nothing; the live unlock event → completes; reload without intel → hidden;
       reload with intel → completes and `fragments` runs.
-- [ ] **MD7 (= A6) — capacity.** Maintainer asked how many concurrent players one instance holds.
-      Not measured — needs a load test (N socket clients, realistic command mix; p95 latency,
-      event-loop lag, DB pool wait, AI queue depth). See the AI-lane finding below; that is the
-      first limit to bite.
+- [x] **MD7 (= A6) — capacity. Measured 2026-12-23** with `scripts/load-test.ts` (not a verify-*
+      harness: minutes long, machine-specific). Real path: each player registers over the API, logs
+      in over a socket, plays a weighted everyday mix (ls/cat/cd/status/scan/missions/whois/touch…)
+      with 3–8s think time; steps 10→25→50→100→150 players, 90s each, earlier players keep playing.
+      Dev server, one Node process, 16-core laptop, local Postgres, cloud AI.
+      | players | cmds/s | p50 | p95 | p99 | event loop p99 (steady) | DB `SELECT 1` | AI queue |
+      |---|---|---|---|---|---|---|---|
+      | 10 | 1.8 | 15ms | 64ms | 82ms | 1.0ms | 2.2ms | ≤15 |
+      | 50 | 8.9 | 14ms | 47ms | 90ms | 1.6ms | 2.6ms | ≤23 |
+      | 100 | 18.1 | 14ms | 44ms | 83ms | 1.7ms | 2.0ms | ≤30 (cap) |
+      | 150 | 27.0 | 15ms | 47ms | 66ms | 1.8ms | 2.9ms | ≤30 (cap) |
+      Zero timeouts, zero dropped sockets, no pool wait, RSS 336MB at 150. **The command path did not
+      reach a knee at 150** — that is a lower bound, not the capacity. What bites first, in order:
+      1. **The AI lane** (as predicted). Every mission in a player's offer batch awaits one AI call for
+         its planted files (`plantMissionFiles` → `generateMissionFilesWithAI`, sequential), and the
+         lane is 2 slots + 30 queued for the whole process. Idle: a new player's first offers in 15s.
+         Under 150 players the queue sat at its cap and the backlog took **233s to drain** after the
+         players stopped. A new player in a busy hour waits minutes on "drafting offers". No
+         queue-full errors (the static fallback covers those). **Open — maintainer:** when the lane
+         is saturated (`aiService.getLoad()`), plant the static mission files at once and enrich
+         later, as server Tier 1/Tier 2 already does? Recommended.
+      2. **Password hashing on the main thread.** bcryptjs at 12 rounds = ~750ms CPU per hash or
+         compare on this machine → ~1.3 logins/registrations per second for the whole process, and
+         every other player's command waits behind them (event-loop p99 ~400ms during the
+         registration bursts vs <2ms in play). Hits a launch or an event, not steady play (reconnects
+         use the JWT). **Open — maintainer:** native `bcrypt`/argon2 on the libuv threadpool?
+      3. **`SOCKET_MAX_PER_IP` = 12** (now env-configurable, was hard-coded): a school, office or LAN
+         party behind one NAT is capped at 12 sockets (~6–12 players) regardless of capacity.
+      **Bugs found and fixed:**
+      - `missions` started a new background batch on EVERY call while one was running (offers only
+        appear when the batch ends, so "no open offers" stayed true): 4 calls → 16 missions, each one
+        more AI job. `generateMissionsForPlayer` now joins the running batch per player
+        (`inFlight` Map). Pinned: verify-mission-generation-coalesce MG-1..5 (9 red on the old code).
+      - A batch whose player is deleted mid-run failed every remaining insert on the creator FK (86
+        error logs in run 1). It now stops (`playerExists` per mission). MG-6 (red without it).
+      **Observability:** `/health` gained `load` — event-loop delay over the last 10s window
+      (`utils/runtimeMetrics.ts`, resolution subtracted), timed DB round trip, memory, sessions,
+      `missionBatchesInFlight`. `.env.example`: `SOCKET_MAX_PER_IP` added; `DB_POOL_SIZE` (read by
+      nothing) renamed to `DATABASE_POOL_SIZE`; dead `HACK_COOLDOWN_SECONDS` removed from both it
+      and `config` (the cooldown lives in gameBalance). **Open — maintainer:** `MAX_CONCURRENT_PLAYERS`
+      (`.env.example`: "Maximum number of concurrent players", default 100) is validated at boot and
+      read by nothing — it caps nothing. Enforce it at socket auth, or delete it?
+      Run: `RATE_LIMIT_MAX_REQUESTS=5000 SOCKET_MAX_PER_IP=1000 npm run dev`, then
+      `npx tsx scripts/load-test.ts [--steps 10,25,50,100,150] [--step-seconds 90]`. It waits for
+      the mission backlog to drain before deleting its players.
 - [ ] **MD8 — Skill economy: relative awards, failures included.** Failing a hard target teaches
       (+1), failing an easy one does not; missions compare `difficulty * 10` with the named skill.
 - [ ] **MD9 — Deploy target / CI images:** decide after all changes are finished.
@@ -5002,6 +5043,9 @@ UI, copy, and data already exist — only the behaviour is missing.
       - **(a)** move that state to Redis — the `redis` dependency is already installed and unused; or
       - **(b)** document single-instance as a supported constraint and drop `redis`.
       Recommend (b) until there's real load; (a) is a week of work with no current payoff.
+      **MD7 (2026-12-23) supports (b):** one process served 150 active players at p95 <50ms with event-loop
+      lag p99 under 2ms; the limits that bite first (AI lane, password hashing) are not fixed by
+      more instances of the same process.
 - [ ] `.env.example` regenerated from the real read-set; fix the
       `DB_POOL_SIZE`/`DATABASE_POOL_SIZE` mismatch; delete dead `LOG_FILE_PATH`.
 - [ ] **K — Knowledge & redaction system** (`KNOWLEDGE_DESIGN.md`). Turns content redaction from a
