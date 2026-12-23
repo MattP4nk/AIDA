@@ -450,6 +450,17 @@ export const BOUNTY_EXPIRATION_H = 48;
 export const CRITICAL_EVIDENCE_THRESHOLD = 80;
 
 /**
+ * Evidence ABOVE this is the high band (61-80): firewall +2, faction alert,
+ * reputation penalty, the owner's in-character reaction.
+ *
+ * It is also where the VICTIM learns who it was (MD3, maintainer 2026-12-22:
+ * "the attacker is named only when the evidence is high"). Below it, a
+ * detected hack is reported without a name — the trace exists, the identity
+ * does not yet.
+ */
+export const HIGH_EVIDENCE_THRESHOLD = 60;
+
+/**
  * First evidence level that earns a bounty. DERIVED, not independent.
  *
  * `postBounty` is only ever called from inside hackService's critical-band

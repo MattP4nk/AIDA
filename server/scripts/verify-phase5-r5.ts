@@ -79,6 +79,7 @@ async function main() {
       95,
       victim.id,
       attacker.id,
+      "breached", // MD3: the victim's alert says breached vs blocked
     );
 
     const traces = await prisma.activeTrace.findMany({ where: { targetId: attacker.id } });

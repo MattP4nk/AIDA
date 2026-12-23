@@ -755,7 +755,7 @@ async function main() {
       check(
         "KNOWN EXCEPTION: hackService keeps its direct write",
         /gameEvent\.create/.test(hs),
-        "it is an audit record; notifyServerOwner is the player channel and routing both would double-notify",
+        "it is an audit record; alertVictim (notifyUser) is the player channel and routing both would double-notify",
       );
 
       const sock = read("../../client/src/services/socket.ts");

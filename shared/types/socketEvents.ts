@@ -47,14 +47,6 @@ export interface CommandPush {
   data?: CommandResult["data"];
 }
 
-/** A hack the victim's defences noticed (index.ts bridges `hack:detected`). */
-export interface VictimHackAlert {
-  targetUserId: string;
-  attackerName: string;
-  serverName?: string | undefined;
-  serverId?: string | undefined;
-  method?: string | undefined;
-}
 
 /** A persisted notification (utils/notify.ts) or its replay (handlers.ts).
  *  Producer data is spread underneath the envelope, hence the index signature. */
@@ -167,9 +159,6 @@ export interface ServerToClientEvents {
   }) => void;
 
   // ── hacking & servers ──────────────────────────────────────────────────
-  "hack:attempted": (data: VictimHackAlert) => void;
-  "hack:successful": (data: VictimHackAlert) => void;
-  "hack:blocked": (data: VictimHackAlert) => void;
   "server:alert": (data: {
     serverId: string;
     serverName: string;
@@ -332,12 +321,11 @@ export type InterServerEvents = Record<string, never>;
 export const KNOWN_ORPHANED_EVENTS = {
   /** Client listens; no server emits. Fix by wiring up or deleting. */
   clientListenersWithoutEmitter: [
-    // EMPTY as of 2026-10-06. The four hack listeners that lived here are
-    // resolved: `hack:attempted`, `hack:successful` and `hack:blocked` are now
-    // bridged from the `hack:attempt` bus event in index.ts — gated on
-    // `detected`, so a stealthy hack still says nothing — and `hack:error` was
-    // deleted, being the only one of the four with no producer of any kind on
-    // either the socket or the bus.
+    // EMPTY as of 2026-10-06. The four hack listeners that lived here were
+    // resolved: `hack:error` was deleted (no producer of any kind), and
+    // `hack:attempted` / `hack:successful` / `hack:blocked` were bridged from
+    // index.ts — then deleted on 2026-12-22 (MD3) when the victim's alert
+    // became ONE persisted notification from hackCountermeasureService.
     //
     // Keep this list empty. An entry here is a feature that is half-built, and
     // the check that reads it is the only thing that notices.

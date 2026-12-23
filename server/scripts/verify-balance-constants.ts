@@ -118,9 +118,19 @@ async function main() {
     const hack = ["hackService", "hackCountermeasureService", "hackScoring", "hackSessionStore"].map((f) => read(`../src/services/${f}.ts`)).join("\n");
     const mem = read("../src/services/memoryService.ts");
     check("no bare `evidenceLevel > 80` remains", !/evidenceLevel > 80\b/.test(hack));
+    // Was "=== 3" — a count, which MD3 (2026-12-22) broke by adding a fourth
+    // correct use (alertVictim's severity). The intent is that no band edge is
+    // a bare literal; assert that directly, for both the high (60) and the
+    // critical (80) edge, and keep a floor so the constants cannot vanish.
+    const bare = hack.match(/evidenceLevel\s*[<>]=?\s*(60|80)\b/g) ?? [];
+    check("no band edge is a bare 60/80 literal", bare.length === 0, bare.join(" | ") || "none");
     check(
-      "all three critical-band gates use the constant",
-      (hack.match(/evidenceLevel > CRITICAL_EVIDENCE_THRESHOLD/g) || []).length === 3,
+      "the critical-band gates use the constant",
+      (hack.match(/evidenceLevel > CRITICAL_EVIDENCE_THRESHOLD/g) || []).length >= 3,
+    );
+    check(
+      "the high band's edge uses its constant (MD3)",
+      /evidenceLevel > HIGH_EVIDENCE_THRESHOLD/.test(hack),
     );
     check(
       "the bounty threshold is DERIVED from the band, so they cannot disagree",

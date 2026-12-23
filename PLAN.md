@@ -4706,8 +4706,24 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
       pinned by `verify-forum-feed-access`). `forum access <id>` only VIEWS a forum. The premise
       came from a false comment I wrote in `socketEvents.ts` ("nothing ever joins that room");
       corrected. If viewing should also subscribe, that is a new decision.
-- [ ] **MD3 — One victim alert per detected hack:** the critical security alert survives; the
-      attacker is named only when the evidence is high.
+- [x] **MD3 — One victim alert per detected hack. DONE 2026-12-22.** A detected hack reached its
+      victim up to THREE times: index.ts's `hack:attempted` toast (naming the attacker at ANY
+      evidence), `hack:successful`/`hack:blocked`, and the ladder's persisted "Security Alert"
+      (evidence > 30 only — a low-evidence detection had only the toast, lost on reload). Now ONE
+      persisted alert, `hackCountermeasureService.alertVictim`, at the end of the ladder:
+      "Security Breach" (critical) or "Intrusion Blocked", what the defences really did (from the
+      measures applied), and the attacker named only above `HIGH_EVIDENCE_THRESHOLD` = 60 (new in
+      gameBalance; the band literals use it). `triggerCounterMeasures` takes the outcome as a
+      `"breached" | "blocked"` union. Bridge, its three events and the client listeners deleted.
+      Also: no alert stored for NPC owners (nothing reads them) or self-hacks — both happened
+      before; the victim alert is no longer `silent` (debug-level) on failure; two
+      `sendSecurityAlert(...).catch(() => {})` removed (safeExecute never rejects — a guard that
+      guarded nothing). Pinned: `verify-md3-victim-alert` (30; old code 19 red).
+      **Open question — home IDS:** a home server with the IDS upgrade still sends its own
+      terminal alerts (`ids_alert`: L2 on hack start, L1 on completion) beside the one above, and
+      at **L3 names the attacker and their IP regardless of evidence**. That is a bought defence
+      whose point is detection, so I left it. Should IDS fold into the one alert (e.g. IDS raises
+      the effective evidence for naming), or stay a separate channel?
 - [ ] **MD4 — KEEP the `missions` state slice.** All UI and HUDs will be updated; it gets a reader
       then. Not dead code — a planned consumer.
 - [x] **MD5 — Dialog auto-open. DONE 2026-12-22.** Mail already opened nothing by itself (kept,

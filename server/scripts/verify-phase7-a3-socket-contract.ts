@@ -224,14 +224,15 @@ async function main() {
       KNOWN_ORPHANED_EVENTS.clientEmitsWithoutListener.length === 0,
       KNOWN_ORPHANED_EVENTS.clientEmitsWithoutListener.join(", ") || "none",
     );
+    // REPLACED 2026-12-22 (MD3). This asserted the index.ts bridge emitted
+    // `hack:attempted`/`successful`/`blocked` gated on `data.detected`. Those
+    // events are deleted: the victim's one alert comes from the
+    // countermeasure ladder, which runs only for detected hacks — the gate
+    // now lives at the ladder's two call sites. verify-md3-victim-alert
+    // asserts the alert itself.
     check(
-      "the victim hack alerts are bridged, and gated on detection",
-      /emit\("hack:attempted"/.test(serverSrc) &&
-        /emit\("hack:successful"/.test(serverSrc) &&
-        /emit\("hack:blocked"/.test(serverSrc) &&
-        /data\.detected/.test(serverSrc),
-      "bridging without the `detected` gate would tell victims about hacks their " +
-      "defences never noticed, making stealth skill worthless",
+      "the victim alert is not bridged twice: no hack:attempted/successful/blocked emit",
+      !/emit\("hack:(attempted|successful|blocked)"/.test(serverSrc),
     );
     check(
       "the bridge emits LITERAL event names, not a computed one",

@@ -554,36 +554,12 @@ class SocketService {
 
     // ==================== HACKING EVENTS ====================
 
-    this.on("hack:attempted", (data) => {
-
-      if (data.targetUserId === this.getCurrentUserId()) {
-        this.showNotification(
-          "Security Alert",
-          `Hack attempt detected from ${data.attackerName || "unknown"}`,
-          "high",
-          "security",
-        );
-      }
-    });
-
-    // This event goes to the VICTIM (index.ts bridges it to the target's
-    // room). It played `sound.hackSuccess()` — the attacker's victory jingle —
-    // to the player who had just been breached, before even checking who they
-    // were. Now the breach is a critical security alert, which sounds the alarm.
-    this.on("hack:successful", (data) => {
-      if (data.targetUserId === this.getCurrentUserId()) {
-        this.showNotification(
-          "Security Breach",
-          "Your system has been compromised!",
-          "critical",
-          "security",
-        );
-      }
-    });
-
-    this.on("hack:blocked", (data) => {
-      console.log("🛡️ Hack blocked:", data);
-    });
+    // `hack:attempted` / `hack:successful` / `hack:blocked` DELETED 2026-12-22
+    // (MD3). A detected hack reached its victim up to three times — these
+    // toasts (the first naming the attacker at ANY evidence) plus the
+    // countermeasure ladder's persisted alert. The victim now gets one
+    // persisted `notification` from hackCountermeasureService.alertVictim,
+    // naming the attacker only on high evidence.
 
     // REMOVED 2026-12-22: the `hack:result` listener and `emitHackAttempt`.
     // Its only sender was `gameState.attemptHack`, which had zero callers and

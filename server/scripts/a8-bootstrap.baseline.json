@@ -60,5 +60,5 @@
     "FRAGMENT_RESPAWN_CHECK_INTERVAL_MS",
     "NOTIFICATION_PURGE_INTERVAL_MS"
   ],
-  "deferCount": 44
+  "deferCount": 43
 }

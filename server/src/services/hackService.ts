@@ -231,6 +231,7 @@ class HackService extends EventEmitter {
           evidenceLeft,
           target.id,
           attackerId,
+          success ? "breached" : "blocked",
         );
         traceInitiated = evidenceLeft > 70;
       }
@@ -425,7 +426,9 @@ class HackService extends EventEmitter {
             message: alertMsg,
             severity: "high",
           });
-          this.countermeasures.sendSecurityAlert(server.ownerId, targetServerId, 0, "high").catch(() => {});
+          // sendSecurityAlert is safeExecute-wrapped: it logs and never rejects, so
+          // the `.catch(() => {})` that was here guarded nothing.
+          void this.countermeasures.sendSecurityAlert(server.ownerId, targetServerId, 0, "high");
         }
       }
     }
@@ -956,6 +959,7 @@ class HackService extends EventEmitter {
         evidenceLeft,
         session.targetOwnerId,
         userId,
+        overallSuccess ? "breached" : "blocked",
       );
       traceInitiated = evidenceLeft > 70;
     }
@@ -983,7 +987,7 @@ class HackService extends EventEmitter {
             severity: "critical",
           });
         }
-        await this.countermeasures.sendSecurityAlert(server.ownerId, session.targetServerId, evidenceLeft, "critical").catch(() => {});
+        await this.countermeasures.sendSecurityAlert(server.ownerId, session.targetServerId, evidenceLeft, "critical");
       }
     }
 

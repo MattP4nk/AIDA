@@ -5,7 +5,7 @@
  * A8: split out of hackService.ts (2,739 lines). Code moved verbatim; the only
  * rewrites are the call paths between the pieces — see the commit.
  */
-import { BOUNTY_BASE_CREDITS, BOUNTY_BASE_REP, BOUNTY_CREDITS_PER_EVIDENCE, BOUNTY_EVIDENCE_THRESHOLD, BOUNTY_EXPIRATION_H, CRITICAL_EVIDENCE_THRESHOLD } from "../config/gameBalance";
+import { BOUNTY_BASE_CREDITS, BOUNTY_BASE_REP, BOUNTY_CREDITS_PER_EVIDENCE, BOUNTY_EVIDENCE_THRESHOLD, BOUNTY_EXPIRATION_H, CRITICAL_EVIDENCE_THRESHOLD, HIGH_EVIDENCE_THRESHOLD } from "../config/gameBalance";
 import { db } from "../database/client";
 import { FACTION_KNOWLEDGE_SERVICE, FACTION_SERVICE, FORUM_SERVICE, MEMORY_SERVICE, NPC_REACTION_SERVICE, PERSONA_SERVICE, SOCKET_IO, TRACE_SERVICE } from "../di/tokens";
 import { notifyUser } from "../utils/notify";
@@ -28,13 +28,17 @@ export class HackCountermeasureService extends EventEmitter {
   }
 
   /**
-   * Trigger countermeasures based on evidence and detection
+   * Trigger countermeasures for a DETECTED hack, and tell the victim — once.
+   *
+   * `outcome` is a string union rather than a boolean so it cannot be swapped
+   * with the positional strings before it (bug shape #2).
    */
   public async triggerCounterMeasures(
     serverId: string,
     evidenceLevel: number,
     targetUserId: string,
-    attackerId?: string,
+    attackerId: string | undefined,
+    outcome: "breached" | "blocked",
   ): Promise<string[]> {
     const counterMeasures: string[] = [];
 
@@ -52,7 +56,7 @@ export class HackCountermeasureService extends EventEmitter {
       }
 
       // ── Medium evidence (31-60): Active monitoring + firewall bump ──
-      if (evidenceLevel > 30 && evidenceLevel <= 60) {
+      if (evidenceLevel > 30 && evidenceLevel <= HIGH_EVIDENCE_THRESHOLD) {
         counterMeasures.push("active_monitor", "firewall_bump");
 
         // Temporarily increase firewall level (+1 for 30 min)
@@ -69,13 +73,10 @@ export class HackCountermeasureService extends EventEmitter {
             });
           } catch { /* server may have been deleted */ }
         }, 30 * 60 * 1000).unref?.();
-
-        // Notify server owner if online
-        await this.notifyServerOwner(targetUserId, server.name, evidenceLevel, "warning");
       }
 
       // ── High evidence (61-80): Defensive measures + faction alert + rep penalty ──
-      if (evidenceLevel > 60 && evidenceLevel <= 80) {
+      if (evidenceLevel > HIGH_EVIDENCE_THRESHOLD && evidenceLevel <= CRITICAL_EVIDENCE_THRESHOLD) {
         counterMeasures.push("firewall_strengthen", "faction_alert", "reputation_penalty");
 
         // Increase firewall by +2 for 1 hour
@@ -94,9 +95,6 @@ export class HackCountermeasureService extends EventEmitter {
             });
           } catch { /* ignore */ }
         }, 60 * 60 * 1000).unref?.();
-
-        // Notify owner
-        await this.notifyServerOwner(targetUserId, server.name, evidenceLevel, "high");
 
         // Alert faction AI if server belongs to a faction
         if (server.factionId && attackerId) {
@@ -146,9 +144,6 @@ export class HackCountermeasureService extends EventEmitter {
             });
           } catch { /* ignore */ }
         }, 2 * 60 * 60 * 1000).unref?.();
-
-        // Notify owner — critical
-        await this.notifyServerOwner(targetUserId, server.name, evidenceLevel, "critical");
 
         // Alert faction AI
         if (server.factionId && attackerId) {
@@ -226,9 +221,12 @@ export class HackCountermeasureService extends EventEmitter {
         }
       }
 
+      // The victim's ONE alert, after the ladder so it can say what was done.
+      await this.alertVictim(targetUserId, attackerId, server.name, evidenceLevel, outcome, counterMeasures);
+
       // Create audit log entry for all detection levels
       await this.sendSecurityAlert(targetUserId, serverId, evidenceLevel,
-        evidenceLevel > CRITICAL_EVIDENCE_THRESHOLD ? "critical" : evidenceLevel > 60 ? "high" : "warning");
+        evidenceLevel > CRITICAL_EVIDENCE_THRESHOLD ? "critical" : evidenceLevel > HIGH_EVIDENCE_THRESHOLD ? "high" : "warning");
 
       return counterMeasures;
     } catch (error) {
@@ -238,39 +236,70 @@ export class HackCountermeasureService extends EventEmitter {
   }
 
   /**
-   * Notify server owner via Socket.IO if they're online.
+   * The victim's alert for one detected hack (MD3, maintainer 2026-12-22).
+   *
+   * A detected hack used to reach its victim up to THREE times: the transient
+   * `hack:attempted` toast (every detected hack, naming the attacker even at
+   * evidence <= 30), `hack:successful` / `hack:blocked`, and this ladder's
+   * persisted alert (evidence > 30 only — so a low-evidence detection got
+   * only the transient toast, gone on reload). Now there is one, persisted,
+   * from every band:
+   *   - breached or blocked, and what the defences actually did (read from the
+   *     measures the ladder really applied — R5: announce only what is done);
+   *   - the attacker NAMED only above HIGH_EVIDENCE_THRESHOLD; below it the
+   *     victim knows they were hit, not by whom.
+   * NPC owners are skipped: nothing reads their notifications (only the
+   * per-user replay does, and NPCs never connect). A self-hack is skipped too.
    */
-  private async notifyServerOwner(
+  private async alertVictim(
     ownerId: string,
+    attackerId: string | undefined,
     serverName: string,
     evidenceLevel: number,
-    severity: "warning" | "high" | "critical",
+    outcome: "breached" | "blocked",
+    measures: readonly string[],
   ): Promise<void> {
     await safeExecute({
       fn: async () => {
+        if (!ownerId || ownerId === attackerId) return;
+        const owner = await db.client.user.findUnique({ where: { id: ownerId }, select: { role: true } });
+        if (!owner || owner.role === "npc") return;
+
+        const named = evidenceLevel > HIGH_EVIDENCE_THRESHOLD && attackerId
+          ? (await db.client.user.findUnique({ where: { id: attackerId }, select: { username: true } }))?.username ?? null
+          : null;
+        const who = named ?? "Someone";
+        const lead = outcome === "breached"
+          ? `${who} broke into ${serverName}.`
+          : `${who} tried to break into ${serverName} and was stopped.`;
+
+        const done: string[] = [];
+        if (measures.includes("server_lockdown")) done.push("Server locked down");
+        else if (measures.includes("firewall_strengthen")) done.push("Firewall strengthened");
+        else if (measures.includes("firewall_bump")) done.push("Firewall raised");
+        if (measures.includes("trace_active")) done.push("trace running");
+        if (measures.includes("access_key_revoked")) done.push("their access key revoked");
+        if (measures.includes("bounty_posted")) done.push("bounty posted");
+        const response = done.length > 0 ? ` ${done.join(", ")}.` : "";
+        const identity = named ? "" : " Not enough evidence to identify the intruder.";
+
+        const severity = outcome === "breached" || evidenceLevel > CRITICAL_EVIDENCE_THRESHOLD
+          ? "critical"
+          : evidenceLevel > HIGH_EVIDENCE_THRESHOLD ? "high" : "warning";
+
         const { getService } = await import("../di/container");
-        const io = getService<GameIO>(SOCKET_IO);
-
-        const messages: Record<string, string> = {
-          warning: `[SECURITY] Suspicious activity detected on ${serverName}. Evidence: ${evidenceLevel}%`,
-          high: `[ALERT] Intrusion detected on ${serverName}! Firewall strengthened. Evidence: ${evidenceLevel}%`,
-          critical: `[CRITICAL] ${serverName} under attack! Server locked down. Trace initiated. Evidence: ${evidenceLevel}%`,
-        };
-
-        // Through notifyUser so it survives a reload. This is the alert
-        // that most needed it: it is the owner's only warning that someone
-        // is inside their server, and it was lost on refresh.
-        await notifyUser(io, ownerId, {
+        await notifyUser(getService<GameIO>(SOCKET_IO), ownerId, {
           type: "security_alert",
           category: "security",
-          title: "Security Alert",
-          message: messages[severity] ?? "",
+          title: outcome === "breached" ? "Security Breach" : "Intrusion Blocked",
+          message: `${lead}${response}${identity} Evidence: ${evidenceLevel}%`,
           severity,
         });
       },
-      context: "Notify server owner of security alert",
+      context: "Alert the victim of a detected hack",
       logger: this.logger,
-      silent: true,
+      // NOT silent (the old notifyServerOwner was): `silent` logs at debug,
+      // and this is now the victim's only alert — a failure must be visible.
     })();
   }
 
@@ -550,8 +579,9 @@ export class HackCountermeasureService extends EventEmitter {
    * ORPHAN AUDIT 2026-09-24: this writes `game_events` directly, bypassing
    * `eventService.createEvent` and therefore `broadcastEvent`. The two
    * honeypot writers in fileService did the same thing and WERE a bug, since
-   * nothing else told the owner. This one is deliberate: `notifyServerOwner`
-   * (:1872, :1897, :1949) is the player-facing channel for exactly these
+   * nothing else told the owner. This one is deliberate: `alertVictim` (one
+   * call, end of triggerCounterMeasures — MD3; it was three per-band
+   * `notifyServerOwner` calls) is the player-facing channel for exactly these
    * detections, and it persists through notifyUser. Routing this through
    * createEvent as well would send the owner two alerts for one intrusion.
    *
