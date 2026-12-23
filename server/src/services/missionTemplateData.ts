@@ -1806,13 +1806,11 @@ export const templates: MissionTemplate[] = [
         type: "hack_target",
         descriptionTemplate: "Hack the target server",
         target: true,
-        metadata: { serverId: "{targetServerId}" },
       },
       {
         type: "download_file",
         descriptionTemplate: "Download the target file to your home server",
         target: true,
-        metadata: { fileId: "{targetFileId}" },
       },
       {
         type: "hack_stealth",
@@ -1854,19 +1852,16 @@ export const templates: MissionTemplate[] = [
         type: "hack_target",
         descriptionTemplate: "Hack the target server",
         target: true,
-        metadata: { serverId: "{targetServerId}" },
       },
       {
         type: "steal",
         descriptionTemplate: "Steal the encoded file",
         target: true,
-        metadata: { fileId: "{targetFileId}" },
       },
       {
         type: "decode_content",
         descriptionTemplate: "Decode the file's contents",
         target: true,
-        metadata: { encoding: "{encoding}" },
       },
       {
         type: "download_file",
@@ -1991,7 +1986,6 @@ export const templates: MissionTemplate[] = [
         type: "download_file",
         descriptionTemplate: "Download the target file",
         target: true,
-        metadata: { fileId: "{targetFileId}" },
       },
       {
         type: "survive_trace",
@@ -2042,7 +2036,6 @@ export const templates: MissionTemplate[] = [
         type: "trace_connection",
         descriptionTemplate: "Trace a connection to a specific server",
         target: true,
-        metadata: { serverId: "{targetServerId}" },
         isBonus: true,
       },
     ],

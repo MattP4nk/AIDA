@@ -12,6 +12,9 @@ import {
   fallbackWelcomeMessage,
   fallbackDepartureMessage,
   fallbackPromotionMessage,
+  fallbackContestPost,
+  fallbackWarDeclarationPost,
+  fallbackWarEndPost,
 } from "../utils/aiFallbacks";
 import { validateMessageOutput } from "../utils/aiOutputValidator";
 import { safeExecute, safeAI } from "../utils/safeExecute";
@@ -264,25 +267,17 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
       const { enrichWithTopology } = await import("./worldTopologyContext");
       const enrichedSystemPrompt = await enrichWithTopology(leader.systemPrompt, this.prisma, this.logger);
 
-      const leaderId = leader.id;
-      const forumSvc = this.forumService;
-      const prismaRef = this.prisma;
 
-      const validated = await safeAI<{ title: string; content: string } | null>({
+      const validated = await safeAI<{ title: string; content: string }>({
         kind: "forum",
         aiService: this.aiService,
         prompt,
         systemPrompt: enrichedSystemPrompt,
         expectedFormat: '{ "title": "string (non-empty)", "content": "string (non-empty)" }',
         validate: validateTitleContent,
-        fallback: null,
+        fallback: () => fallbackContestPost(leader.name, serverName, won),
         context: "Server contest reaction forum post",
         logger: this.logger,
-        retry: true,
-        onRetrySuccess: async (result) => {
-          const forum = await prismaRef.forum.findFirst({ where: { factionId } });
-          if (forum && result) await forumSvc.content.createAIPost(leaderId, forum.id, result.title, result.content);
-        },
       });
       if (!validated) return;
 
@@ -505,27 +500,17 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
         try {
           const { enrichWithTopology } = await import("./worldTopologyContext");
           const warSystemPrompt = await enrichWithTopology(attackerLeader.systemPrompt, this.prisma, this.logger);
-          const aLeaderId = attackerLeader.id;
-          const aFactionId = attackerFactionId;
-          const forumSvc = this.forumService;
-          const prismaRef = this.prisma;
 
-          const validated = await safeAI<{ title: string; content: string } | null>({
+          const validated = await safeAI<{ title: string; content: string }>({
             kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: warSystemPrompt,
             expectedFormat: '{ "title": "string (non-empty)", "content": "string (non-empty)" }',
             validate: validateTitleContent,
-            fallback: null,
+            fallback: () => fallbackWarDeclarationPost(attackerLeader.name, defenderFaction.name, true),
             context: "War declaration forum post (attacker)",
             logger: this.logger,
-            retry: true,
-            onRetrySuccess: async (result) => {
-              if (!result) return;
-              const forum = await prismaRef.forum.findFirst({ where: { factionId: aFactionId } });
-              if (forum) await forumSvc.content.createAIPost(aLeaderId, forum.id, result.title, result.content);
-            },
           });
           if (validated) {
             const forum = await this.prisma.forum.findFirst({ where: { factionId: attackerFactionId } });
@@ -551,27 +536,17 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
         try {
           const { enrichWithTopology } = await import("./worldTopologyContext");
           const defSystemPrompt = await enrichWithTopology(defenderLeader.systemPrompt, this.prisma, this.logger);
-          const dLeaderId = defenderLeader.id;
-          const dFactionId = defenderFactionId;
-          const forumSvc = this.forumService;
-          const prismaRef = this.prisma;
 
-          const validated = await safeAI<{ title: string; content: string } | null>({
+          const validated = await safeAI<{ title: string; content: string }>({
             kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: defSystemPrompt,
             expectedFormat: '{ "title": "string (non-empty)", "content": "string (non-empty)" }',
             validate: validateTitleContent,
-            fallback: null,
+            fallback: () => fallbackWarDeclarationPost(defenderLeader.name, attackerFaction.name, false),
             context: "War declaration forum post (defender)",
             logger: this.logger,
-            retry: true,
-            onRetrySuccess: async (result) => {
-              if (!result) return;
-              const forum = await prismaRef.forum.findFirst({ where: { factionId: dFactionId } });
-              if (forum) await forumSvc.content.createAIPost(dLeaderId, forum.id, result.title, result.content);
-            },
           });
           if (validated) {
             const forum = await this.prisma.forum.findFirst({ where: { factionId: defenderFactionId } });
@@ -632,27 +607,17 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
         try {
           const { enrichWithTopology } = await import("./worldTopologyContext");
           const winSystemPrompt = await enrichWithTopology(winnerLeader.systemPrompt, this.prisma, this.logger);
-          const wLeaderId = winnerLeader.id;
-          const wFactionId = winnerId;
-          const forumSvc = this.forumService;
-          const prismaRef = this.prisma;
 
-          const validated = await safeAI<{ title: string; content: string } | null>({
+          const validated = await safeAI<{ title: string; content: string }>({
             kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: winSystemPrompt,
             expectedFormat: '{ "title": "string (non-empty)", "content": "string (non-empty)" }',
             validate: validateTitleContent,
-            fallback: null,
+            fallback: () => fallbackWarEndPost(winnerLeader.name, loserName, true, reason),
             context: "War victory forum post",
             logger: this.logger,
-            retry: true,
-            onRetrySuccess: async (result) => {
-              if (!result) return;
-              const forum = await prismaRef.forum.findFirst({ where: { factionId: wFactionId } });
-              if (forum) await forumSvc.content.createAIPost(wLeaderId, forum.id, result.title, result.content);
-            },
           });
           if (validated) {
             const forum = await this.prisma.forum.findFirst({ where: { factionId: winnerId } });
@@ -677,27 +642,17 @@ Respond ONLY with JSON: { "title": "...", "content": "..." }`;
         try {
           const { enrichWithTopology } = await import("./worldTopologyContext");
           const loseSystemPrompt = await enrichWithTopology(loserLeader.systemPrompt, this.prisma, this.logger);
-          const lLeaderId = loserLeader.id;
-          const lFactionId = loserFactionId;
-          const forumSvc = this.forumService;
-          const prismaRef = this.prisma;
 
-          const validated = await safeAI<{ title: string; content: string } | null>({
+          const validated = await safeAI<{ title: string; content: string }>({
             kind: "forum",
             aiService: this.aiService,
             prompt,
             systemPrompt: loseSystemPrompt,
             expectedFormat: '{ "title": "string (non-empty)", "content": "string (non-empty)" }',
             validate: validateTitleContent,
-            fallback: null,
+            fallback: () => fallbackWarEndPost(loserLeader.name, winnerName, false, reason),
             context: "War defeat regrouping forum post",
             logger: this.logger,
-            retry: true,
-            onRetrySuccess: async (result) => {
-              if (!result) return;
-              const forum = await prismaRef.forum.findFirst({ where: { factionId: lFactionId } });
-              if (forum) await forumSvc.content.createAIPost(lLeaderId, forum.id, result.title, result.content);
-            },
           });
           if (validated) {
             const forum = await this.prisma.forum.findFirst({ where: { factionId: loserFactionId } });

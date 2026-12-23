@@ -413,6 +413,14 @@ export const MISSION_EXPIRATION_INTERVAL_MS = 15 * 60 * 1000;
 /** Daily mission generation count per player. */
 export const DAILY_MISSIONS_PER_PLAYER = 3;
 
+/**
+ * GEN3: how many offers in each batch the Game Master designs — choosing and
+ * mixing objectives inside the system's parameters (services/missionDesign.ts).
+ * The rest are templates. Charged to the `missions` generation budget; when
+ * the AI cannot design one, that slot is a template mission.
+ */
+export const AI_DESIGNED_MISSIONS_PER_BATCH = 1;
+
 // ═══════════════════════════════════════════════════════════════════
 // Dungeons
 // ═══════════════════════════════════════════════════════════════════

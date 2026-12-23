@@ -229,6 +229,52 @@ export function fallbackForumPost(
 }
 
 // ═══════════════════════════════════════════════════════════════════
+// World-event posts (GEN3) — a leader always speaks when their faction wins
+// or loses ground; the AI gives them their own voice when it can.
+// ═══════════════════════════════════════════════════════════════════
+
+/** A faction leader's post on a server contest result. */
+export function fallbackContestPost(
+  leaderName: string,
+  serverName: string,
+  won: boolean,
+): { title: string; content: string } {
+  return won
+    ? pickRandom([
+        { title: `${serverName} is ours`, content: `We took ${serverName}. Hold it, harden it, and do not get comfortable — they will come back for it.\n\n— ${leaderName}` },
+        { title: `Contest won: ${serverName}`, content: `${serverName} flies our colours now. Good work, all of you. Keep your traces clean.\n\n— ${leaderName}` },
+      ])
+    : pickRandom([
+        { title: `We lost ${serverName}`, content: `${serverName} is gone — for now. Learn from it. We regroup, and we take it back.\n\n— ${leaderName}` },
+        { title: `Contest lost: ${serverName}`, content: `They beat us to ${serverName}. Nobody rests on that. Check your tools, then check them again.\n\n— ${leaderName}` },
+      ]);
+}
+
+/** A faction leader's post when war is declared — by them, or on them. */
+export function fallbackWarDeclarationPost(
+  leaderName: string,
+  enemyName: string,
+  weDeclared: boolean,
+): { title: string; content: string } {
+  return weDeclared
+    ? { title: `War on ${enemyName}`, content: `As of now we are at war with ${enemyName}. Every server they hold is a target. Make them feel it.\n\n— ${leaderName}` }
+    : { title: `${enemyName} has declared war`, content: `${enemyName} has declared war on us. Lock down your homes, watch your traces, and stand with your faction.\n\n— ${leaderName}` };
+}
+
+/** A faction leader's post when a war ends. */
+export function fallbackWarEndPost(
+  leaderName: string,
+  enemyName: string,
+  won: boolean,
+  reason: string,
+): { title: string; content: string } {
+  const how = reason === "surrender" ? "surrendered" : "agreed to a ceasefire";
+  return won
+    ? { title: `Victory over ${enemyName}`, content: `The war is over: ${enemyName} ${how}. You earned this. Remember who stood their ground.\n\n— ${leaderName}` }
+    : { title: `The war with ${enemyName} is over`, content: `We ${reason === "surrender" ? "lost this one" : "stepped back"} against ${enemyName}. We are still here. We rebuild, and we remember.\n\n— ${leaderName}` };
+}
+
+// ═══════════════════════════════════════════════════════════════════
 // Mission Flavor Fallbacks
 // ═══════════════════════════════════════════════════════════════════
 

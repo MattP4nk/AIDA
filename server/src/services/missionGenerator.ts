@@ -25,7 +25,14 @@ import {
   MISSION_TEMPLATES,
 } from "./missionTemplatePool";
 import { validateObjective, OBJECTIVE_TYPES } from "./missionObjectiveTypes";
-import { DAILY_MISSIONS_PER_PLAYER } from "../config/gameBalance";
+import { AI_DESIGNED_MISSIONS_PER_BATCH, DAILY_MISSIONS_PER_PLAYER } from "../config/gameBalance";
+import { validateMissionOutput } from "../utils/aiOutputValidator";
+import {
+  DESIGNABLE_MISSION_TYPES,
+  DESIGNED_OBJECTIVES_MIN,
+  buildDesignedObjectives,
+  deriveObjectiveRules,
+} from "./missionDesign";
 
 /**
  * MissionGenerator Service
@@ -147,56 +154,38 @@ export class MissionGeneratorService {
       // Track used template IDs for deduplication within this batch
       const usedTemplateIds = new Set<string>();
 
-      // Determine AI mission count (10% of missions)
-      const aiMissionCount = Math.floor(count * 0.1);
-      const templateMissionCount = count - aiMissionCount;
-
-      // Generate template-based missions
-      for (let i = 0; i < templateMissionCount; i++) {
+      // GEN3 (2026-12-23): the first AI_DESIGNED_MISSIONS_PER_BATCH offers are
+      // designed by the Game Master — it chooses and mixes the objectives,
+      // inside parameters derived from the system (services/missionDesign.ts).
+      // This was `floor(count * 0.1)` AI missions: 0 for both callers (5 and
+      // 3), so the AI path never ran; its template fallback sat in a catch
+      // nothing reached, its objectives were only WARNED about, and its retry
+      // made a mission with no player. When the AI cannot design one (down,
+      // invalid, budget spent, or provisioning could not bind it), that slot
+      // is a template mission: a player never gets fewer offers.
+      for (let i = 0; i < count; i++) {
         if (!(await this.playerExists(userId))) break;
+        if (i < AI_DESIGNED_MISSIONS_PER_BATCH) {
+          const designed = await this.designWithAI(playerLevel);
+          const designedId = designed ? await this.createMission(designed, userId, { requireProvisioned: true }) : null;
+          if (designedId) {
+            missionIds.push(designedId);
+            this.generationStats.aiGenerated++;
+            continue;
+          }
+        }
         const template = this.selectTemplate(
           playerLevel,
           undefined,
           usedTemplateIds,
         );
-        if (template) {
-          usedTemplateIds.add(template.id);
-          const mission = this.generateFromTemplate(template, progress);
-          const missionId = await this.createMission(mission, userId);
-          if (missionId) {
-            missionIds.push(missionId);
-            this.generationStats.templateBased++;
-          }
-        }
-      }
-
-      // Generate AI missions (if enabled and available)
-      if (aiMissionCount > 0 && (await this.playerExists(userId))) {
-        try {
-          const aiMission = await this.generateAIMission(userId, playerLevel);
-          if (aiMission) {
-            const missionId = await this.createMission(aiMission, userId);
-            if (missionId) {
-              missionIds.push(missionId);
-              this.generationStats.aiGenerated++;
-            }
-          }
-        } catch (error) {
-          // AI generation failed, generate template instead
-          const template = this.selectTemplate(
-            playerLevel,
-            undefined,
-            usedTemplateIds,
-          );
-          if (template) {
-            usedTemplateIds.add(template.id);
-            const mission = this.generateFromTemplate(template, progress);
-            const missionId = await this.createMission(mission, userId);
-            if (missionId) {
-              missionIds.push(missionId);
-              this.generationStats.templateBased++;
-            }
-          }
+        if (!template) continue;
+        usedTemplateIds.add(template.id);
+        const mission = this.generateFromTemplate(template, progress);
+        const missionId = await this.createMission(mission, userId);
+        if (missionId) {
+          missionIds.push(missionId);
+          this.generationStats.templateBased++;
         }
       }
 
@@ -465,257 +454,71 @@ export class MissionGeneratorService {
   }
 
   /**
-   * Generate AI-powered mission
+   * GEN3: the Game Master designs a mission — title, briefing, type, and a mix
+   * of objectives it chooses — held to the parameters the system derives for
+   * this level (deriveObjectiveRules / buildDesignedObjectives). Null when it
+   * cannot: no Game Master, AI down, invalid output, budget spent. No retry:
+   * by then the slot holds a template mission.
    */
-  private async generateAIMission(
-    _userId: string,
-    playerLevel: number,
-  ): Promise<GeneratedMission | null> {
-    return (await safeExecute({
-      fn: async () => {
-      // Get Game Master persona
-      const gameMaster =
-        await this.personaService.getPersonaByType("game_master");
-      if (!gameMaster) {
-        return null;
-      }
+  private async designWithAI(playerLevel: number): Promise<GeneratedMission | null> {
+    if (!this.aiService) return null;
+    const gameMaster = await this.personaService.getPersonaByType("game_master");
+    if (!gameMaster) return null;
+    const rules = deriveObjectiveRules(playerLevel, this.templates);
+    if (rules.size === 0) return null;
+    const menu = [...rules.values()]
+      .map((r) => {
+        const target = r.progressType === "count" ? `target: a number ${r.min}-${r.max}` : "target: true";
+        const meta = Object.entries(r.values).map(([k, v]) => `metadata.${k}: one of ${v.map((x) => JSON.stringify(x)).join(", ")}`);
+        return `- ${r.type} — ${r.description}; ${[target, ...meta].join("; ")}`;
+      })
+      .join("\n");
+    const prompt = `Design a mission for a level ${playerLevel} operative. Choose and mix 2-4 objectives from the list below — combine different kinds of work so the mission is interesting, and make the objectives tell one story.
+Use ONLY these objective types, with targets inside the given ranges. Do not name servers, files or IPs: the system binds the real targets.
 
-      // Build canonical objective type list for the prompt
-      const canonicalTypes = [...OBJECTIVE_TYPES.keys()].join(", ");
+${menu}
 
-      // Generate mission using AI
-      const prompt = `Create a unique hacking mission for a player at level ${playerLevel}.
-
-Mission should include:
-- Engaging narrative-driven title
-- Detailed backstory (2-3 sentences)
-- Mission type (hack/steal/social/explore/mixed)
-- 1-3 objectives with clear goals
-
-IMPORTANT: Objective types MUST be one of these canonical types:
-${canonicalTypes}
-
-Appropriate rewards for level ${playerLevel}.
-
-Format as JSON:
-{
-  "title": "...",
-  "description": "...",
-  "type": "hack",
-  "objectives": [
-    {"type": "hack", "description": "...", "target": 3}
-  ]
-}`;
-
-      const { enrichWithTopology } = await import("./worldTopologyContext");
-      const enrichedSystemPrompt = await enrichWithTopology(gameMaster.systemPrompt, db.client, this.logger);
-
-      // Validator: extract basic mission fields from AI response
-      const validateAIMission = (parsed: any): { title: string; description: string; type: string; objectives: any[] } | null => {
-        if (!parsed || typeof parsed !== "object") return null;
-        if (typeof parsed.title !== "string" || !parsed.title.trim()) return null;
-        if (!Array.isArray(parsed.objectives) || parsed.objectives.length === 0) return null;
-        return {
-          title: parsed.title.trim(),
-          description: typeof parsed.description === "string" ? parsed.description : "Complete the mission.",
-          type: typeof parsed.type === "string" ? parsed.type : "mixed",
-          objectives: parsed.objectives,
-        };
-      };
-
-      const missionSvc = this.missionService;
-      const gmId = gameMaster.id;
-      const pLevel = playerLevel;
-
-      const aiMission = await safeAI<{ title: string; description: string; type: string; objectives: any[] } | null>({
-        kind: "missions",
-        aiService: this.aiService,
-        prompt,
-        systemPrompt: enrichedSystemPrompt,
-        expectedFormat: '{ "title": "string (3-80 chars)", "description": "string", "difficulty": "number (1-10)", "type": "hack|steal|explore|social", "objectives": [{"type": "string", "description": "string", "target": "number"}] }',
-        validate: validateAIMission,
-        fallback: null,
-        context: "AI mission generation",
-        logger: this.logger,
-        retry: true,
-        onRetrySuccess: async (retryMission) => {
-          if (!retryMission) return;
-          const difficulty = Math.min(10, Math.max(1, Math.floor(pLevel / 5)));
-          const objectives = (retryMission.objectives || []).map((obj: any) => ({
-            id: `obj_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-            type: obj.type || "hack",
-            description: obj.description || "Complete the objective",
-            target: obj.target || 1,
-            current: typeof obj.target === "number" ? 0 : false,
-            completed: false,
-          }));
-          if (objectives.length === 0) return;
-          await missionSvc.createMission({
-            title: retryMission.title,
-            description: retryMission.description || "Complete the mission.",
-            type: retryMission.type || "mixed",
-            difficulty,
-            objectives,
-            reward: {
-              xp: Math.floor(100 + 50 * pLevel),
-              credits: Math.floor(500 + 200 * pLevel),
-              reputation: difficulty * 5,
-            },
-            issuedBy: gmId,
-            createdBy: gmId,
-          });
-        },
-      });
-
-      if (!aiMission) return null;
-
-      // Enhance with calculated values
-      const difficulty = Math.min(10, Math.max(1, Math.floor(playerLevel / 5)));
-
-      // Validate and filter AI-generated objectives
-      const rawObjectives: any[] = aiMission.objectives || [];
-      const objectives = rawObjectives
-        .map((obj: any) => {
-          let objectiveType: string = obj.type;
-
-          // If the AI-generated type is not canonical, try to map it
-          if (!OBJECTIVE_TYPES.has(objectiveType)) {
-            const mapped = this.mapToCanonicalType(objectiveType);
-            if (mapped) {
-              this.logger.warn(
-                { original: objectiveType, mapped },
-                "Mapped non-canonical AI objective type to canonical type",
-              );
-              objectiveType = mapped;
-            } else {
-              this.logger.warn(
-                { type: objectiveType },
-                "Dropping AI-generated objective with unknown type",
-              );
-              return null;
-            }
-          }
-
-          const built = {
-            id: `obj_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
-            type: objectiveType,
-            description: obj.description,
-            target: obj.target,
-            current:
-              typeof obj.target === "number"
-                ? 0
-                : typeof obj.target === "boolean"
-                  ? false
-                  : "",
-            completed: false,
-          };
-
-          // Validate the objective
-          const validation = validateObjective({
-            type: built.type,
-            target: built.target,
-            metadata: obj.metadata,
-          });
-
-          if (!validation.valid) {
-            this.logger.warn(
-              { type: built.type, errors: validation.errors },
-              "AI-generated objective validation warning",
-            );
-          }
-
-          return built;
-        })
-        .filter((obj: any): obj is NonNullable<typeof obj> => obj !== null);
-
-      // If all objectives were dropped, bail out
-      if (objectives.length === 0) {
-        this.logger.warn(
-          "All AI-generated objectives were invalid, aborting mission",
-        );
-        return null;
-      }
-
-      // Use same RewardScaling calculation pattern as templates
-      const xpReward = Math.floor(100 + 50 * playerLevel);
-      const creditsReward = Math.floor(500 + 200 * playerLevel);
-
-      return {
-        title: aiMission.title,
-        description: aiMission.description,
-        type: aiMission.type || "mixed",
-        difficulty,
-        objectives,
-        reward: {
-          xp: xpReward,
-          credits: creditsReward,
-          reputation: difficulty * 5,
-        },
-        timeLimit: difficulty * 60 * 60, // R7: SECONDS (was ms)
-        issuedBy: gameMaster.id,
-      };
+Mission type: one of ${DESIGNABLE_MISSION_TYPES.join(", ")}.
+Title under 60 chars; description 1-3 sentences: who wants this done, and why.
+Respond ONLY with JSON:
+{ "title": "...", "description": "...", "type": "...", "objectives": [ { "type": "...", "description": "...", "target": ..., "metadata": { } } ] }`;
+    const { enrichWithTopology } = await import("./worldTopologyContext");
+    const systemPrompt = await enrichWithTopology(gameMaster.systemPrompt, db.client, this.logger);
+    const design = await safeAI<{ title: string; description: string; type: string; objectives: Array<Record<string, unknown>> } | null>({
+      kind: "missions",
+      aiService: this.aiService,
+      prompt,
+      systemPrompt,
+      expectedFormat: '{ "title": "string (3-80 chars)", "description": "string (10-500 chars)", "type": "string", "objectives": [{ "type": "string", "description": "string", "target": "number or true", "metadata": {} }] }',
+      validate: (parsed: any) => {
+        const words = validateMissionOutput(parsed);
+        if (!words) return null;
+        const objectives = buildDesignedObjectives(parsed.objectives, rules);
+        if (objectives.length < DESIGNED_OBJECTIVES_MIN) return null;
+        const type = (DESIGNABLE_MISSION_TYPES as readonly string[]).includes(parsed.type) ? parsed.type : "mixed";
+        return { ...words, type, objectives };
       },
-      context: "AI mission generation",
-      logger: this.logger,
       fallback: null,
-    })()) ?? null;
-  }
-
-  /**
-   * Attempt to map a non-canonical objective type to the closest canonical type.
-   * Returns null if no reasonable mapping exists.
-   */
-  private mapToCanonicalType(aiType: string): string | null {
-    const normalized = aiType.toLowerCase().replace(/[\s-]/g, "_");
-
-    // Direct match after normalization
-    if (OBJECTIVE_TYPES.has(normalized)) return normalized;
-
-    // Common AI-generated type → canonical type mappings
-    const mappings: Record<string, string> = {
-      infiltrate: "hack",
-      breach: "hack",
-      crack: "hack",
-      intrude: "hack",
-      penetrate: "hack",
-      access: "gain_access",
-      gain_access_to: "gain_access",
-      download: "steal_count",
-      extract: "steal_count",
-      exfiltrate: "steal_count",
-      steal_data: "steal_count",
-      steal_files: "steal_count",
-      upload: "upload_file",
-      delete: "delete_file",
-      remove: "delete_file",
-      erase: "delete_file",
-      send_message: "message",
-      communicate: "message",
-      contact: "contact_player",
-      reach_out: "contact_player",
-      post: "forum_post",
-      reply: "forum_reply",
-      discover: "explore",
-      find: "explore",
-      scan: "explore",
-      map: "explore",
-      connect: "connect_server",
-      level_up: "skill_level",
-      train: "gain_xp",
-      earn: "earn_credits",
-      collect_credits: "earn_credits",
-      spend: "spend_credits",
-      join: "join_faction",
+      context: "AI mission design",
+      logger: this.logger,
+    });
+    if (!design) return null;
+    // Rewards and time scale like the authored pool's; the model sets neither.
+    const difficulty = Math.min(10, Math.max(1, Math.floor(playerLevel / 5)));
+    return {
+      title: design.title,
+      description: design.description,
+      type: design.type,
+      difficulty,
+      objectives: design.objectives,
+      reward: {
+        xp: Math.floor(100 + 50 * playerLevel),
+        credits: Math.floor(500 + 200 * playerLevel),
+        reputation: difficulty * 5,
+      },
+      timeLimit: difficulty * 60 * 60, // R7: SECONDS
+      issuedBy: gameMaster.id,
     };
-
-    if (mappings[normalized]) return mappings[normalized];
-
-    // Prefix matching: e.g. "hack_something" → "hack"
-    for (const [key] of OBJECTIVE_TYPES) {
-      if (normalized.startsWith(key)) return key;
-    }
-
-    return null;
   }
 
   /**
@@ -724,6 +527,11 @@ Format as JSON:
   private async createMission(
     mission: GeneratedMission,
     createdBy: string,
+    /**
+     * GEN3: a designed mission is saved only if provisioning bound every
+     * objective that needs a server or file — otherwise it could not be won.
+     */
+    opts: { requireProvisioned?: boolean } = {},
   ): Promise<string | null> {
     return (await safeExecute({
       fn: async () => {
@@ -774,6 +582,23 @@ Format as JSON:
           logger: this.logger,
           silent: true,
         })();
+      }
+
+      if (opts.requireProvisioned) {
+        const { PROVISIONED_OBJECTIVE_TYPES } = await import("./serverContentService");
+        const patched = new Set(((provisioned as MissionProvisionResult | null)?.objectives ?? []).map((p) => p.index));
+        const unbound = mission.objectives
+          .map((o: { type: string }, i: number) => ({ type: o.type, i }))
+          .filter((o: { type: string; i: number }) => PROVISIONED_OBJECTIVE_TYPES.has(o.type) && !patched.has(o.i));
+        if (unbound.length > 0) {
+          this.logger.warn({ missionTitle: mission.title, unbound: unbound.map((o: { type: string }) => o.type) },
+            "Designed mission not saved: provisioning could not bind its objectives");
+          if (provisioned && this.serverContent) {
+            await this.serverContent.discardProvision(provisioned, createdBy).catch((err: unknown) =>
+              this.logger.error({ err, missionTitle: mission.title }, "Could not discard a rejected mission's infrastructure"));
+          }
+          return null;
+        }
       }
 
       const missionData: any = {

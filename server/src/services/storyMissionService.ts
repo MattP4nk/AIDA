@@ -129,13 +129,6 @@ export class StoryMissionService {
           difficulty,
         );
 
-        if (!arcPlan) {
-          return {
-            success: false,
-            error: "AI failed to generate story arc. Try again.",
-          };
-        }
-
         // Create the story arc
         const arc = await db.client.storyArc.create({
           data: {
@@ -261,27 +254,15 @@ export class StoryMissionService {
       }
 
       if (nextStep === "adapt") {
-        // AI generates an adapted follow-up step
+        // The leader orders a contingency step: AI-written, or (GEN3) a
+        // template one when the AI cannot. An AI failure no longer fails the arc.
         const adaptedStep = await this.generateAdaptedStep(
           arc,
           mission.storyStep,
           context,
         );
-        if (adaptedStep) {
-          steps.push(adaptedStep);
-          nextStep = steps.length - 1;
-        } else {
-          // Fallback: fail the arc
-          await db.client.storyArc.update({
-            where: { id: arc.id },
-            data: {
-              status: "failed",
-              steps: steps as any,
-              narrativeContext: context as any,
-            },
-          });
-          return;
-        }
+        steps.push(adaptedStep);
+        nextStep = steps.length - 1;
       }
 
       // Advance to next step
@@ -535,7 +516,7 @@ export class StoryMissionService {
     title: string;
     description: string;
     steps: StoryStep[];
-  } | null> {
+  }> {
     const numSteps = Math.min(7, Math.max(3, difficulty));
 
     const prompt = `You are ${persona.name}, leader of ${faction.name}.
@@ -614,7 +595,11 @@ For failureBranch: use a step number to skip ahead, "adapt" to create an alterna
       logger: this.logger,
     });
 
-    if (!validated) return null;
+    // GEN3: the AI is never the only source. A story used to be unavailable
+    // ("AI failed to generate story arc. Try again.") whenever the model was
+    // down or the story budget spent; the leader now plans it from templates.
+    const { MISSION_TEMPLATES } = await import("./missionTemplatePool");
+    if (!validated) return staticArcPlan(persona, faction, playerLevel, difficulty, MISSION_TEMPLATES);
 
     // Map validated steps to StoryStep format
     const steps: StoryStep[] = validated.steps.map((s, i: number) => {
@@ -629,7 +614,11 @@ For failureBranch: use a step number to skip ahead, "adapt" to create an alterna
 
       return {
         stepNumber: i,
-        templateId: s.templateId || "data_heist",
+        // An id the pool does not have built a step with NO objectives — a
+        // mission that can never complete (requiredObjectivesComplete([]) is
+        // false), stalling the arc. Only known templates.
+        // Unknown, or above the player's level: the nearest one they have reached.
+        templateId: templateForLevel(s.templateId ? [s.templateId] : [], playerLevel, MISSION_TEMPLATES),
         title: s.title,
         narrativeBrief: s.description.substring(0, 300),
         status: "pending" as const,
@@ -723,11 +712,16 @@ Write a mission briefing for this step. Respond with JSON:
     arc: { issuedBy: string; difficulty: number },
     failedStepNumber: number,
     context: StoryNarrativeContext,
-  ): Promise<StoryStep | null> {
+  ): Promise<StoryStep> {
     const persona = await db.client.aIPersona.findUnique({
       where: { id: arc.issuedBy },
     });
-    if (!persona) return null;
+    const nextNum = context.completedSteps.length + 1;
+    const { MISSION_TEMPLATES } = await import("./missionTemplatePool");
+    // GEN3: a failed step used to FAIL THE WHOLE ARC whenever the AI could not
+    // write the contingency (down, invalid output, budget spent). The leader
+    // now falls back to a template contingency instead.
+    if (!persona) return staticAdaptedStep(nextNum, arc.difficulty, context, MISSION_TEMPLATES);
 
     const prompt = `You are ${context.leaderName} of ${context.factionName}.
 
@@ -747,7 +741,7 @@ Create an adapted follow-up step that accounts for the failure. Respond with JSO
     const validateAdaptedStep = (parsed: any): { templateId: string; title: string; narrativeBrief: string } | null => {
       if (!parsed || typeof parsed !== "object") return null;
       return {
-        templateId: typeof parsed.templateId === "string" ? parsed.templateId : "ghost_protocol",
+        templateId: templateForLevel(typeof parsed.templateId === "string" ? [parsed.templateId] : [], context.playerLevel, MISSION_TEMPLATES),
         title: (typeof parsed.title === "string" ? parsed.title.trim() : "Contingency Plan").substring(0, 80),
         narrativeBrief: (typeof parsed.narrativeBrief === "string" ? parsed.narrativeBrief.trim() : "Plans have changed. Adapt.").substring(0, 300),
       };
@@ -765,9 +759,7 @@ Create an adapted follow-up step that accounts for the failure. Respond with JSO
       logger: this.logger,
     });
 
-    if (!validated) return null;
-
-    const nextNum = context.completedSteps.length + 1;
+    if (!validated) return staticAdaptedStep(nextNum, arc.difficulty, context, MISSION_TEMPLATES);
 
     return {
       stepNumber: nextNum,
@@ -854,3 +846,85 @@ Create an adapted follow-up step that accounts for the failure. Respond with JSO
 }
 
 export default StoryMissionService;
+
+// ═══════════════════════════════════════════════════════════════════
+// GEN3: static story content — the AI enriches, it is never the only source
+// ═══════════════════════════════════════════════════════════════════
+
+type TemplatePool = ReadonlyMap<string, { minLevel?: number }>;
+
+/**
+ * The best-fitting template among `ids` for this level: the most advanced one
+ * the player has reached. If they have reached none of them, the most advanced
+ * one they have reached in the whole pool — a story step is never above the
+ * player's level (arcs have no level gate of their own, and offers do). Only a
+ * pool with nothing at their level gives its easiest template.
+ */
+export function templateForLevel(ids: readonly string[], playerLevel: number, pool: TemplatePool): string {
+  const level = (id: string) => pool.get(id)?.minLevel ?? 1;
+  const best = (cands: readonly string[]) => {
+    const known = cands.filter((id) => pool.has(id));
+    const reached = known.filter((id) => level(id) <= playerLevel);
+    return reached.sort((a, b) => level(a) - level(b)).at(-1);
+  };
+  return best(ids) ?? best([...pool.keys()]) ?? [...pool.keys()].sort((a, b) => level(a) - level(b))[0] ?? "first_blood";
+}
+
+const STATIC_OPERATION_NAMES = ["Glass Harbor", "Low Tide", "Paper Lantern", "Cold Relay", "Silent Ledger", "Grey Meridian"];
+
+/** A story arc planned without the AI: recon, entry, the take, and an endgame at difficulty 5+. */
+export function staticArcPlan(
+  persona: { name: string },
+  faction: { name: string },
+  playerLevel: number,
+  difficulty: number,
+  pool: TemplatePool,
+): { title: string; description: string; steps: StoryStep[] } {
+  const stages: Array<{ ids: string[]; title: string; brief: string }> = [
+    { ids: ["network_probe", "intel_gathering", "follow_the_trail"], title: "Eyes Inside",
+      brief: `${persona.name} needs to know what ${faction.name} is up against before anyone moves. Map the target.` },
+    { ids: ["first_blood", "silent_entry", "clean_sweep", "persistent_access"], title: "Quiet Entry",
+      brief: "The map is drawn. Get inside without lighting up their monitors." },
+    { ids: ["data_heist", "dead_drop", "deep_extraction"], title: "The Take",
+      brief: `You are in. Take what ${persona.name} sent you for and get out clean.` },
+  ];
+  if (difficulty >= 5) {
+    stages.push({ ids: ["chain_reaction", "ghost_protocol", "network_siege"], title: "Endgame",
+      brief: "One last push. Finish it before they understand what happened." });
+  }
+  const steps: StoryStep[] = stages.map((stage, i) => ({
+    stepNumber: i,
+    templateId: templateForLevel(stage.ids, playerLevel, pool),
+    title: stage.title,
+    narrativeBrief: stage.brief,
+    status: "pending" as const,
+    successBranch: i === stages.length - 1 ? ("complete" as const) : i + 1,
+    // As for AI arcs: only the final step can end the arc on a failure.
+    failureBranch: i === stages.length - 1 ? ("fail" as const) : ("adapt" as const),
+  }));
+  const name = STATIC_OPERATION_NAMES[Math.floor(Math.random() * STATIC_OPERATION_NAMES.length)]!;
+  return {
+    title: `Operation ${name}`,
+    description: `${persona.name} has a job for a trusted operative: a quiet operation against a target that matters to ${faction.name}.`,
+    steps,
+  };
+}
+
+/** The contingency step a leader orders after a failure, without the AI. */
+export function staticAdaptedStep(
+  stepNumber: number,
+  difficulty: number,
+  context: { leaderName: string; playerLevel: number },
+  pool: TemplatePool,
+): StoryStep {
+  const wanted = difficulty <= 3 ? "silent_entry" : difficulty <= 6 ? "dead_drop" : "ghost_protocol";
+  return {
+    stepNumber,
+    templateId: templateForLevel([wanted], context.playerLevel, pool),
+    title: "Contingency Plan",
+    narrativeBrief: `${context.leaderName}: "That op was blown. We go in another way — quieter, and from a different side."`,
+    status: "pending" as const,
+    successBranch: "complete" as const,
+    failureBranch: "fail" as const,
+  };
+}

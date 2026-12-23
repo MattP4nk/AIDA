@@ -69,6 +69,7 @@ import {
   buildMissionFilesPrompt,
 } from "./serverContentPrompts";
 import { permanentServerWhere } from "../utils/permanentServers";
+import { encodedTransmission } from "../utils/decodeTransmission";
 
 /**
  * Encryption of a mission target for a difficulty (1-10): the 0-5 band the
@@ -117,6 +118,15 @@ export interface MissionProvisionResult {
 // Service
 // ---------------------------------------------------------------------------
 
+/** A file planted for a mission, and (decode targets) what decodes it. */
+export interface PlantedMissionFile {
+  path: string;
+  nodeId: string;
+  purpose: string;
+  decode?: { encoding: string; plaintextHash: string };
+}
+
+
 /**
  * Objective types for which `provisionMissionInfrastructure` creates a target
  * server / plants files / patches metadata.
@@ -143,6 +153,11 @@ export const PROVISIONED_OBJECTIVE_TYPES: ReadonlySet<string> = new Set([
   // bind metadata.fileId
   "steal",
   "delete_file",
+  // GEN3 (2026-12-23): its templates bound fileId to the literal
+  // "{targetFileId}" — nothing substituted it, so no download ever matched.
+  "download_file",
+  // GEN3: binds the planted transmission's encoding and plaintext hash.
+  "decode_content",
   // previously MISSING from the gate despite having switch arms
   "infiltrate_network",
   "trace_connection",
@@ -798,7 +813,8 @@ export class ServerContentService {
             break;
 
           case "steal":
-          case "delete_file": {
+          case "delete_file":
+          case "download_file": {
             // Point to the first "objective_target" file we planted
             const targetFile = plantedFiles.find(
               (f) => f.purpose === "objective_target",
@@ -824,6 +840,22 @@ export class ServerContentService {
           case "discover_server_type":
             patch.serverType = targetServer.type;
             break;
+
+          case "decode_content": {
+            // GEN3: decode THIS transmission. The template bound encoding to
+            // the literal "{encoding}", and the hook credited any decode at
+            // all; now the method and the plaintext (by hash) must match.
+            const transmission = plantedFiles.find((f) => f.purpose === "decode_target");
+            if (transmission?.decode) {
+              patch.encoding = transmission.decode.encoding;
+              patch.decodedHash = transmission.decode.plaintextHash;
+              patch.fileId = transmission.nodeId;
+              patch.filePath = transmission.path;
+              patch.serverId = targetServer.id;
+              patch.serverIp = targetServer.ipAddress;
+            }
+            break;
+          }
 
           case "infiltrate_network":
             patch.networkId = targetServer.networkId || null;
@@ -1613,15 +1645,15 @@ export class ServerContentService {
       objectives: Array<{ type: string }>;
     },
     userId: string,
-  ): Promise<Array<{ path: string; nodeId: string; purpose: string }>> {
-    const planted: Array<{ path: string; nodeId: string; purpose: string }> =
-      [];
+  ): Promise<PlantedMissionFile[]> {
+    const planted: PlantedMissionFile[] = [];
 
     // Determine which objective types need files
     const fileObjectiveTypes = new Set([
       "steal",
       "steal_count",
       "delete_file",
+      "download_file",
       "upload_file",
     ]);
     const hasFileObjectives = mission.objectives.some((o) =>
@@ -1686,6 +1718,28 @@ export class ServerContentService {
           { err, path: file.path },
           "Failed to plant mission file",
         );
+      }
+    }
+
+    // GEN3: a decode objective decodes something that exists — an intercepted
+    // transmission planted for this player.
+    if (mission.objectives.some((o) => o.type === "decode_content")) {
+      const t = encodedTransmission();
+      try {
+        let path = "/data/intercepted_transmission.txt";
+        const opts = { createdBy, encrypt: false, generatedForUserId: userId };
+        let result = await fileService.createFileSystem(serverId, path, t.content, opts);
+        for (let attempt = 0; !result.created && result.reason === "exists" && attempt < 3; attempt++) {
+          path = uniquePath("/data/intercepted_transmission.txt");
+          result = await fileService.createFileSystem(serverId, path, t.content, opts);
+        }
+        if (result.created) {
+          planted.push({ path, nodeId: result.id, purpose: "decode_target", decode: { encoding: t.encoding, plaintextHash: t.plaintextHash } });
+        } else {
+          this.logger.warn({ reason: result.reason }, "Mission transmission not planted");
+        }
+      } catch (err) {
+        this.logger.warn({ err }, "Failed to plant mission transmission");
       }
     }
 

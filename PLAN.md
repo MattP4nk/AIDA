@@ -4992,8 +4992,61 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
             collision suffix" red then restored. A control turning the move into a delete was
             blocked as destructive and dropped: "NOTHING is deleted" is held by its positive check.
           - **Open for the maintainer:** the cadence (12 h) and the in-place cap (30) are defaults.
-          - **Still open in GEN3:** content-hash reuse for repeated prompts, static pools first
-            (with SEED1), and mission infrastructure generated per player (`generatedForUserId`).
+          - **Still open in GEN3:** ~~content-hash reuse~~ (closed, see GEN3c), static pools
+            first (with SEED1), and mission infrastructure generated per player
+            (`generatedForUserId`).
+        - **GEN3c — the AI is never the only source; it designs missions inside the system.
+          DONE 2026-12-23** (uncommitted). Maintainer direction: one AI mission per batch, a
+          template when it cannot (a player never gets fewer offers), and "Ai should also choose
+          and mix the objectives (always between the parameters of our system)"; "If something
+          is not working we should fix it and not just take it out".
+          - **The AI mission path never ran.** `floor(count * 0.1)` AI missions = 0 for both
+            callers (5 and 3). Behind it: a template fallback in a catch nothing reached,
+            objective validation that only warned, and a retry that saved a mission with no
+            player. Replaced: `designWithAI` (Game Master, kind `missions`, no retry) for the
+            first `AI_DESIGNED_MISSIONS_PER_BATCH` (1) slots. The parameters are DERIVED, not
+            listed by hand — `services/missionDesign.ts` `deriveObjectiveRules(level, templates)`:
+            the types the pool uses at that level, each count type's [min,max] in the pool, the
+            metadata values the pool gives (placeholders excluded). `buildDesignedObjectives`
+            clamps counts, makes booleans true, keeps only allowed metadata, maps synonyms
+            (`normalizeObjectiveType`, the old `mapToCanonicalType`), one per type, at most 5.
+            Rewards/time are the system's (xp 100+50L, credits 500+200L, difficulty L/5, hours =
+            difficulty). `createMission(..., {requireProvisioned})`: a designed mission whose
+            provisioned-type objectives were not all bound is not saved and its provisioning is
+            discarded; the slot becomes a template.
+          - **Unwinnable template objectives, fixed at the root.** 7 template metadata values
+            were literal placeholders nothing substituted (`{targetServerId}` ×3,
+            `{targetFileId}` ×3, `{encoding}`). hack_target/steal/trace_connection were overwritten
+            by provisioning; **download_file** was not provisioned (never matched) — now in
+            `PROVISIONED_OBJECTIVE_TYPES`, bound to the planted `objective_target` file like steal,
+            and in `fileObjectiveTypes`. **decode_content** compared `encoding === "{encoding}"`
+            and, unbound, credited ANY decode of anything — now provisioning plants an intercepted
+            transmission (`utils/decodeTransmission.ts`: base64/hex/rot13/reverse, the keyless
+            methods of `decode`) and binds `encoding` + `decodedHash` (sha256 of the plaintext);
+            `onDecodeSuccess` checks both. Unbound (nothing planted) still accepts any decode.
+          - **faction_reputation / faction_mission could never be credited** — strict
+            `metadata.factionId === factionId`, and none of the 8 pool objectives binds a faction.
+            Now `matchesEntity` (bound: that faction; unbound: any).
+          - **Story arcs.** Arc start was AI-only ("AI failed to generate story arc. Try again.")
+            → `staticArcPlan`; an adapt failure permanently failed the arc → `staticAdaptedStep`;
+            an unknown templateId made a zero-objective mission → validated. Arcs have NO level
+            gate, so a level-1 player could get ghost_protocol (L30): `templateForLevel` now
+            picks the most advanced template the player has reached among the wanted ids, else in
+            the whole pool — for the static arc, the contingency step AND the AI's choices.
+          - **World-event forum posts** (server contest, war declared ×2, war won, war lost) had
+            `fallback: null` + `retry: true`: nothing posted when the AI failed. Static posts in
+            `aiFallbacks.ts` (fallbackContestPost / fallbackWarDeclarationPost /
+            fallbackWarEndPost); the retry was dropped, because it would post a SECOND time.
+            Dungeon lore was already covered (`plantFallbackContent`); its retry only adds files.
+          - **Content-hash reuse: closed, not built.** The 300 s response cache already serves
+            exact repeats; every generation prompt carries per-server context (topology, the
+            server's own files since GEN3b), so identical prompts don't recur; and reuse would
+            work against the living world the maintainer asked for.
+          - Pinned: `verify-gen3c-never-only-source` (60). 11 negative controls red, all restored
+            (`cmp`): decode text unbound, faction strict match, download_file unbound, decode not
+            provisioned, no strict provisioning, no clamp, designed slot not refilled, story
+            level-unaware, event-post retry back, design unbudgeted, placeholder back.
+            `verify-mission-generation-coalesce` stubs `designWithAI` (it measures batch shape).
       - **Verify:** a restart does not re-enrich; N players connecting to one server cause one
         generation; an exhausted budget degrades to static content.
 - [ ] **SEED — the seed, for generation and interaction (raised 2026-12-22).** The seed

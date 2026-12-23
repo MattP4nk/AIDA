@@ -7,6 +7,7 @@ import MissionService from "./missionService";
 import type { Logger } from "pino";
 import type { FactionKnowledgeService } from "./factionKnowledgeService";
 import { safeExecute } from "../utils/safeExecute";
+import { decodedTextHash } from "../utils/decodeTransmission";
 
 /**
  * Does this objective refer to the entity that just changed?
@@ -849,9 +850,13 @@ export class MissionIntegrationService {
                 shouldUpdate = true;
               }
             } else if (objType === "faction_reputation") {
+              // GEN3: matchesEntity — bound to a faction, that faction; unbound,
+              // any. A strict `metadata.factionId === factionId` made every
+              // template objective of these two types (8 in the pool, none of
+              // which binds a faction) impossible to credit.
               if (
                 eventType === "reputation_gain" &&
-                (objective as any).metadata?.factionId === factionId
+                matchesEntity(objective as any, factionId ?? undefined, "factionId")
               ) {
                 delta = (metadata?.amount || 0);
                 shouldUpdate = true;
@@ -859,7 +864,7 @@ export class MissionIntegrationService {
             } else if (objType === "faction_mission") {
               if (
                 eventType === "mission_complete" &&
-                (objective as any).metadata?.factionId === factionId
+                matchesEntity(objective as any, factionId ?? undefined, "factionId")
               ) {
                 delta = 1;
                 shouldUpdate = true;
@@ -974,7 +979,7 @@ export class MissionIntegrationService {
   public async onDecodeSuccess(
     userId: string,
     encoding: string,
-    _decodedText: string,
+    decodedText: string,
   ): Promise<void> {
     await safeExecute({
       fn: async () => {
@@ -987,7 +992,12 @@ export class MissionIntegrationService {
           for (const objective of mission.objectives) {
             if ((objective.type as string) !== "decode_content") continue;
             const meta = (objective as any).metadata;
-            if (!meta?.encoding || meta.encoding === encoding) {
+            // GEN3: a provisioned decode objective binds the planted
+            // transmission — its method AND its plaintext (by hash). Unbound
+            // objectives (none planted) accept any decode, as before.
+            const methodOk = !meta?.encoding || meta.encoding === encoding;
+            const textOk = !meta?.decodedHash || meta.decodedHash === decodedTextHash(decodedText);
+            if (methodOk && textOk) {
               await this.missionService.updateObjective(userId, mission.missionId, objective.id, true);
             }
           }

@@ -43,6 +43,11 @@ async function main() {
   setupContainer(new SocketIOServer() as any, prisma as any, (loggerMod.default ?? loggerMod) as any);
   const gen = getService<any>(TOKENS.MISSION_GENERATOR_SERVICE);
   gen.stopMidnightScheduler?.();
+  // GEN3: a batch's first slot asks the Game Master to design a mission —
+  // a live model call. This harness measures the batch's SHAPE (its doc says
+  // so), so the design step declines here; it has its own harness
+  // (verify-gen3c-never-only-source).
+  gen.designWithAI = async () => null;
 
   const calls: string[] = [];
   let onCall: ((userId: string) => Promise<void>) | null = null;

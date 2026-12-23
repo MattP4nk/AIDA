@@ -5,7 +5,7 @@
  "data|LORE_SYSTEM_PROMPT": "e524e083c6dc331d",
  "data|AMBIENT_SYSTEM_PROMPT": "763da3b86fd0ab61",
  "data|MISSION_FILES_SYSTEM_PROMPT": "b749b3ea7564bd4a",
- "data|PROVISIONED_OBJECTIVE_TYPES": "0b0abb97e9f3d8bc",
+ "data|PROVISIONED_OBJECTIVE_TYPES": "006721f71baef0fb",
  "getEmployeeRoster|garrison": "85a86cd734130af6",
  "generateFactionSecrets|garrison": "45310ea15e41f113",
  "generateEncodedFiles|garrison": "e9981dec14501b85",
