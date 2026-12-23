@@ -9,6 +9,7 @@
  * that span servers and forums.
  */
 
+import { withAiPriority } from "../utils/aiPriority";
 import "reflect-metadata";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
@@ -64,7 +65,8 @@ export class ReferenceValidationService {
       });
       if (!exists) {
         try {
-          const draft = await this.generateServerDraft(ip, content, source, sourceId);
+          // GEN2: a name for a server draft — nobody is waiting on it.
+          const draft = await withAiPriority("background", () => this.generateServerDraft(ip, content, source, sourceId));
           if (draft) drafts.push(draft);
         } catch (err) {
           this.logger.warn({ err, ip }, "Failed to generate server draft for missing IP");

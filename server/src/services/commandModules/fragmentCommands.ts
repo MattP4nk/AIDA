@@ -1,3 +1,4 @@
+import { withAiPriority } from "../../utils/aiPriority";
 import { Command, CommandResult } from "../../../../shared/types";
 import { CommandModule, CommandContext } from "./interface";
 import { successResult, errorResult, lockedPathRefusal } from "./helpers";
@@ -789,9 +790,12 @@ export class FragmentCommandsModule implements CommandModule {
         "Keep responses under 200 words. Be mysterious, melancholic, and occasionally glitch mid-sentence.";
 
       const { sanitizeForPrompt } = await import("../../utils/aiPromptSanitizer");
-      const result = await aiService.generateResponse(
-        `A player says to you through a Key fragment:\n${sanitizeForPrompt(message)}`,
-        systemPrompt,
+      // GEN2: the player is at the prompt waiting for AIDA's answer.
+      const result = await withAiPriority("interactive", () =>
+        aiService.generateResponse(
+          `A player says to you through a Key fragment:\n${sanitizeForPrompt(message)}`,
+          systemPrompt,
+        ),
       );
 
       if (result.success) {

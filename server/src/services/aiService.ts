@@ -4,6 +4,7 @@ import type { CacheService } from "./cacheService";
 import { LOGGER, CACHE_SERVICE } from "../di/tokens";
 import crypto from "crypto";
 import { safeExecute } from "../utils/safeExecute";
+import { AI_PRIORITY_RANK, currentAiPriority, withAiPriority } from "../utils/aiPriority";
 import {
   MODERATION_REVIEW_PROBABILITY,
   MODERATION_TRIAGE_AUDIT_RATE,
@@ -651,9 +652,13 @@ export class AIService {
     // Acquiring is inside the try: a full queue or a slot timeout is a failed
     // request like any other, reported as success=false. It used to throw out
     // of generateResponse, past every caller that checks `success`.
+    // GEN2: generation is served by priority class (utils/aiPriority.ts) —
+    // a player waiting outranks the ambient world, which outranks pre-warm
+    // and retries. Moderation has one class: every verdict gates a delivery.
+    const rank = lane === "generation" ? AI_PRIORITY_RANK[currentAiPriority()] : 0;
     let acquired = false;
     try {
-      await pool.acquire();
+      await pool.acquire(rank);
       acquired = true;
       const result = await this.retryOperation(async (attemptTimeoutMs) => {
         const messages: OllamaChatMessage[] = [];
@@ -845,7 +850,8 @@ export class AIService {
       }
       return;
     }
-    await this.processGenerationRetries();
+    // GEN2: a retry already served its caller a fallback; nobody is waiting.
+    await withAiPriority("background", () => this.processGenerationRetries());
   }
 
   private async processGenerationRetries(): Promise<void> {
@@ -1388,6 +1394,17 @@ export class AIService {
       queueDepth: this.lanes.generation.queueDepth,
       activeRequests: this.lanes.generation.active,
       // MOD2: the moderation lane on its own.
+      // GEN2: who is waiting for generation, by class, and how many waiters
+      // were pushed out to make room for more urgent work.
+      generationLane: {
+        queuedByPriority: Object.fromEntries(
+          (Object.keys(AI_PRIORITY_RANK) as Array<keyof typeof AI_PRIORITY_RANK>).map((p) => [
+            p,
+            this.lanes.generation.queuedByRank()[AI_PRIORITY_RANK[p]] ?? 0,
+          ]),
+        ),
+        yielded: this.lanes.generation.yielded,
+      },
       moderationLane: {
         model: this.laneModel.moderation,
         slots: this.lanes.moderation.max,

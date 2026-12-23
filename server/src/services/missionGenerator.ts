@@ -1,6 +1,7 @@
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
 import { safeExecute, safeAI } from "../utils/safeExecute";
+import { withAiPriority } from "../utils/aiPriority";
 import {
   LOGGER,
   MISSION_SERVICE,
@@ -850,6 +851,13 @@ Format as JSON:
    * Generate daily missions for all active players
    */
   public async generateDailyMissions(): Promise<void> {
+    // GEN2: a nightly batch for everyone; nobody is waiting on it. A player
+    // who runs `missions` during it joins their batch (inFlight) at this
+    // class — accepted: the batch is already under way.
+    await withAiPriority("background", () => this.generateDailyMissionsNow());
+  }
+
+  private async generateDailyMissionsNow(): Promise<void> {
     await safeExecute({
       fn: async () => {
         // Get all active players (logged in within last 7 days)

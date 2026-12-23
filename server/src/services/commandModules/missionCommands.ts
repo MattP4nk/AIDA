@@ -2,6 +2,7 @@ import { Command, CommandResult } from "../../../../shared/types";
 import { CommandModule, CommandContext } from "./interface";
 import { successResult, errorResult } from "./helpers";
 import logger from "../../logger";
+import { withAiPriority } from "../../utils/aiPriority";
 import {
   boxTop,
   boxBottom,
@@ -226,8 +227,8 @@ export class MissionCommandsModule implements CommandModule {
     let draftingOffers = false;
     if (openOffers === 0 && missionGenerator) {
       draftingOffers = true;
-      void missionGenerator
-        .generateMissionsForPlayer(context.userId, 5)
+      // GEN2: the player is waiting for these — ahead of the ambient world.
+      void withAiPriority("interactive", () => missionGenerator.generateMissionsForPlayer(context.userId, 5))
         .then((generated: unknown[]) => {
           logger.info(
             { userId: context.userId, count: generated?.length ?? 0 },

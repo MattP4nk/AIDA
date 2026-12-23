@@ -19,6 +19,7 @@ import type { GameIO } from "../sockets/types";
 import { PRISMA_CLIENT, LOGGER, SOCKET_IO } from "../di/tokens";
 import type { ServerContentService } from "./serverContentService";
 import { hasSeededContent, SEEDED_CONTENT_FILES } from "./serverContentService";
+import { withAiPriority } from "../utils/aiPriority";
 
 // ═══════════════════════════════════════════════════════════════════
 // Types
@@ -307,7 +308,17 @@ export class ContentQueueService {
   async ensureReady(serverId: string, userId: string): Promise<boolean> {
     // Fast path
     const ready = await this.checkReady(serverId);
-    if (ready) return true;
+    if (ready) {
+      // GEN3b: a revisit is what keeps a server's content moving. Ask for a
+      // refresh WITHOUT waiting on it: enqueue creates no job unless this
+      // server's AI content is older than CONTENT_REFRESH_HOURS, and a LOW
+      // job runs at background priority. Only first visits and scans used to
+      // enqueue anything, so a server's regulars would never see it change.
+      this.enqueue(serverId, ContentJobPriority.LOW, {}, undefined).catch((err) =>
+        this.logger.warn({ err, serverId }, "Content queue: refresh check failed"),
+      );
+      return true;
+    }
 
     const jobId = await this.enqueue(serverId, ContentJobPriority.URGENT, {}, userId);
     if (jobId === null) return true; // finished since the fast path looked
@@ -428,10 +439,18 @@ export class ContentQueueService {
         throw new Error("ServerContentService not available");
       }
 
-      await this.serverContentService.provisionServerContent(nextJob.serverId, {
-        ...(nextJob.options.force !== undefined ? { force: nextJob.options.force } : {}),
-        ...(nextJob.options.skipAI !== undefined ? { skipAI: nextJob.options.skipAI } : {}),
-      });
+      // GEN2: a player connecting (URGENT) gets interactive AI; pre-warm
+      // from scans, new servers and the boot batch is background. Tier 2
+      // runs fire-and-forget inside this call and inherits the class. Set
+      // explicitly: a tick started from ensureReady would otherwise inherit
+      // its CALLER's class whatever job it picked.
+      const service = this.serverContentService;
+      await withAiPriority(nextJob.priority <= ContentJobPriority.URGENT ? "interactive" : "background", () =>
+        service.provisionServerContent(nextJob.serverId, {
+          ...(nextJob.options.force !== undefined ? { force: nextJob.options.force } : {}),
+          ...(nextJob.options.skipAI !== undefined ? { skipAI: nextJob.options.skipAI } : {}),
+        }),
+      );
 
       // Success
       nextJob.status = "completed";

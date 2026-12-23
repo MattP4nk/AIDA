@@ -4875,6 +4875,26 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
         endpoint; over budget → static/template content, never an error.
       - **GEN2 — priority classes on the generation lane:** a player waiting (connect, mission
         accept) > ambient world (forums, personas) > pre-warm (scan). Ambient yields first.
+        - **DONE 2026-12-23.** `utils/aiPriority.ts`: `interactive` > `ambient` (default) >
+          `background`, carried by AsyncLocalStorage (`withAiPriority` at entry points; it follows
+          awaits, fire-and-forget and timers; inner overrides outer). `SlotPool.acquire(rank)`
+          orders waiters by rank, FIFO within one; a full queue rejects its newest worst-ranked
+          waiter ("yielded to higher-priority work", counted) for a more urgent newcomer, never for
+          an equal or lower one. Only the generation lane is ranked.
+          - interactive: `missions` drafting a player's offers (and their target files),
+            `key.contact`, an NPC's reply to a player's mail, content jobs for a connecting player
+            (URGENT).
+          - background: generation retries, NORMAL/LOW content jobs (scan pre-warm, new servers,
+            boot batch), daily missions, AI-drafted server names, GEN3b refreshes.
+          - ambient: everything else (personas, forums, story, NPC reactions, dungeons, persona
+            mail, the DarkNet recruitment mail).
+          - A content job's class comes from the JOB, set explicitly: a tick started by
+            `ensureReady` would otherwise inherit its caller's class whatever job it picked.
+          - `/health` → `ai.generationLane { queuedByPriority, yielded }`.
+          - Known edge: a player's `missions` during their own nightly batch joins it (inFlight) at
+            background class.
+          - Verified: `verify-gen2-ai-priority` 25/0 (three runs). 8 negative controls red then
+            restored.
       - **GEN3 — generate once, reuse:** persisted enrichment flag; content-hash reuse for
         repeated prompts; seeded/static pools first, AI as enrichment, never the only source.
         - **GEN3a — persisted provisioning, one job per server. DONE 2026-12-23.**
@@ -4901,6 +4921,37 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
           - Verified: `verify-gen3-enrich-once` 26/0 (G-1..G-6; three runs). 9 negative controls,
             each red on its own check then restored (`cmp`). `verify-mission-targets` 30/0,
             `verify-tutorial-altpath` 12/12.
+        - **GEN3b — living content: periodic refresh, with the server's files as context. DONE
+          2026-12-23.** Maintainer direction (2026-12-23): "new content have to get generated
+          periodically even on servers where content was created previously", and "the content
+          generation need to have the context of the files that already exist on the server". So
+          GEN3a's "once, ever" became "once per CONTENT_REFRESH_HOURS, for the world":
+          - `wantsEnrichment(server, now)`: never enriched, or `aiEnrichedAt` at least
+            `CONTENT_REFRESH_HOURS` (12) ago; and no attempt in this process within
+            `CONTENT_ENRICHMENT_RETRY_MINUTES` (60). The in-memory Set became `enrichmentAttempts`
+            (a time per server).
+          - **Visit-driven.** `ensureReady`'s fast path (a revisit) fires a non-blocking LOW enqueue;
+            `enqueue` makes no job unless the server is stale. Before, only first visits and scans
+            enqueued anything, so a server's regulars would never have seen it change. A server
+            nobody visits costs nothing.
+          - **A refresh runs at background priority** (GEN2): nobody is waiting on it.
+          - **Context:** Tier 2 prompts (lore and ambient) get `existingFilesBlock`: the newest
+            `CONTENT_CONTEXT_MAX_FILES` (40) files, path + `CONTENT_CONTEXT_EXCERPT_CHARS` (160)
+            of content (encrypted shown as such; planted mission files excluded), each wrapped by
+            `sanitizeForPrompt` — players can write files on servers. A refresh is also told
+            "TIME HAS PASSED … write NEW files showing what happened since".
+          - **Bounded:** `FileSystemNode.aiGeneratedAt` (db:push) stamps Tier 2 files;
+            `rotateGeneratedFiles` keeps the newest `CONTENT_MAX_AI_FILES_PER_SERVER` (30) per
+            server — the oldest rotate out like logs. Static, seeded, protected and player files are
+            never touched.
+          - Verified: `verify-gen3-enrich-once` 45/0 (G-7 added). 10 negative controls red then
+            restored. A control that widened the rotation's delete filter was attempted, blocked,
+            and dropped — CLAUDE.md forbids hand-editing a destructive query to negative-control it.
+            The protected/static exclusion is held by its positive check only.
+          - **Open for the maintainer:** the cadence (12 h), the cap (30) and rotation-by-deletion
+            are defaults I chose; old generated files are DELETED when they rotate out. Say if
+            they should be kept (archived) instead, or if a rotated file can be referenced by a
+            mission or post.
           - **Still open in GEN3:** content-hash reuse for repeated prompts, static pools first
             (with SEED1), and mission infrastructure generated per player (`generatedForUserId`).
       - **Verify:** a restart does not re-enrich; N players connecting to one server cause one

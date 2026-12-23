@@ -730,3 +730,21 @@ export const MODERATION_UNSAFE_PROBABILITY = 0.5;
  * filed for a human, who releases it by dismissing the report.
  */
 export const MODERATION_REVIEW_PROBABILITY = 0.3;
+
+// ─── Living content (GEN3b, 2026-12-23) ──────────────────────────────────────
+//
+// A server's AI content is not written once and frozen: a server visited after
+// CONTENT_REFRESH_HOURS gets a new round, written with its existing files as
+// context, so the world keeps moving between visits. Refreshes run at
+// background priority (utils/aiPriority.ts) and are capped per server.
+
+/** A visited server whose AI content is older than this gets a new round. */
+export const CONTENT_REFRESH_HOURS = 12;
+/** After an attempt that produced nothing, wait this long before trying again. */
+export const CONTENT_ENRICHMENT_RETRY_MINUTES = 60;
+/** How many existing files (newest first) the generation prompt is shown. */
+export const CONTENT_CONTEXT_MAX_FILES = 40;
+/** How much of each existing file the prompt shows. */
+export const CONTENT_CONTEXT_EXCERPT_CHARS = 160;
+/** Generated files kept per server; past it the oldest rotate out. */
+export const CONTENT_MAX_AI_FILES_PER_SERVER = 30;

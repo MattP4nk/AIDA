@@ -45,6 +45,7 @@ import { getSystemUserId } from "../utils/systemUser";
 import { activeMuteMessage } from "../utils/mute";
 import { resolveIdOrPrefix } from "../utils/idPrefix";
 import { decryptContent } from "../utils/contentCrypto";
+import { withAiPriority } from "../utils/aiPriority";
 
 // ==================== TYPES ====================
 
@@ -1293,14 +1294,17 @@ export class MessageService {
         this.logger.warn({ err }, "Failed to record token_used event");
       }
 
-      // 7. Fire asynchronous AI response generation
-      this.generatePersonaReply(
-        senderId,
-        sender.username,
-        persona,
-        subject,
-        content,
-        token,
+      // 7. Fire asynchronous AI response generation. GEN2: the player wrote
+      // to this NPC and is waiting for the answer — ahead of ambient work.
+      withAiPriority("interactive", () =>
+        this.generatePersonaReply(
+          senderId,
+          sender.username,
+          persona,
+          subject,
+          content,
+          token,
+        ),
       ).catch((err) => {
         this.logger.error(
           { err, personaId: persona.id, senderId },

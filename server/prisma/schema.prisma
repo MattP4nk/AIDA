@@ -320,6 +320,10 @@ model FileSystemNode {
   protectsContents Boolean  @default(true) @map("protects_contents")
   // Who a planted mission file was made for (see GameServer.generatedForUserId).
   generatedForUserId String? @map("generated_for_user_id")
+  /// GEN3b (2026-12-23): written by Tier 2 AI enrichment (first round or a
+  /// refresh). Lets a refresh see what was generated before, and lets the
+  /// generated set be capped (oldest rotate out) as the world keeps writing.
+  aiGeneratedAt  DateTime? @map("ai_generated_at")
   metadata       Json? // { sourceServerId, sourcePath, downloadedAt, isDownloaded }
 
   // Relations

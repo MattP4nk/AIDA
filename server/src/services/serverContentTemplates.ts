@@ -316,6 +316,14 @@ export interface NetworkContext {
   employeeRoster: string[];
   secrets: FactionSecret[];
   existingDirs: string[];
+  /**
+   * GEN3b: the server's files, newest first, as the generator should see
+   * them: path, and an excerpt already wrapped by sanitizeForPrompt (players
+   * can write files on servers). Optional: only Tier 2 generation reads it.
+   */
+  existingFiles?: Array<{ path: string; excerpt: string; generated: boolean }>;
+  /** GEN3b: this is a REFRESH — the server already has generated content. */
+  refresh?: boolean;
 }
 
 // ---------------------------------------------------------------------------

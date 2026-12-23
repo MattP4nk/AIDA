@@ -23,7 +23,16 @@
  *   - AI is optional: falls back to static templates when AI is unavailable
  */
 
-import { MAX_CONTENT_ENCRYPTION_LEVEL } from "../config/gameBalance";
+import {
+  CONTENT_CONTEXT_EXCERPT_CHARS,
+  CONTENT_CONTEXT_MAX_FILES,
+  CONTENT_ENRICHMENT_RETRY_MINUTES,
+  CONTENT_MAX_AI_FILES_PER_SERVER,
+  CONTENT_REFRESH_HOURS,
+  MAX_CONTENT_ENCRYPTION_LEVEL,
+} from "../config/gameBalance";
+import { sanitizeForPrompt } from "../utils/aiPromptSanitizer";
+import { withAiPriority } from "../utils/aiPriority";
 import { resolveNpcOwnerId } from "../../prisma/npcOwnership";
 import { injectable, inject } from "tsyringe";
 import { PrismaClient } from "@prisma/client";
@@ -167,20 +176,24 @@ export class ServerContentService {
   // ========================================================================
 
   /**
-   * Servers whose AI enrichment was ATTEMPTED in this process (in flight,
-   * done, or given up to the retry queue). Not the record of what is done —
-   * that is `GameServer.aiEnrichedAt`, which survives a restart; this set
-   * only stops a second attempt while the first is running or failing.
+   * When this process last ATTEMPTED each server's AI enrichment (in flight,
+   * done, or handed to the retry queue). Not the record of what is done —
+   * that is `GameServer.aiEnrichedAt`, which survives a restart; this only
+   * stops a second attempt while one is running, and spaces out attempts
+   * that produced nothing (CONTENT_ENRICHMENT_RETRY_MINUTES).
    */
-  private aiEnrichedServers = new Set<string>();
+  private enrichmentAttempts = new Map<string, number>();
 
   /**
-   * GEN3: does this server still want AI enrichment? Persisted `aiEnrichedAt`
-   * means never again; an attempt in this process means not now. The content
-   * queue asks before enqueueing, so a finished server costs no job at all.
+   * Does this server want AI content now? GEN3: never enriched, or (GEN3b)
+   * enriched longer ago than CONTENT_REFRESH_HOURS — the world keeps writing.
+   * And no attempt in this process within the retry window. The content queue
+   * asks before enqueueing, so a server with nothing to do costs no job.
    */
-  public wantsEnrichment(server: { id: string; aiEnrichedAt: Date | null }): boolean {
-    return server.aiEnrichedAt === null && !this.aiEnrichedServers.has(server.id);
+  public wantsEnrichment(server: { id: string; aiEnrichedAt: Date | null }, now = Date.now()): boolean {
+    const attempted = this.enrichmentAttempts.get(server.id);
+    if (attempted !== undefined && now - attempted < CONTENT_ENRICHMENT_RETRY_MINUTES * 60_000) return false;
+    return server.aiEnrichedAt === null || now - server.aiEnrichedAt.getTime() >= CONTENT_REFRESH_HOURS * 3_600_000;
   }
 
   /** GEN3: record that Tier 1 (static) content is on this server. */
@@ -188,7 +201,26 @@ export class ServerContentService {
     await this.prisma.gameServer.update({ where: { id: serverId }, data: { staticContentAt: new Date() } });
   }
 
-  /** GEN3: record that AI content landed on this server, for good. */
+  /**
+   * GEN3b: keep at most CONTENT_MAX_AI_FILES_PER_SERVER generated files; the
+   * oldest rotate out (like old logs), so a server visited for months does not
+   * grow without bound. Static and seeded files, protected files and anything
+   * not generated are never touched.
+   */
+  private async rotateGeneratedFiles(serverId: string): Promise<number> {
+    const generated = await this.prisma.fileSystemNode.findMany({
+      where: { serverId, type: "file", aiGeneratedAt: { not: null }, isProtected: false },
+      orderBy: [{ aiGeneratedAt: "desc" }, { id: "desc" }],
+      select: { id: true },
+    });
+    const old = generated.slice(CONTENT_MAX_AI_FILES_PER_SERVER).map((f) => f.id);
+    if (old.length === 0) return 0;
+    const { count } = await this.prisma.fileSystemNode.deleteMany({ where: { id: { in: old } } });
+    this.logger.info({ serverId, rotated: count }, "Tier 2: oldest generated files rotated out");
+    return count;
+  }
+
+  /** GEN3: record when AI content last landed on this server. */
   private async markEnriched(serverId: string): Promise<void> {
     await this.prisma.gameServer.update({ where: { id: serverId }, data: { aiEnrichedAt: new Date() } });
   }
@@ -318,12 +350,22 @@ export class ServerContentService {
     serverId: string,
     server: any,
   ): Promise<void> {
-    // Deduplicate: once per server, ever (aiEnrichedAt), and one attempt at a
-    // time in this process (the set).
+    // Deduplicate: once per CONTENT_REFRESH_HOURS (aiEnrichedAt), one attempt
+    // at a time in this process.
     if (!this.wantsEnrichment(server)) return;
-    this.aiEnrichedServers.add(serverId);
+    this.enrichmentAttempts.set(serverId, Date.now());
+    // GEN3b: a REFRESH is never what a player is waiting for — the server
+    // already has content — so it yields to everything else.
+    const refresh = server.aiEnrichedAt !== null;
+    if (refresh) {
+      await withAiPriority("background", () => this.generateAIContent(serverId, server, true));
+    } else {
+      await this.generateAIContent(serverId, server, false);
+    }
+  }
 
-    const networkCtx = await this.buildNetworkContext(server);
+  private async generateAIContent(serverId: string, server: any, refresh: boolean): Promise<void> {
+    const networkCtx = await this.buildNetworkContext(server, { withFiles: true, refresh });
     const factionKey = resolveFactionKey(networkCtx);
 
     // Lore content (faction servers only)
@@ -372,7 +414,8 @@ export class ServerContentService {
           try {
             const retryPlan = validateOrRetry(response, validateContentPlan);
             if (retryPlan) {
-              await this.applyContentPlan(sId, ownerId, retryPlan);
+              await this.applyContentPlan(sId, ownerId, retryPlan, { aiGenerated: true });
+              await this.rotateGeneratedFiles(sId);
               await this.markEnriched(sId);
               this.logger.info({ serverId: sId, files: retryPlan.files.length }, "Tier 2 retry: AI content applied from queue");
             }
@@ -385,7 +428,8 @@ export class ServerContentService {
     }
 
     // Apply AI-generated content on top of existing Tier 1 content
-    await this.applyContentPlan(serverId, server.ownerId || "system", aiPlan);
+    await this.applyContentPlan(serverId, server.ownerId || "system", aiPlan, { aiGenerated: true });
+    await this.rotateGeneratedFiles(serverId);
     await this.markEnriched(serverId);
 
     this.logger.info(
@@ -431,6 +475,7 @@ export class ServerContentService {
    */
   private async buildNetworkContext(
     server: any,
+    opts: { withFiles?: boolean; refresh?: boolean } = {},
   ): Promise<NetworkContext | null> {
     try {
       const role = server.role || "general";
@@ -519,6 +564,28 @@ export class ServerContentService {
         .filter(p => p !== "/")
         .sort();
 
+      // GEN3b: the files themselves, newest first, for Tier 2 generation —
+      // so new content continues what is there. Excerpts are sanitized:
+      // players can write files on servers they reach.
+      let existingFiles: NetworkContext["existingFiles"];
+      if (opts.withFiles) {
+        const files = await this.prisma.fileSystemNode.findMany({
+          where: { serverId: server.id, type: "file", generatedForUserId: null },
+          orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+          take: CONTENT_CONTEXT_MAX_FILES,
+          select: { name: true, parentId: true, content: true, isEncrypted: true, aiGeneratedAt: true },
+        });
+        existingFiles = files.map((f) => {
+          const dir = f.parentId ? getPath(f.parentId) : "/";
+          const text = f.isEncrypted ? "[encrypted]" : (f.content ?? "").slice(0, CONTENT_CONTEXT_EXCERPT_CHARS);
+          return {
+            path: `${dir === "/" ? "" : dir}/${f.name}`,
+            excerpt: sanitizeForPrompt(text, CONTENT_CONTEXT_EXCERPT_CHARS),
+            generated: f.aiGeneratedAt !== null,
+          };
+        });
+      }
+
       return {
         server: {
           name: server.name,
@@ -533,6 +600,8 @@ export class ServerContentService {
         employeeRoster,
         secrets,
         existingDirs,
+        ...(existingFiles ? { existingFiles } : {}),
+        ...(opts.refresh ? { refresh: true } : {}),
       };
     } catch (error) {
       this.logger.debug(
@@ -939,7 +1008,10 @@ export class ServerContentService {
     serverId: string,
     ownerId: string,
     plan: ServerContentPlan,
+    /** GEN3b: Tier 2 output — stamped aiGeneratedAt, so it can be rotated. */
+    opts: { aiGenerated?: boolean } = {},
   ): Promise<void> {
+    const aiGeneratedAt = opts.aiGenerated ? new Date() : null;
     // OWNERSHIP. System content has NO owner: `createdBy` is what fileService
     // grants owner-level access on (canRead returns before the hack-depth
     // `requiredAccessLevel` gate; canWrite bypasses isProtected at root).
@@ -1084,6 +1156,7 @@ export class ServerContentService {
             isHidden: file.isHidden || false,
             isEncrypted: file.isEncrypted || false,
             isProtected: file.isProtected || false,
+            aiGeneratedAt,
           },
         });
       } catch (err) {
