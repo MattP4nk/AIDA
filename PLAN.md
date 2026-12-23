@@ -4740,8 +4740,33 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
         `chat history` came newest-first, so every conversation rendered upside down. Both fixed.
       Pinned: `verify-md5-dialog-open` (16; old code 0/10), TS-1 routes, CD-3 chronology.
       Browser-checked with two players: chat opens on sender, mail does not, typing blocks it.
-- [ ] **MD6 (= U5) — `whois` credits: gate behind a skill.** Defence-based; when the target is
-      extra hard, a minigame. Holding evidence or traces of that player's hacking makes it easier.
+- [x] **MD6 (= U5) — `whois` credits behind a skill. DONE 2026-12-22.** `whois <anyone>` printed
+      their exact balance to anyone. The rule (`utils/whoisIntel.ts`, pure; constants in gameBalance):
+      margin = viewer socialEng + evidence bonus − target cryptography. ≥0 clear (balance shown);
+      −1..−25 crackable (`[ENCRYPTED]`, `whois.crack <user>` opens a memory-trace panel, difficulty
+      4+ceil(gap/5) = 5..9, `whois.extract <addr> <token>` reveals it and trains socialEng 3+difficulty);
+      < −25 sealed ("evidence helps"). Evidence bonus = what the VIEWER holds:
+      floor(best evidenceLeft of the target's DETECTED hacks on the viewer / 2) + 15 for an ACTIVE
+      trace the viewer runs on them, capped at 50 (`PlayerPresenceService.getCreditIntel`). Own wallet
+      always clear. `fileAccessType` is now a shared union (`FileAccessType`, + "whois"); the client
+      store reads it. Pinned: `verify-md6-whois-credits` (32 checks; old command 17 red; the evidence,
+      direction and trace filters each red when removed).
+      **Found and fixed on the way:** (1) the client's KNOWN_COMMANDS (Tab, palette, clickable output)
+      lacked 18 registered commands — incl. the submit commands challenges tell you to type
+      (`breach.extract`, `sweep.reveal`, `crack.storm.submit`) — and offered dead `pgrep`/`tutorial`.
+      Synced; pinned by `verify-client-command-list` (enumerates `createAllModules()`, red on the old
+      list). (2) `getPlayerDetails` used `||` for skills/credits, so a skill at 0 displayed as the
+      default 10/5; now `??`. Its catch logged at debug, so a DB failure read as "Failed to retrieve
+      player information" with no log line — now error.
+      **Balance note:** fresh players are 5 vs 5, so every new wallet starts clear and closes as the
+      owner trains cryptography. Intended reading of "gate behind a skill"? Say if new wallets should
+      start closed (e.g. a base defence).
+      **Open question (from the command-list sync):** every fragment command answers "Command not
+      found" until the player has AIDA intel, but the client's static list already offers `fragment`,
+      `fragments`, `endgame` (and withholds `fragment.crack`, `collar.shield`, `key.contact`). Either the
+      secret leaks through Tab completion or it isn't a secret. Options: drop all six from the static
+      list and add them client-side once the player has access; or offer all six. The check prints this
+      as PENDING (not counted) until decided.
 - [ ] **MD7 (= A6) — capacity.** Maintainer asked how many concurrent players one instance holds.
       Not measured — needs a load test (N socket clients, realistic command mix; p95 latency,
       event-loop lag, DB pool wait, AI queue depth). See the AI-lane finding below; that is the

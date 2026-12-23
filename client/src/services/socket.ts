@@ -13,6 +13,7 @@ import { terminalTabsStore } from "./terminalTabs";
 import { sound } from "./sound";
 import { ReservedPID } from "../../../shared/types";
 import type { CommandReply } from "../../../shared/types";
+import type { FileAccessType } from "../../../shared/types/commandData";
 import { addReceipt } from "./readReceipts";
 import { applyChallengeState } from "./commandResult";
 
@@ -111,7 +112,7 @@ export const activeConnectionSession = writable<{
 // Active file access challenge store (sweep/crack/storm/breach panels)
 export const activeFileChallenge = writable<{
   active: boolean;
-  type: "sweep" | "crack" | "storm" | "breach";
+  type: FileAccessType;
   targetFile?: string;
   targetDir?: string;
   challenge?: any;

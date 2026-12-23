@@ -115,15 +115,19 @@ async function main() {
       totalHacks: 0, successfulHacks: 0, achievements: [],
     },
   };
+  const CLEAR = { band: "clear", margin: 0, evidenceBonus: 0, minigameDifficulty: 0 };
   const presence = {
     findPlayerByUsername: (u: string) => (DETAILS[u] ? { userId: u, username: u } : null),
     getPlayerDetails: async (id: string) => DETAILS[id] ?? null,
+    // MD6: the wallet gate. A9 compares the two render paths, so both get the
+    // same intel; the gate's own bands are verify-md6-whois-credits' job.
+    getCreditIntel: async () => CLEAR,
   };
   container.register(TOKENS.PLAYER_PRESENCE_SERVICE, { useValue: presence });
   const caller = users[0] ?? "a9-caller";
   for (const who of Object.keys(DETAILS)) {
     const cmd = { command: "whois", args: [who], terminalId: "a9" };
-    const builder = info.formatWhois(DETAILS[who]);
+    const builder = info.formatWhois(DETAILS[who], CLEAR);
 
     const emitted: any[] = [];
     onComplete = undefined;

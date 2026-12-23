@@ -460,6 +460,23 @@ export const CRITICAL_EVIDENCE_THRESHOLD = 80;
  */
 export const HIGH_EVIDENCE_THRESHOLD = 60;
 
+// ═══════════════════════════════════════════════════════════════════
+// whois credits (MD6, maintainer 2026-12-22)
+// ═══════════════════════════════════════════════════════════════════
+//
+// "Gate it behind a skill … some kind of defense and a minigame in some cases
+// (when the task is extra hard) … easier in the case of holding evidence or
+// tracks of said player hacking." See utils/whoisIntel.ts for the rule.
+
+/** Margin below zero still crackable by the minigame; below -this, sealed. */
+export const WHOIS_CRACKABLE_MARGIN = 25;
+/** Evidence the viewer HOLDS (the target's best detected hack on them) counts at 1/this. */
+export const WHOIS_EVIDENCE_DIVISOR = 2;
+/** A trace the viewer is running on the target. */
+export const WHOIS_TRACE_BONUS = 15;
+/** Evidence can close a gap, not erase skill: the bonus is capped. */
+export const WHOIS_EVIDENCE_BONUS_CAP = 50;
+
 /**
  * First evidence level that earns a bounty. DERIVED, not independent.
  *

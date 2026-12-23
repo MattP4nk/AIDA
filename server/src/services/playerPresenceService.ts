@@ -3,6 +3,7 @@ import { prisma } from "../database/client";
 import { injectable, inject } from "tsyringe";
 import { LOGGER } from "../di/tokens";
 import { safeExecute } from "../utils/safeExecute";
+import { creditIntel, whoisEvidenceBonus, type CreditIntel } from "../utils/whoisIntel";
 
 /**
  * Online player information
@@ -410,6 +411,32 @@ export class PlayerPresenceService {
   }
 
   /**
+   * MD6: may `viewerId` read `targetId`'s credit balance? See utils/whoisIntel.
+   *
+   * Evidence is what the VIEWER holds: the target's DETECTED hacks on the
+   * viewer's own servers (HackLog: attacker = target, target = viewer — the
+   * evidence they left behind is what the viewer's logs recorded), and a trace
+   * the viewer is running on them. Someone else's evidence does not count.
+   */
+  public async getCreditIntel(viewerId: string, targetId: string): Promise<CreditIntel> {
+    if (viewerId === targetId) return creditIntel(0, 0, 0); // your own wallet
+    const [viewer, target, best, trace] = await Promise.all([
+      prisma.playerProgress.findUnique({ where: { userId: viewerId }, select: { socialEng: true } }),
+      prisma.playerProgress.findUnique({ where: { userId: targetId }, select: { cryptography: true } }),
+      prisma.hackLog.aggregate({
+        where: { attackerId: targetId, targetId: viewerId, detected: true },
+        _max: { evidenceLeft: true },
+      }),
+      prisma.activeTrace.findFirst({
+        where: { initiatedBy: viewerId, targetId, status: "active" },
+        select: { id: true },
+      }),
+    ]);
+    const bonus = whoisEvidenceBonus(best._max.evidenceLeft ?? null, !!trace);
+    return creditIntel(viewer?.socialEng ?? 0, target?.cryptography ?? 0, bonus);
+  }
+
+  /**
    * Get detailed player info (whois)
    */
   public async getPlayerDetails(userId: string): Promise<PlayerDetails | null> {
@@ -436,19 +463,21 @@ export class PlayerPresenceService {
         userId: user.id,
         username: user.username,
         email: user.email, // Only show to admins/self
-        level: user.progress?.level || 1,
+        level: user.progress?.level ?? 1,
         reputation: 0, // Reputation now tracked per-faction via FactionStanding
         joinedAt: user.createdAt,
         totalHacks: hackLogs.length,
         successfulHacks,
-        credits: user.progress?.credits || 0,
+        // `??`, not `||` (MD6): a skill trained down to 0 displayed as the
+        // default (10 or 5), and 0 credits likewise fell through.
+        credits: user.progress?.credits ?? 0,
         skills: {
-          hacking: user.progress?.hacking || 10,
-          stealth: user.progress?.stealth || 10,
-          networking: user.progress?.networking || 10,
-          cryptography: user.progress?.cryptography || 5,
-          socialEng: user.progress?.socialEng || 5,
-          forensics: user.progress?.forensics || 5,
+          hacking: user.progress?.hacking ?? 10,
+          stealth: user.progress?.stealth ?? 10,
+          networking: user.progress?.networking ?? 10,
+          cryptography: user.progress?.cryptography ?? 5,
+          socialEng: user.progress?.socialEng ?? 5,
+          forensics: user.progress?.forensics ?? 5,
         },
         achievements: user.progress?.achievements || [],
         isNPC: false, // Not available in current schema
@@ -462,7 +491,9 @@ export class PlayerPresenceService {
       return details;
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
-      this.logger.debug?.({ err, context: "getPlayerDetails" }, `[getPlayerDetails] ${err.message}`);
+      // Was debug: a database failure read as "Failed to retrieve player
+      // information" with nothing in the log at normal levels (found in MD6).
+      this.logger.error({ err, context: "getPlayerDetails" }, `[getPlayerDetails] ${err.message}`);
       return null;
     }
   }

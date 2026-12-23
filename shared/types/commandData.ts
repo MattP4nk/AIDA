@@ -112,6 +112,12 @@ export interface MessageData {
   avatar?: AvatarInfo;
 }
 
+/**
+ * The file-access challenge panels the client knows (was `string`, read into a
+ * closed union by the client's store). `whois` added by MD6 — a wallet crack.
+ */
+export type FileAccessType = "sweep" | "crack" | "storm" | "breach" | "whois";
+
 /** A conversation partner (chatService.getChatContacts). */
 export interface ChatContact {
   userId: string;
@@ -141,7 +147,7 @@ export interface CommandData {
   nextChallenge?: PublicChallenge;
   hackResolved?: boolean;
   fileAccessSessionId?: string;
-  fileAccessType?: string;
+  fileAccessType?: FileAccessType;
   targetFile?: string;
   targetDir?: string;
   fileAccessResolved?: boolean;

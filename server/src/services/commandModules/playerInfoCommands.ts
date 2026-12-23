@@ -22,8 +22,37 @@ import {
 } from "./asciiBox";
 import { getInlineGlyph } from "../../utils/asciiAvatars";
 import type { PlayerDetails } from "../playerPresenceService";
+import { generateMemoryTraceChallenge, validateAnswer } from "../hackMinigameGenerator";
+import type { MinigameChallenge } from "../../../../shared/types";
+import { publicChallenge } from "../../utils/publicChallenge";
+import type { CreditIntel } from "../../utils/whoisIntel";
 import { achievements, bounties as bountiesSvc, factionKnowledge, factions as factionsSvc, fragments, leaderboard, missionIntegration as missionIntegrationSvc, missions as missionsSvc, presence, servers, topology, users } from "./deps";
 
+/**
+ * MD6: a `whois.crack` in progress — the wallet of ONE target, per viewer.
+ * In memory, like the sweep/breach sessions: a restart only costs the
+ * attempt, and nothing is granted until `whois.extract` succeeds.
+ */
+interface WalletCrackSession {
+  targetId: string;
+  targetName: string;
+  challenge: MinigameChallenge;
+  expiresAt: number;
+  attemptsLeft: number;
+}
+const activeWalletCracks = new Map<string, WalletCrackSession>();
+// Prunes an in-memory Map only; unref'd so it never holds the process open.
+setInterval(() => {
+  const now = Date.now();
+  for (const [viewerId, crack] of activeWalletCracks) {
+    if (now > crack.expiresAt) activeWalletCracks.delete(viewerId);
+  }
+}, 30_000).unref?.();
+
+/** The `Credits:` value whois shows, by band (MD6). */
+export function whoisCreditsLine(credits: number, intel: Pick<CreditIntel, "band">): string {
+  return intel.band === "clear" ? `${credits}` : "[ENCRYPTED]";
+}
 
 export class PlayerInfoCommandsModule implements CommandModule {
   public category = "player";
@@ -33,6 +62,8 @@ export class PlayerInfoCommandsModule implements CommandModule {
     "players",
     "who",
     "whois",
+    "whois.crack",
+    "whois.extract",
     "share_intel",
     "bounties",
     "bounty",
@@ -57,6 +88,10 @@ export class PlayerInfoCommandsModule implements CommandModule {
           return await this.handleWho(command, context);
         case "whois":
           return await this.handleWhois(command, context);
+        case "whois.crack":
+          return await this.handleWhoisCrack(command, context);
+        case "whois.extract":
+          return await this.handleWhoisExtract(command, context);
         case "share_intel":
           return await this.handleShareIntel(command, context);
         case "bounties":
@@ -113,6 +148,20 @@ export class PlayerInfoCommandsModule implements CommandModule {
         description: "Get detailed player information",
         usage: "whois <username>",
         examples: ["whois h4x0r", "whois admin"],
+      },
+      {
+        command: "whois.crack",
+        category: "player",
+        description: "Try to decrypt a player's wallet when whois shows [ENCRYPTED] (memory trace)",
+        usage: "whois.crack <username>",
+        examples: ["whois.crack h4x0r"],
+      },
+      {
+        command: "whois.extract",
+        category: "player",
+        description: "Submit the address and token found in a wallet memory dump",
+        usage: "whois.extract <address> <hex_token>",
+        examples: ["whois.extract 0x7F0120 BEEFCAFE"],
       },
       {
         command: "share_intel",
@@ -432,7 +481,7 @@ export class PlayerInfoCommandsModule implements CommandModule {
    * could drift with nothing to notice (AUDIT_2026-08-30, ~115 lines each).
    * Pure: details in, rendered panel out.
    */
-  private formatWhois(details: PlayerDetails): string {
+  private formatWhois(details: PlayerDetails, intel: CreditIntel): string {
     const playerGlyph = getInlineGlyph("player");
 
     // Format output
@@ -449,7 +498,7 @@ export class PlayerInfoCommandsModule implements CommandModule {
         rows: [
           { label: pad("Level:", 20), value: `${details.level}` },
           { label: pad("Reputation:", 20), value: `${details.reputation}` },
-          { label: pad("Credits:", 20), value: `${details.credits}` },
+          { label: pad("Credits:", 20), value: whoisCreditsLine(details.credits, intel) },
           {
             label: pad("Member Since:", 20),
             value: details.joinedAt.toLocaleDateString(),
@@ -495,6 +544,25 @@ export class PlayerInfoCommandsModule implements CommandModule {
         ],
       },
     ];
+
+    // MD6: why the balance is hidden, and the way in.
+    if (intel.band === "crackable") {
+      sections.push({
+        heading: "WALLET",
+        rows: [
+          { label: "", value: "Encrypted, but within reach." },
+          { label: "", value: `Try: whois.crack ${details.username}` },
+        ],
+      });
+    } else if (intel.band === "sealed") {
+      sections.push({
+        heading: "WALLET",
+        rows: [
+          { label: "", value: "Encryption beyond your social eng." },
+          { label: "", value: "Evidence of their hacking helps." },
+        ],
+      });
+    }
 
     if (details.achievements.length > 0) {
       sections.push({
@@ -542,8 +610,11 @@ export class PlayerInfoCommandsModule implements CommandModule {
       label: `whois ${targetUsername}`,
       onComplete: async () => {
         try {
-          // Get detailed info
-          const details = await presenceService.getPlayerDetails(player.userId);
+          // Get detailed info, and whether this viewer may read the wallet (MD6)
+          const [details, intel] = await Promise.all([
+            presenceService.getPlayerDetails(player.userId),
+            presenceService.getCreditIntel(context.userId, player.userId),
+          ]);
 
           if (!details) {
             if (context.io) {
@@ -557,7 +628,7 @@ export class PlayerInfoCommandsModule implements CommandModule {
             return;
           }
 
-          const resultOutput = this.formatWhois(details);
+          const resultOutput = this.formatWhois(details, intel);
 
           if (context.io) {
             context.io.to(`player:${context.userId}`).emit("command:result", {
@@ -582,6 +653,91 @@ export class PlayerInfoCommandsModule implements CommandModule {
     });
 
     return spawn.result;
+  }
+
+  // ==================== WALLET CRACK (MD6) ====================
+
+  private async handleWhoisCrack(command: Command, context: CommandContext): Promise<CommandResult> {
+    const targetName = command.args?.[0];
+    if (!targetName) return errorResult("Usage: whois.crack <username>");
+    if (activeWalletCracks.has(context.userId)) {
+      return errorResult("A wallet crack is already running. Submit with 'whois.extract <address> <hex_token>'.");
+    }
+    const player = presence().findPlayerByUsername(targetName);
+    if (!player) return errorResult(`Player '${targetName}' not found or is offline.`);
+
+    const intel = await presence().getCreditIntel(context.userId, player.userId);
+    if (intel.band === "clear") {
+      return successResult(`${player.username}'s wallet is open to you — run 'whois ${player.username}'.`);
+    }
+    if (intel.band === "sealed") {
+      return errorResult(
+        `${player.username}'s wallet encryption is beyond your social engineering. ` +
+        "Evidence of their hacking against you would narrow the gap.",
+      );
+    }
+
+    const progress = await context.playerProgress.get(context.userId);
+    const raw = generateMemoryTraceChallenge(intel.minigameDifficulty, {
+      hacking: progress?.hacking ?? 0,
+      forensics: progress?.forensics ?? 0,
+    });
+    // The generator is shared with hack sessions and breach; the submit differs.
+    const challenge: MinigameChallenge = {
+      ...raw,
+      displayText: raw.displayText.map((l) =>
+        l.startsWith("Submit with:") ? "Submit with: whois.extract <address> <hex_token>" : l),
+    };
+    activeWalletCracks.set(context.userId, {
+      targetId: player.userId,
+      targetName: player.username,
+      challenge,
+      expiresAt: Date.now() + challenge.timeLimit * 1000 + 5000, // +5s grace
+      attemptsLeft: challenge.maxAttempts,
+    });
+    return {
+      success: true,
+      output: challenge.displayText.join("\n"),
+      data: {
+        fileAccessSessionId: `whois_${Date.now().toString(36)}`,
+        fileAccessType: "whois",
+        challenge: publicChallenge(challenge),
+        targetFile: `${player.username}:wallet`,
+      },
+      timestamp: new Date(),
+    };
+  }
+
+  private async handleWhoisExtract(command: Command, context: CommandContext): Promise<CommandResult> {
+    const crack = activeWalletCracks.get(context.userId);
+    if (!crack) return errorResult("No wallet crack in progress. Run 'whois.crack <username>' first.");
+    const resolved = (output: string, success: boolean): CommandResult =>
+      ({ success, output, data: { fileAccessResolved: true }, timestamp: new Date() });
+
+    if (Date.now() > crack.expiresAt) {
+      activeWalletCracks.delete(context.userId);
+      return resolved("The dump went stale. Run 'whois.crack' again.", false);
+    }
+    const answer = command.args.join(" ").trim();
+    if (!answer) return errorResult("Usage: whois.extract <address> <hex_token>");
+
+    const { correct, feedback } = validateAnswer(crack.challenge, answer);
+    if (correct) {
+      activeWalletCracks.delete(context.userId);
+      const details = await presence().getPlayerDetails(crack.targetId);
+      if (!details) return resolved(`${feedback}\nThe wallet vanished before you could read it.`, false);
+      try {
+        await context.playerProgress.addSkill(context.userId, "socialEng", 3 + crack.challenge.difficulty);
+      } catch (err) { logger.warn({ err }, "playerInfoCommands.handleWhoisExtract: non-critical step failed"); }
+      return resolved(`${feedback}\nWallet decrypted: ${crack.targetName} holds ${details.credits} credits.`, true);
+    }
+
+    crack.attemptsLeft--;
+    if (crack.attemptsLeft <= 0) {
+      activeWalletCracks.delete(context.userId);
+      return resolved(`${feedback}\nAll attempts exhausted. The wallet stays sealed.`, false);
+    }
+    return errorResult(`${feedback} ${crack.attemptsLeft} attempt(s) remaining.`);
   }
 
   // ==================== SHARE INTEL ====================
