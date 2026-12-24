@@ -83,7 +83,7 @@ export interface TranscriptEntry {
  *             and spliced into the prompt BARE
  *
  * An attacker just sends their payload and then says "hi". The same shape
- * exists in `forumService.handleNPCReply`, where the replayed NPC `memory` is
+ * exists in `ForumContentService.answerPlayer` (was `handleNPCReply`), where the replayed NPC `memory` is
  * itself an AI-extracted summary of earlier player text — so the injection
  * persists across conversations rather than lasting one turn.
  *

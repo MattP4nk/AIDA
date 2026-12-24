@@ -92,6 +92,14 @@ export const playerResources = writable<{
 
 export const activeProcesses = writable<any[]>([]);
 
+/**
+ * SEED3: the next command a PUSHED `command:result` offers (Terminal turns it
+ * into the one-key hint). A command's own reply already had this; a push —
+ * the hack prep's `crack.submit`, a crew's `connect <ip>` — sent the field
+ * and this listener dropped it.
+ */
+export const pushedSuggestion = writable<string | null>(null);
+
 // Active hack session store (for sticky challenge panel)
 export const activeHackSession = writable<{
   active: boolean;
@@ -903,6 +911,8 @@ class SocketService {
         const sfn = sound[data.soundEvent as keyof typeof sound];
         if (typeof sfn === "function") sfn();
       }
+
+      if (data.suggestedCommand) pushedSuggestion.set(data.suggestedCommand);
 
       // Render output text from background processes (hack prep, scan, traceroute, etc.)
       if (data.output) {

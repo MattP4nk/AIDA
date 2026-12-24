@@ -148,7 +148,7 @@ async function main() {
   }
 
   // ── The call sites ───────────────────────────────────────────────────
-  console.log("\nS6c-5 — both replay sites use it");
+  console.log("\nS6c-5 — every replay site uses it");
   {
     const msg = read("../src/services/messageService.ts");
     // A8: handleNPCReply moved to forumContentService.ts. Reading the old file
@@ -170,9 +170,14 @@ async function main() {
       /stripPromptBoundaries\(playerUsername/.test(msg),
     );
     check(
-      "handleNPCReply sanitizes the replayed memory",
+      "answerPlayer (was handleNPCReply) sanitizes the replayed memory",
       /const memoryBlock = sanitizeTranscript\(/.test(forum),
       "memory is AI-extracted from earlier player text — a persistent channel",
+    );
+    check(
+      "answerDirectMessage (SEED3) replays the DM history through sanitizeTranscript, sender name stripped",
+      /const transcript = earlier\.length \? sanitizeTranscript\(earlier/.test(forum) && /stripPromptBoundaries\(sender\.username, 64\)/.test(forum),
+      "a third replay site: a player's earlier DMs to a forum NPC",
     );
     check(
       "and no longer interpolates entry.summary raw",
@@ -182,10 +187,14 @@ async function main() {
       "the reply body goes through sanitizeForPrompt",
       /sanitizeForPrompt\(replyContent\)/.test(forum),
     );
+    // SEED3: the player's name is `playerHandle` now (their forum handle, in
+    // answerPlayer and the faction leader's answer) — this pinned the old
+    // variable, `replyUser.username`. Both prompts, and never raw.
     check(
-      "the post title and replying username are stripped",
+      "the post title and the player's handle are stripped, in both forum prompts",
       /stripPromptBoundaries\(post\.title/.test(forum) &&
-        /stripPromptBoundaries\(replyUser\.username/.test(forum),
+        (forum.match(/PLAYER "\$\{stripPromptBoundaries\(playerHandle, 64\)\}"/g) ?? []).length === 2 &&
+        !/PLAYER "\$\{playerHandle\}"/.test(forum),
     );
   }
 

@@ -307,6 +307,7 @@ export class ForumService extends EventEmitter {
       postId: post.id,
       userId,
       title: post.title,
+      content: post.content,
       factionId: forumRecord?.factionId || null,
     });
 
@@ -353,7 +354,7 @@ export class ForumService extends EventEmitter {
     })();
   }
 
-  /** The reply counterpart of publishPost: broadcast and mission credit. */
+  /** The reply counterpart of publishPost: broadcast, NPC answer, mission credit. */
   private async publishReply(reply: PostReply, forumId: string, handle: string): Promise<void> {
     if (this.io) {
       this.io.to(`forum:${forumId}`).emit("forum:new-reply", {
@@ -362,6 +363,15 @@ export class ForumService extends EventEmitter {
         author: handle,
       });
     }
+    // SEED3: index.ts has an NPC answer it. Emitted here, so only for a reply
+    // that cleared moderation — a held one is answered when it is released.
+    this.emit("forum:reply_created", {
+      forumId,
+      postId: reply.postId,
+      replyId: reply.id,
+      userId: reply.authorId,
+      content: reply.content,
+    });
     if (this.missionIntegration) {
       await this.missionIntegration.onForumActivity(reply.authorId, "reply", forumId, reply.postId);
     }

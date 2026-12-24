@@ -6,7 +6,9 @@ import { injectable, inject } from "tsyringe";
 import { safeExecute } from "../utils/safeExecute";
 import { bandForChance, skillAward } from "../utils/skillAward";
 import { Logger } from "pino";
-import { BACKDOOR_SERVICE, LOGGER, MISSION_INTEGRATION_SERVICE, PERSONA_SERVICE, PLAYER_PROGRESS_REPOSITORY, PROGRESS_SERVICE, REPUTATION_ENGINE, SERVER_SERVICE, TRACE_SERVICE, WARFARE_SERVICE, HACK_COUNTERMEASURE_SERVICE, FILE_SERVICE } from "../di/tokens";
+import { BACKDOOR_SERVICE, LOGGER, MISSION_INTEGRATION_SERVICE, PERSONA_SERVICE, PLAYER_PRESENCE_SERVICE, PLAYER_PROGRESS_REPOSITORY, PROGRESS_SERVICE, REPUTATION_ENGINE, SERVER_SERVICE, TRACE_SERVICE, WARFARE_SERVICE, HACK_COUNTERMEASURE_SERVICE, FILE_SERVICE } from "../di/tokens";
+import type { PlayerPresenceService } from "./playerPresenceService";
+import { crewSize } from "../utils/crewRule";
 import { getService } from "../di/resolve";
 import type MissionIntegrationService from "./missionIntegration";
 import type ProgressService from "./progressService";
@@ -881,7 +883,15 @@ class HackService extends EventEmitter {
       accessLevelFactor = 0;
     }
 
-    const overallSuccess = layersSolved > 0;
+    // SEED3: a crew server gives only while the crew is still standing by —
+    // a partner who walked off mid-hack resets the lock.
+    const crewAtEnd = await this.crewCheck(userId, session.targetServerId);
+    if (crewAtEnd.error) {
+      successLevel = "failure";
+      xpMultiplier = 0.25;
+      accessLevelFactor = 0;
+    }
+    const overallSuccess = layersSolved > 0 && !crewAtEnd.error;
 
     // Fetch server + attacker + target for existing pipeline
     const attacker = await db.client.user.findUnique({
@@ -1067,6 +1077,7 @@ class HackService extends EventEmitter {
       ...(discoveredFiles.length > 0
         ? [`  Files discovered: ${discoveredFiles.length}`]
         : []),
+      ...(crewAtEnd.error ? [`  The crew broke up before the lock gave. ${crewAtEnd.error}`] : []),
       `  ${result.message}`,
     ];
 
@@ -1204,6 +1215,29 @@ class HackService extends EventEmitter {
     this.logHackAttempt(hackAttempt, result).catch((err) =>
       this.logger.error({ err }, "Failed to log hack"),
     );
+
+    // 1b. SEED3: a won hack is a way in. `connect` admits a `hackable` (or
+    // hack_or_key) server on a ServerConnection with accessLevel > 0
+    // (networkTopologyService.checkServerAccess, "Previously hacked") — and
+    // nothing wrote one: its only writer is connectToServer, behind that same
+    // check. So `connect` said "Try: hack <ip>" and winning changed nothing.
+    // A crew server lets the whole crew in.
+    if (result.success && result.accessLevel > 0) {
+      await this.recordEntry(attackerId, targetServerId, result.accessLevel);
+      const crew = await this.crewCheck(attackerId, targetServerId);
+      const others = crew.need !== null && !crew.error ? crew.crew.filter((id) => id !== attackerId) : [];
+      for (const id of others) await this.recordEntry(id, targetServerId, result.accessLevel);
+      if (others.length > 0) {
+        const attacker = await db.client.user.findUnique({ where: { id: attackerId }, select: { username: true } });
+        this.emit("hack:crew_breach", {
+          attackerName: attacker?.username ?? "your partner",
+          memberIds: others,
+          serverName,
+          targetIp,
+          accessLevel: result.accessLevel,
+        });
+      }
+    }
 
     // 2. Update statistics
     await this.updateHackStatistics(
@@ -1436,12 +1470,65 @@ class HackService extends EventEmitter {
           };
         }
 
+        // SEED3: a crew server opens only to a crew standing by. Here, so both
+        // hack paths (the minigame session and exploit/backdoor/rootkit) obey it.
+        const crew = await this.crewCheck(attackerId, targetServerId);
+        if (crew.error) return { valid: false, error: crew.error };
+
         return { valid: true };
       },
       context: "Validate hack attempt",
       logger: this.logger,
       fallback: { valid: false, error: "Validation failed" },
     })() as unknown as Promise<{ valid: boolean; error?: string }>;
+  }
+
+  // ==================== SEED3: ENTRY AND CREWS ====================
+
+  /**
+   * A won hack's way in: the record checkServerAccess reads ("Previously
+   * hacked"). Inactive — the player is not connected, only admitted — and
+   * written once per level gained, so a weaker later win adds nothing.
+   */
+  private async recordEntry(userId: string, serverId: string, accessLevel: number): Promise<void> {
+    const had = await db.client.serverConnection.findFirst({
+      where: { userId, serverId, accessLevel: { gte: accessLevel } },
+      select: { id: true },
+    });
+    if (had) return;
+    await db.client.serverConnection.create({
+      data: { userId, serverId, accessLevel, isActive: false, disconnectedAt: new Date(), sessionData: { accessLevel, via: "hack" } },
+    });
+  }
+
+  /**
+   * A crew server (accessRules `{type:"crew", value:N}`) can be hacked only by
+   * a player standing on a server linked to it, with N-1 others there too —
+   * "there" being where `connect` put them (PlayerPresenceService). `need` is
+   * null for an ordinary server; `crew` is everyone standing by; `error` is
+   * what to tell the attacker when the crew is short.
+   */
+  public async crewCheck(attackerId: string, serverId: string): Promise<{ need: number | null; crew: string[]; error?: string; standOn?: string }> {
+    const server = await db.client.gameServer.findUnique({ where: { id: serverId }, select: { name: true, accessRules: true } });
+    const need = server ? crewSize(server.accessRules) : null;
+    if (!server || need === null) return { need: null, crew: [] };
+    const links = await db.client.serverLink.findMany({
+      where: { sourceId: serverId },
+      select: { target: { select: { id: true, name: true, ipAddress: true } } },
+      orderBy: { targetId: "asc" },
+    });
+    const presence = getService<PlayerPresenceService>(PLAYER_PRESENCE_SERVICE);
+    const crew = [...new Set(links.flatMap((l) => presence.getPlayersOnServer(l.target.id).map((p) => p.userId)))];
+    const where = links.map((l) => `${l.target.name} (${l.target.ipAddress})`).join(" or ") || "a linked server";
+    const standOn = links[0]?.target.ipAddress;
+    const base = { need, crew, ...(standOn ? { standOn } : {}) };
+    if (!crew.includes(attackerId)) {
+      return { ...base, error: `${server.name} only opens to a crew of ${need} working from ${where}. Connect there first.` };
+    }
+    if (crew.length < need) {
+      return { ...base, error: `${server.name} needs a crew of ${need} on ${where} — ${crew.length} of ${need} there now. Find a partner: 'players' shows who is online; crews form on the Junction's LFG thread.` };
+    }
+    return base;
   }
 
   // ==================== CALCULATIONS ====================

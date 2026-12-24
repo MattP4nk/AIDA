@@ -5287,10 +5287,83 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
         decision replaced. It now asserts both sides: an unfound forum out of reach is refused
         with its requirement and leaves no row; one in reach registers and is recorded as found.
         Its control (level gate off) went red.
-      - **SEED3 — interaction hooks:** first, `ForumContentService.handleNPCReply` / `createAIReply`
-        have ZERO callers (re-verified 2026-12-23), so no NPC ever answers a player's post — wire
-        them (AI-budgeted, pool-fallback). Then faction recruitment boards, co-op-friendly starter targets,
-        seeded NPC contacts that answer `msg`, so a fresh world has someone to talk to.
+      - [x] **SEED3 — interaction hooks — DONE 2026-12-24 (uncommitted at time of writing).**
+        Maintainer's picks: one shared recruiting board; forum NPCs answer DMs (leaders and AIDA
+        stay token-gated); co-op = shared starter targets AND a two-player target.
+
+        **1. NPCs answer players' posts.** `handleNPCReply` (zero callers) became
+        `ForumContentService.answerPlayer`, called deferred from index.ts on `forum:post_created`
+        and the new `forum:reply_created` (both fire only after moderation). Who answers: on a reply,
+        the thread's NPC author, or in the player's own thread the NPC who last replied; on a new
+        thread, a random forum regular. AI (`forum` budget) with `NPC_ANSWER_POOL` fallback,
+        `{player}` = forum handle. A reply may PASS; a new thread is always answered. A pool line
+        is posted at most once per NPC per thread since the player spoke (only pool lines count —
+        an earlier AI answer does not silence a pool fallback). Cap
+        `NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR` 6, in memory. `validateForumReply` rejected
+        "PASS" (4 chars < its 5 minimum) as malformed, so every PASS burned retries into the
+        fallback — fixed. Prompts carry `newcomerFacts()` (real level-1 forums by their
+        `forum access` command + real commands): the AI invented a "pinned First Steps post" and a
+        "#newco" channel. Harness `verify-seed3-npc-answers` (23), 8 controls.
+
+        **2. The Recruiting Floor** (`recruiting.pub`, category `recruitment`, level 1, seeded).
+        `stockForum` pins each visible faction leader's pitch once (`ensureLeaderPitches`, by
+        title, via the formerly zero-caller `createAIPost`). A player naming exactly one faction
+        (`factionsNamedIn`), or replying in a leader's pitch thread, is answered by that leader
+        (`createAIReply`, now wired), AI or `LEADER_RECRUIT_ANSWERS`, always ending
+        `faction join <key>` (appended if the AI forgot). Two factions or none → a regular.
+        Harness `verify-seed3-recruiting` (16), 7 controls.
+
+        **3. Forum NPCs answer DMs.** `answerDirectMessage`, deferred from
+        `MessageService.onPrivateMessageSent`. Recipient must be role `npc` with a forum
+        personality and NOT an AIPersona name (leaders/AIDA stay token-gated); sender not an NPC.
+        Voice = newest membership; `dialogue` budget; last 7 messages replayed through
+        `sanitizeTranscript` (encrypted ones as "[encrypted]"); `NPC_DM_POOL` fallback never twice
+        in a row; cap `NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR` 10; sent with the new
+        `MessageService.sendNpcMessage`, subject "Re: …". Two hook bugs fixed on the way:
+        post-send hooks got `finalContent` — the CIPHERTEXT of an encrypted message (the tutorial's
+        keyword match read gibberish) — now plaintext + `{messageId}`; and a held message released
+        by an admin (`releaseHeldMessage`) never ran the hooks at all (delivered, never answered).
+        One `runSentHooks` for both, and a hook throw is now logged, not swallowed. Harness
+        `verify-seed3-npc-dms` (16), 7 controls.
+
+        **4. Co-op — and a won hack never let anyone in.** `checkServerAccess` admits a
+        `hackable`/`hack_or_key` server on a ServerConnection with accessLevel > 0 ("Previously
+        hacked"); its ONLY writer was `connectToServer`, behind that same check. `git log -S` shows
+        hackService never wrote one. So `connect`'s "Try: hack <ip>" and the tutorial's "force it
+        with 'hack 10.10.10.30'" led nowhere. Fix: `runPostHackPipeline` (both hack paths) writes
+        an inactive row via `recordEntry` on a win with accessLevel > 0, once per level.
+        **Behaviour change to know:** this also applies to player homes (schema default
+        `hackable`) — a won hack on a home now admits the attacker, as the G5 design describes.
+        The comment in serverService claiming "hackService writes an EARNED [level]" was false;
+        corrected.
+        Crew rule: `accessRules` `{type:"crew", value:N}` (utils/crewRule.ts `crewSize`).
+        `HackService.crewCheck`: the attacker plus N-1 others must be present
+        (PlayerPresenceService) on servers linked to the target. Enforced in `validateHackAttempt`
+        (both paths), early in `hack` (refusal before the prep, hint `players` or
+        `connect <gateway>`; partners are told to hold), and again at `resolveHackSession` (a
+        partner who left resets the lock → failure). A crew win admits every crew member present
+        and emits `hack:crew_breach` (index.ts pushes "[CREW] … Try: connect <ip>" with
+        `suggestedCommand`). `scan` shows `CREW n` + a footer note (AdjacentServer.crew).
+        Seed: Training Relay 10.10.10.40 (solo, hackable) and Training Vault 10.10.10.50 (crew 2,
+        only link the Gateway, `/data/crew_manifest.txt`), sysadmin-owned, shared by everyone;
+        the hub LFG thread names both. Seed log counts were literals ("34 servers", already wrong
+        at 38) — now counted.
+        Client: a PUSHED `command:result`'s `suggestedCommand` was dropped by socket.ts (the hack
+        prep's `crack.submit`/`firewall.knock` hint never showed). New `pushedSuggestion` store;
+        Terminal applies it once. Verified in the browser (hint `firewall.knock` after a real
+        prep; RED with the store set removed).
+        Harness `verify-seed3-coop` (27; H in-process with rolled dice, K crew rule both paths +
+        resolution, S seed, E two real sockets walking to the Gateway), 11 controls.
+        `scripts/lib/handshake.ts` (`solveHandshake`, moved out of verify-tutorial-altpath).
+        S6c: its handle check pinned the old variable `replyUser.username` and had been red since
+        part 1 — now checks `playerHandle` is stripped in both forum prompts (control RED), and a
+        new check covers the DM replay site.
+        `a8-bootstrap.baseline.json` re-recorded: +3 listeners (forum:post_created,
+        forum:reply_created, hack:crew_breach). Its defer/FORUM_SERVICE counts had already drifted
+        at HEAD (44 vs 43, 4 vs 2) unnoticed — only LOST entries fail; this change adds 3 and 1.
+        Suite: 115/116 before the re-record (only a8), a8 9/0 after; golden 23/0.
+        **Gotcha:** `prisma/seed.ts` is in NO tsconfig — typecheck it ad hoc with a config
+        extending tsconfig.scripts.json (typeRoots → server/node_modules/@types).
       - **SEED4 — the seed stays idempotent and fast**, with the fresh-DB suite as its test: after
         `npm run db:reset` the full `npm run verify` must pass.
 - [x] **AI MODEL REPLACED 2026-12-22: `AI_MODEL=deepseek-v4.1-flash`** (maintainer). Probed:

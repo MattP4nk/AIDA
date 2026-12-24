@@ -11,6 +11,7 @@ import {
 import { CacheService } from "./cacheService";
 import type { FactionKnowledgeService } from "./factionKnowledgeService";
 import { safeExecute } from "../utils/safeExecute";
+import { crewSize } from "../utils/crewRule";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -27,6 +28,8 @@ export interface AdjacentServer {
   isPlayerHome: boolean;
   ownerId: string | null;
   accessMethod: string;
+  /** SEED3: players a crew server needs together (accessRules), else null. */
+  crew: number | null;
   link: {
     id: string;
     linkType: string;
@@ -176,6 +179,7 @@ export class NetworkTopologyService {
         isPlayerHome: link.target.isPlayerHome,
         ownerId: link.target.ownerId,
         accessMethod: link.target.accessMethod,
+        crew: crewSize(link.target.accessRules),
         link: {
           id: link.id,
           linkType: link.linkType,
@@ -204,6 +208,7 @@ export class NetworkTopologyService {
         isPlayerHome: link.source.isPlayerHome,
         ownerId: link.source.ownerId,
         accessMethod: link.source.accessMethod,
+        crew: crewSize(link.source.accessRules),
         link: {
           id: link.id,
           linkType: link.linkType,

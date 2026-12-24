@@ -19,7 +19,7 @@
     import { settings, setSetting } from "../stores/settings";
     import CommandPalette from "./CommandPalette.svelte";
     // Socket service for real-time notifications
-    import { liveMessages, socketService, activeProcesses, fragmentAccess } from "../services/socket";
+    import { liveMessages, socketService, activeProcesses, fragmentAccess, pushedSuggestion } from "../services/socket";
     import {
         resolveDialogCommand,
         chatFocusFromCommand,
@@ -325,6 +325,13 @@
     let cpuPercent = 0;
     let ramPercent = 0;
 
+    // SEED3: a pushed result's suggested command becomes the hint, once.
+    const unsubPushedSuggestion = pushedSuggestion.subscribe((s) => {
+        if (!s) return;
+        suggestedCommand = s;
+        pushedSuggestion.set(null);
+    });
+
     // Subscribe to real resource data from Socket.IO
     const unsubResources = playerResources.subscribe(
         (r: {
@@ -506,6 +513,7 @@
             unsubscribe();
             clearInterval(clockInterval);
             unsubResources();
+            unsubPushedSuggestion();
             resizeObserver?.disconnect();
             stopAllChallengeTimers();
         };

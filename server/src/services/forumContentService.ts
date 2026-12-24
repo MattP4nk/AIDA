@@ -10,12 +10,19 @@ import type { Post, PostReply } from "@prisma/client";
 import { injectable, inject } from "tsyringe";
 import type { GameIO } from "../sockets/types";
 import type { Logger } from "pino";
-import { safeExecute, safeAI } from "../utils/safeExecute";
-import { AI_SERVICE, LOGGER, SOCKET_IO } from "../di/tokens";
-import { validateForumPosts, validateForumReply } from "../utils/aiOutputValidator";
+import { safeAI } from "../utils/safeExecute";
+import { AI_SERVICE, LOGGER, MESSAGE_SERVICE, SOCKET_IO } from "../di/tokens";
+import { validateForumPosts, validateForumReply, type ValidatedForumReply } from "../utils/aiOutputValidator";
 import { FORUM_THREAD_POOL, forumPoolKey } from "../content/forumThreads";
 import { pickUnusedSome } from "../content/pick";
-import { FORUM_MIN_THREADS } from "../config/gameBalance";
+import { FORUM_MIN_THREADS, NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR, NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR } from "../config/gameBalance";
+import { NPC_ANSWER_POOL, NPC_DM_POOL } from "../content/npcAnswers";
+import { forumHandle } from "../utils/forumHandle";
+import { LEADER_PITCHES, LEADER_RECRUIT_ANSWERS, factionsNamedIn } from "../content/recruiting";
+import { Prisma } from "@prisma/client";
+
+/** What answerPlayer did. */
+export type NpcAnswer = { replyId: string; by: string; source: "ai" | "pool" } | { skipped: string };
 
 /** A forum handle as stored: lowercase, safe characters, at most 30. */
 function npcHandle(raw: string): string {
@@ -173,6 +180,7 @@ export class ForumContentService {
     // belongs to CyberCorp, and its Employee Guidelines memo pinned there
     // (as the code before SEED1b did) gives the trap away.
     if (forum.factionId && forum.category === "faction" && !forum.isHoneypot) added += await this.ensureLeaderSticky(forum);
+    if (forum.category === "recruitment") added += await this.ensureLeaderPitches(forum.id);
 
     const existing = await prisma.post.findMany({ where: { forumId: forum.id }, select: { title: true } });
     const missing = FORUM_MIN_THREADS - existing.length;
@@ -214,6 +222,28 @@ export class ForumContentService {
     });
     await prisma.postReply.create({ data: { postId, authorId, authorHandle: handle, content: reply.content } });
     await prisma.post.update({ where: { id: postId }, data: { replyCount: { increment: 1 } } });
+  }
+
+  /**
+   * SEED3: on the Recruiting Floor, each recruiting faction's leader pins a
+   * pitch (by title, so it is posted once). Hidden factions do not recruit
+   * in the open. Returns the number posted.
+   */
+  private async ensureLeaderPitches(forumId: string): Promise<number> {
+    let added = 0;
+    const leaders = await prisma.aIPersona.findMany({
+      where: { type: "faction_leader", faction: { isHidden: false } },
+      include: { faction: { select: { shortName: true } } },
+    });
+    for (const leader of leaders) {
+      const pitch = leader.faction?.shortName ? LEADER_PITCHES[leader.faction.shortName] : undefined;
+      if (!pitch) continue;
+      if (await prisma.post.count({ where: { forumId, title: pitch.title } })) continue;
+      const post = await this.createAIPost(leader.id, forumId, pitch.title, pitch.content);
+      await prisma.post.update({ where: { id: post.id }, data: { isSticky: true } });
+      added++;
+    }
+    return added;
   }
 
   /** A faction forum's sticky from its leader, if it has none. Returns 1 if posted. */
@@ -399,175 +429,400 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // NPC REPLY SYSTEM — AI-driven replies with persistent memory
+  // NPC ANSWERS — a player who posts is answered (SEED3, 2026-12-23)
   // ═══════════════════════════════════════════════════════════════════════
 
+  /** Player id → when NPCs answered them, for the per-player hourly cap. */
+  private readonly answeredAt = new Map<string, number[]>();
+
   /**
-   * Check if a post's author is an NPC with personality and optionally generate a reply.
-   * Called after a real player creates a reply to a forum post.
+   * SEED3: an NPC answers a player's post or reply. Called (deferred) from
+   * index.ts on `forum:post_created` / `forum:reply_created`, which
+   * ForumService emits only for content that cleared moderation.
+   *
+   * Who answers:
+   *   - a reply, in a thread an NPC started — that NPC; in the player's own
+   *     thread — the NPC who last spoke there. No NPC in the thread: nobody.
+   *   - a new thread — one of the forum's NPC regulars. Always: a player who
+   *     opens a thread should never be met with silence.
+   *
+   * The AI writes it (`forum` budget); it may decline a reply ("PASS"), never
+   * a new thread. Without the AI the forum's NPC_ANSWER_POOL line is used —
+   * on a reply only if this NPC has not already given this player a pool
+   * line in this thread, so a dead AI does not turn a conversation into
+   * canned lines on a loop.
+   *
+   * This was `handleNPCReply`, which had zero callers and only ever handled
+   * replies to an NPC's thread (its fallback was silence).
    */
-  public async handleNPCReply(
-    postId: string,
-    replyUserId: string,
+  public async answerPlayer(input: {
+    postId: string;
+    playerId: string;
+    content: string;
+    /** Set when the player REPLIED; absent for a new thread. */
+    replyId?: string;
+  }): Promise<NpcAnswer> {
+    const post = await prisma.post.findUnique({ where: { id: input.postId }, include: { forum: { include: { faction: true } } } });
+    if (!post || post.isHidden) return { skipped: "no visible post" };
+    const player = await prisma.user.findUnique({ where: { id: input.playerId }, select: { username: true, role: true } });
+    if (!player) return { skipped: "no player" };
+    // NPCs and personas do not answer each other.
+    if (player.role === "npc") return { skipped: "author is an NPC" };
+
+    const isReply = !!input.replyId;
+    // SEED3: on the Recruiting Floor a faction's leader answers for it.
+    if (post.forum.category === "recruitment") {
+      const leaderAnswer = await this.answerAsLeader(post, input, player.username, isReply);
+      if (leaderAnswer) return leaderAnswer;
+    }
+    const npc = isReply ? await this.threadNpc(post, input.playerId) : await this.forumRegular(post.forumId, input.playerId);
+    if (!npc) return { skipped: isReply ? "no NPC in this thread" : "no NPC regular on this forum" };
+
+    const now = Date.now();
+    const recent = (this.answeredAt.get(input.playerId) ?? []).filter((t) => now - t < 3_600_000);
+    if (recent.length >= NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR) return { skipped: "player answered enough this hour" };
+
+    const playerHandle = (await prisma.forumMember.findUnique({
+      where: { userId_forumId: { userId: input.playerId, forumId: post.forumId } }, select: { handle: true },
+    }))?.handle ?? player.username;
+
+    const pool = NPC_ANSWER_POOL[forumPoolKey({ isHoneypot: post.forum.isHoneypot, category: post.forum.category, factionShortName: post.forum.faction?.shortName ?? null })];
+    const poolLine = pool[Math.floor(Math.random() * pool.length)]!.replace(/\{player\}/g, playerHandle);
+    const fallback: ValidatedForumReply = { reply: poolLine, memoryEntry: null };
+
+    const parsed = await this.npcVoice(npc, post, playerHandle, input.content, isReply, fallback);
+    const fromPool = parsed === fallback;
+    const declined = parsed.reply.trim().toUpperCase() === "PASS";
+    if (declined && isReply) return { skipped: "NPC passed" };
+    let text = declined ? poolLine : parsed.reply.trim();
+    if ((fromPool || declined) && isReply && (await this.poolLineAlreadyHere(npc.userId, post.id, input.playerId, pool.map((l) => l.replace(/\{player\}/g, playerHandle))))) {
+      return { skipped: "pool already answered this player here" };
+    }
+    text = text.slice(0, 1000);
+
+    if (parsed.memoryEntry?.summary) {
+      const memory = Array.isArray(npc.memory) ? (npc.memory as unknown[]) : [];
+      const entry = {
+        timestamp: new Date().toISOString(),
+        userId: input.playerId,
+        username: player.username,
+        summary: parsed.memoryEntry.summary.slice(0, 200),
+        topic: parsed.memoryEntry.topic || "general",
+      };
+      await prisma.forumMember.update({
+        where: { userId_forumId: { userId: npc.userId, forumId: post.forumId } },
+        data: { memory: [...memory, entry].slice(-20) as any },
+      });
+    }
+
+    const reply = await prisma.postReply.create({ data: { postId: post.id, authorId: npc.userId, authorHandle: npc.handle, content: text } });
+    await prisma.post.update({ where: { id: post.id }, data: { replyCount: { increment: 1 } } });
+    await prisma.forumMember.update({
+      where: { userId_forumId: { userId: npc.userId, forumId: post.forumId } },
+      data: { postCount: { increment: 1 } },
+    });
+    this.answeredAt.set(input.playerId, [...recent, now]);
+    this.io?.to(`forum:${post.forumId}`).emit("forum:new-reply", { postId: post.id, replyId: reply.id, author: npc.handle, isNPC: true });
+    this.logger.info({ npc: npc.handle, postId: post.id, player: player.username, source: fromPool || declined ? "pool" : "ai" }, "NPC answered a player");
+    return { replyId: reply.id, by: npc.handle, source: fromPool || declined ? "pool" : "ai" };
+  }
+
+  /**
+   * SEED3: a faction leader answers on the Recruiting Floor — in their own
+   * pitch thread, or when the player names exactly one faction. Returns null
+   * when no leader is the one to answer (the floor's NPC regulars do).
+   * Through createAIReply, which had zero callers.
+   */
+  private async answerAsLeader(
+    post: { id: string; forumId: string; title: string; authorId: string; forum: { name: string } },
+    input: { playerId: string; content: string },
+    username: string,
+    isReply: boolean,
+  ): Promise<NpcAnswer | null> {
+    const author = await prisma.user.findUnique({ where: { id: post.authorId }, select: { username: true, role: true } });
+    let leader = author?.role === "npc"
+      ? await prisma.aIPersona.findFirst({ where: { name: author.username, type: "faction_leader" }, include: { faction: true } })
+      : null;
+    if (!leader) {
+      // A reply in someone else's thread names the faction in the reply; a
+      // new thread may name it in the title too.
+      const named = factionsNamedIn(isReply ? input.content : `${post.title} ${input.content}`);
+      if (named.length !== 1) return null;
+      leader = await prisma.aIPersona.findFirst({ where: { type: "faction_leader", faction: { shortName: named[0]!, isHidden: false } }, include: { faction: true } });
+    }
+    const key = leader?.faction?.shortName;
+    if (!leader || !key || !LEADER_RECRUIT_ANSWERS[key]) return null;
+
+    const now = Date.now();
+    const recent = (this.answeredAt.get(input.playerId) ?? []).filter((t) => now - t < 3_600_000);
+    if (recent.length >= NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR) return { skipped: "player answered enough this hour" };
+    const playerHandle = (await prisma.forumMember.findUnique({
+      where: { userId_forumId: { userId: input.playerId, forumId: post.forumId } }, select: { handle: true },
+    }))?.handle ?? username;
+
+    const lines = LEADER_RECRUIT_ANSWERS[key]!;
+    const fallback: ValidatedForumReply = { reply: lines[Math.floor(Math.random() * lines.length)]!.replace(/\{player\}/g, playerHandle), memoryEntry: null };
+    let aiService: any;
+    try {
+      const { getService } = await import("../di/container");
+      aiService = getService(AI_SERVICE);
+    } catch { aiService = null; }
+    const { sanitizeForPrompt, stripPromptBoundaries } = await import("../utils/aiPromptSanitizer");
+    const parsed = aiService ? await safeAI({
+      kind: "forum",
+      aiService,
+      systemPrompt: `${leader.systemPrompt}
+
+You are answering a would-be recruit on The Recruiting Floor, a public forum where every faction recruits. Stay in character. Answer their question in 100-400 characters, sell your faction your way, and end with the exact command that joins it: faction join ${key}
+Return ONLY valid JSON: {"reply": "your answer", "memoryEntry": null}`,
+      prompt: `THREAD: "${stripPromptBoundaries(post.title, 200)}"\n\nPLAYER "${stripPromptBoundaries(playerHandle, 64)}" ${isReply ? "REPLIED" : "POSTED"}:\n${sanitizeForPrompt(input.content)}`,
+      expectedFormat: '{ "reply": "string (5+ chars)", "memoryEntry": null }',
+      validate: validateForumReply,
+      fallback,
+      context: "Faction leader answers a recruit",
+      logger: this.logger,
+    }) : fallback;
+    const fromPool = parsed === fallback || parsed.reply.trim().toUpperCase() === "PASS";
+    const leaderUserId = await resolveAiPersonaUserId(leader.id, leader.name);
+    if (fromPool && isReply && (await this.poolLineAlreadyHere(leaderUserId, post.id, input.playerId, lines.map((l) => l.replace(/\{player\}/g, playerHandle))))) {
+      return { skipped: "pool already answered this player here" };
+    }
+    let text = (fromPool ? fallback.reply : parsed.reply.trim()).slice(0, 1000);
+    // Every leader's answer ends with the way in.
+    if (!text.includes(`faction join ${key}`)) text = `${text}\n\nfaction join ${key}`;
+    const reply = await this.createAIReply(leader.id, post.forumId, post.id, text);
+    this.answeredAt.set(input.playerId, [...recent, now]);
+    this.logger.info({ leader: leader.name, postId: post.id, player: username, source: fromPool ? "pool" : "ai" }, "Faction leader answered a recruit");
+    return { replyId: reply.id, by: leader.name, source: fromPool ? "pool" : "ai" };
+  }
+
+  /**
+   * SEED3: real places and commands an NPC may point a newcomer to, from the
+   * live world. Without it the AI invented them — a DM answer sent a new
+   * player to a "pinned 'First Steps' post" and a "#newco" channel, neither
+   * of which exists.
+   */
+  private async newcomerFacts(): Promise<string> {
+    const open = await prisma.forum.findMany({
+      where: { isActive: true, securityLevel: 1, requiresProxy: false, NOT: { category: "faction", factionId: { not: null } } },
+      select: { name: true, url: true },
+      orderBy: { name: "asc" },
+    });
+    return `REAL PLACES AND COMMANDS (mention only these — never invent forums, channels, posts or commands):
+${open.map((f) => `- ${f.name}: forum access ${forumHandle(f)}`).join("\n")}
+- forum scan (find forums), players (who is online), msg <name> <text>, faction list, faction join <name>, missions`;
+  }
+
+  /** Player id → when forum NPCs answered their DMs, for the hourly cap. */
+  private readonly dmAnsweredAt = new Map<string, number[]>();
+
+  /**
+   * SEED3: a forum NPC answers a player's direct message. Called (deferred)
+   * from index.ts on MessageService.onPrivateMessageSent, which fires only for
+   * messages that cleared censorship and moderation, with the plaintext.
+   *
+   * Only forum NPC handles answer: an `npc` account with a forum voice
+   * (a ForumMember personality). Faction leaders and AIDA are AI personas,
+   * reached through communication tokens (sendTokenMessage) — not here.
+   *
+   * The AI writes the answer in the NPC's voice, with the last few messages
+   * between them (`dialogue` budget). Without it, an NPC_DM_POOL line — but
+   * never twice in a row to the same player, so a dead AI is one polite
+   * brush-off, not an auto-responder.
+   */
+  public async answerDirectMessage(input: { senderId: string; recipientId: string; content: string; subject?: string }): Promise<NpcAnswer> {
+    const [sender, npcUser] = await Promise.all([
+      prisma.user.findUnique({ where: { id: input.senderId }, select: { username: true, role: true } }),
+      prisma.user.findUnique({ where: { id: input.recipientId }, select: { id: true, username: true, role: true } }),
+    ]);
+    if (!sender || !npcUser) return { skipped: "no such user" };
+    if (npcUser.role !== "npc") return { skipped: "recipient is not an NPC" };
+    if (sender.role === "npc") return { skipped: "sender is an NPC" };
+    if (await prisma.aIPersona.findUnique({ where: { name: npcUser.username }, select: { id: true } })) {
+      return { skipped: "recipient is an AI persona (token-gated)" };
+    }
+    const voice = await prisma.forumMember.findFirst({
+      where: { userId: npcUser.id, personality: { not: Prisma.AnyNull } },
+      orderBy: { joinedAt: "desc" },
+      include: { forum: { select: { name: true } } },
+    });
+    if (!voice) return { skipped: "recipient has no forum voice" };
+
+    const now = Date.now();
+    const recent = (this.dmAnsweredAt.get(input.senderId) ?? []).filter((t) => now - t < 3_600_000);
+    if (recent.length >= NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR) return { skipped: "player answered enough this hour" };
+
+    const poolLines = NPC_DM_POOL.map((l) => l.replace(/\{player\}/g, sender.username));
+    const fallback: ValidatedForumReply = { reply: poolLines[Math.floor(Math.random() * poolLines.length)]!, memoryEntry: null };
+
+    const history = await prisma.message.findMany({
+      where: {
+        isHidden: false,
+        OR: [
+          { senderId: input.senderId, recipientId: npcUser.id },
+          { senderId: npcUser.id, recipientId: input.senderId },
+        ],
+      },
+      orderBy: { timestamp: "desc" },
+      take: 7,
+      select: { senderId: true, content: true, isEncrypted: true },
+    });
+
+    let aiService: any;
+    try {
+      const { getService } = await import("../di/container");
+      aiService = getService(AI_SERVICE);
+    } catch { aiService = null; }
+    const { sanitizeForPrompt, sanitizeTranscript, stripPromptBoundaries } = await import("../utils/aiPromptSanitizer");
+    const personality = (voice.personality ?? {}) as { description?: string; tone?: string };
+    // Earlier messages, oldest first, without the one being answered (it is
+    // the newest from the player). Player text is sanitized like any other.
+    const earlier = history.slice(1).reverse().map((m) => ({
+      role: m.senderId === npcUser.id ? voice.handle : stripPromptBoundaries(sender.username, 64),
+      content: m.isEncrypted ? "[encrypted]" : m.content,
+    }));
+    const transcript = earlier.length ? sanitizeTranscript(earlier, { maxEntryLength: 400 }) : "";
+    const parsed = aiService ? await safeAI({
+      kind: "dialogue",
+      aiService,
+      systemPrompt: `You are "${voice.handle}", a regular on the "${voice.forum.name}" forum in an underground hacking game world.
+Personality: ${personality.description || personality.tone || "Regular forum user"}
+
+A player has sent you a direct message. Answer it in character, in 1-3 short sentences (under 300 characters). Be useful to a newcomer when it fits your personality. Never claim to be an AI.
+
+${await this.newcomerFacts()}
+
+Return ONLY valid JSON: {"reply": "your message", "memoryEntry": null}`,
+      prompt: `${transcript ? `EARLIER MESSAGES:\n${transcript}\n\n` : ""}PLAYER "${stripPromptBoundaries(sender.username, 64)}" WRITES:\n${sanitizeForPrompt(input.content)}`,
+      expectedFormat: '{ "reply": "string (5+ chars)", "memoryEntry": null }',
+      validate: validateForumReply,
+      fallback,
+      context: "Forum NPC answers a DM",
+      logger: this.logger,
+    }) : fallback;
+    const fromPool = parsed === fallback || parsed.reply.trim().toUpperCase() === "PASS";
+    // The NPC's own last word to this player: a pool line already? Then wait.
+    const lastFromNpc = history.find((m) => m.senderId === npcUser.id);
+    if (fromPool && lastFromNpc && poolLines.includes(lastFromNpc.content)) {
+      return { skipped: "pool already answered this player" };
+    }
+    const text = (fromPool ? fallback.reply : parsed.reply.trim()).slice(0, 600);
+    const { getService } = await import("../di/container");
+    const messageId = await getService<{ sendNpcMessage(a: string, b: string, c: string, d: string): Promise<string> }>(MESSAGE_SERVICE)
+      .sendNpcMessage(npcUser.id, input.senderId, input.subject ? `Re: ${input.subject}`.slice(0, 200) : "", text);
+    this.dmAnsweredAt.set(input.senderId, [...recent, now]);
+    this.logger.info({ npc: voice.handle, player: sender.username, source: fromPool ? "pool" : "ai" }, "Forum NPC answered a DM");
+    return { replyId: messageId, by: voice.handle, source: fromPool ? "pool" : "ai" };
+  }
+
+  /** The NPC whose thread this is, or — in the player's own thread — the NPC who last replied. */
+  private async threadNpc(post: { id: string; forumId: string; authorId: string }, playerId: string) {
+    const npcMember = (userId: string) => prisma.forumMember.findFirst({
+      where: { userId, forumId: post.forumId, personality: { not: Prisma.AnyNull }, user: { role: "npc" } },
+    });
+    if (post.authorId !== playerId) return npcMember(post.authorId);
+    const last = await prisma.postReply.findFirst({
+      where: { postId: post.id, isHidden: false, author: { role: "npc" } },
+      orderBy: { createdAt: "desc" },
+      select: { authorId: true },
+    });
+    return last ? npcMember(last.authorId) : null;
+  }
+
+  /** One of the forum's NPC regulars (an NPC member with a voice). */
+  private async forumRegular(forumId: string, playerId: string) {
+    const regulars = await prisma.forumMember.findMany({
+      where: { forumId, userId: { not: playerId }, personality: { not: Prisma.AnyNull }, user: { role: "npc" } },
+    });
+    return regulars.length ? regulars[Math.floor(Math.random() * regulars.length)]! : null;
+  }
+
+  /**
+   * Has this NPC already said one of `poolLines` in this thread since the
+   * player first spoke in it? Only pool lines count: an earlier AI answer
+   * is conversation, and one canned line after it is not a loop.
+   */
+  private async poolLineAlreadyHere(npcId: string, postId: string, playerId: string, poolLines: string[]): Promise<boolean> {
+    const post = await prisma.post.findUniqueOrThrow({ where: { id: postId }, select: { authorId: true, createdAt: true } });
+    const first = post.authorId === playerId
+      ? post.createdAt
+      : (await prisma.postReply.findFirst({ where: { postId, authorId: playerId }, orderBy: { createdAt: "asc" }, select: { createdAt: true } }))?.createdAt;
+    if (!first) return false;
+    return (await prisma.postReply.count({ where: { postId, authorId: npcId, createdAt: { gte: first }, content: { in: poolLines } } })) > 0;
+  }
+
+  /** The NPC's answer in its own voice, from the AI (or `fallback`, by identity). */
+  private async npcVoice(
+    npc: { handle: string; personality: unknown; memory: unknown },
+    post: { title: string; forum: { name: string } },
+    playerHandle: string,
     replyContent: string,
-  ): Promise<void> {
-    await safeExecute({
-      fn: async () => {
-      // Fetch the original post
-      const post = await prisma.post.findUnique({
-        where: { id: postId },
-        include: { forum: true },
-      });
-      if (!post) return;
+    isReply: boolean,
+    fallback: ValidatedForumReply,
+  ): Promise<ValidatedForumReply> {
+    let aiService: any;
+    try {
+      const { getService } = await import("../di/container");
+      aiService = getService(AI_SERVICE);
+    } catch {
+      return fallback;
+    }
+    const personality = (npc.personality ?? {}) as { description?: string; tone?: string };
+    const memory = Array.isArray(npc.memory) ? (npc.memory as any[]) : [];
 
-      // Check if the post author is an NPC (has personality on their ForumMember)
-      const npcMember = await prisma.forumMember.findUnique({
-        where: {
-          userId_forumId: { userId: post.authorId, forumId: post.forumId },
-        },
-      });
-      if (!npcMember || !npcMember.personality) return;
-
-      // Don't reply to self or other NPCs
-      if (replyUserId.startsWith("npc_forum_") || replyUserId.startsWith("ai_"))
-        return;
-
-      // Get replying player's username
-      const replyUser = await prisma.user.findUnique({
-        where: { id: replyUserId },
-        select: { username: true },
-      });
-      if (!replyUser) return;
-
-      // Lazy-load AIService
-      let aiService: any;
-      try {
-        const { getService } = await import("../di/container");
-        aiService = getService(AI_SERVICE);
-      } catch {
-        return; // AI not available, skip silently
-      }
-
-      const personality = npcMember.personality as any;
-      const memory = (npcMember.memory as any[]) || [];
-
-      // Build NPC reply prompt
-      const systemPrompt = `You are "${npcMember.handle}", a forum user in an underground hacking game world.
+    const systemPrompt = `You are "${npc.handle}", a forum user in an underground hacking game world.
 Personality: ${personality.description || personality.tone || "Regular forum user"}
 
 RULES:
 - Stay in character at all times
-- If the reply is off-topic, boring, or not worth engaging, respond with just the word PASS
+- ${isReply
+    ? "If the reply is off-topic, boring, or not worth engaging, respond with just the word PASS"
+    : "A player just opened a new thread. ALWAYS answer it — never PASS. If they are new, point them somewhere useful"}
 - Otherwise write a short in-character reply (100-400 chars). Be natural — argue, agree, joke, warn, whatever fits your personality
 - Also extract any key facts from the player's message worth remembering
-- Return ONLY valid JSON: {"reply": "your reply text or PASS", "memoryEntry": {"summary": "what the player shared/asked", "topic": "category"} | null}`;
+- Return ONLY valid JSON: {"reply": "your reply text${isReply ? " or PASS" : ""}", "memoryEntry": {"summary": "what the player shared/asked", "topic": "category"} | null}
 
-      // S6c: every player-derived fragment below is sanitized.
-      //
-      // Five of them were interpolated raw: the post title, the reply body,
-      // the replying player's username, and each memory entry's username and
-      // summary. The memory is the dangerous one — it is an AI-extracted
-      // summary of EARLIER player text, persisted and replayed on every
-      // subsequent reply, so an injection landed there outlives the
-      // conversation that carried it. Per-turn wrapping cannot help with a
-      // channel that stores its payload.
-      const { sanitizeForPrompt, sanitizeTranscript, stripPromptBoundaries } =
-        await import("../utils/aiPromptSanitizer");
+${await this.newcomerFacts()}`;
 
-      let userPrompt = `FORUM: "${post.forum.name}"
-YOUR POST TITLE: "${stripPromptBoundaries(post.title, 200)}"`;
+    // S6c: every player-derived fragment below is sanitized. The memory is
+    // the dangerous one — an AI-extracted summary of EARLIER player text,
+    // persisted and replayed on every later answer, so an injection landed
+    // there outlives the conversation that carried it.
+    const { sanitizeForPrompt, sanitizeTranscript, stripPromptBoundaries } =
+      await import("../utils/aiPromptSanitizer");
 
-      if (memory.length > 0) {
-        const recentMemory = memory.slice(-10);
-        const memoryBlock = sanitizeTranscript(
-          recentMemory.map((entry: any) => ({
-            role: entry.username || "someone",
-            content: `${entry.summary} (${entry.topic || "general"})`,
-          })),
-          { maxEntryLength: 400 },
-        );
-        if (memoryBlock) {
-          userPrompt += `\n\nYOUR MEMORY OF PAST INTERACTIONS:\n${memoryBlock}`;
-        }
-      }
+    let userPrompt = `FORUM: "${post.forum.name}"
+THREAD TITLE: "${stripPromptBoundaries(post.title, 200)}"`;
 
-      userPrompt +=
-        `\n\nPLAYER "${stripPromptBoundaries(replyUser.username, 64)}" REPLIED:\n` +
-        sanitizeForPrompt(replyContent);
+    if (memory.length > 0) {
+      const memoryBlock = sanitizeTranscript(
+        memory.slice(-10).map((entry: any) => ({
+          role: entry.username || "someone",
+          content: `${entry.summary} (${entry.topic || "general"})`,
+        })),
+        { maxEntryLength: 400 },
+      );
+      if (memoryBlock) userPrompt += `\n\nYOUR MEMORY OF PAST INTERACTIONS:\n${memoryBlock}`;
+    }
 
-      const { enrichWithTopology } = await import("./worldTopologyContext");
-      const enrichedReplySystemPrompt = await enrichWithTopology(systemPrompt, prisma, this.logger);
+    userPrompt +=
+      `\n\nPLAYER "${stripPromptBoundaries(playerHandle, 64)}" ${isReply ? "REPLIED" : "POSTED"}:\n` +
+      sanitizeForPrompt(replyContent);
 
-      const parsed = await safeAI({
-        kind: "forum",
-        aiService,
-        prompt: userPrompt,
-        systemPrompt: enrichedReplySystemPrompt,
-        expectedFormat: '{ "reply": "string (5+ chars)", "memoryEntry": {"summary": "string", "topic": "string"} | null }',
-        validate: validateForumReply,
-        fallback: { reply: "PASS", memoryEntry: null },
-        context: "Generate NPC forum reply",
-        logger: this.logger,
-      });
+    const { enrichWithTopology } = await import("./worldTopologyContext");
+    const enrichedSystemPrompt = await enrichWithTopology(systemPrompt, prisma, this.logger);
 
-      // Update memory regardless of reply
-      if (parsed.memoryEntry && parsed.memoryEntry.summary) {
-        const newEntry = {
-          timestamp: new Date().toISOString(),
-          userId: replyUserId,
-          username: replyUser.username,
-          summary: parsed.memoryEntry.summary.slice(0, 200),
-          topic: parsed.memoryEntry.topic || "general",
-        };
-
-        const updatedMemory = [...memory, newEntry].slice(-20); // Cap at 20 entries
-
-        await prisma.forumMember.update({
-          where: {
-            userId_forumId: { userId: post.authorId, forumId: post.forumId },
-          },
-          data: { memory: updatedMemory },
-        });
-      }
-
-      // Create reply if not PASS
-      if (parsed.reply && parsed.reply.trim().toUpperCase() !== "PASS") {
-        await prisma.postReply.create({
-          data: {
-            postId,
-            authorId: post.authorId,
-            authorHandle: npcMember.handle,
-            content: parsed.reply.trim(),
-          },
-        });
-
-        await prisma.post.update({
-          where: { id: postId },
-          data: { replyCount: { increment: 1 } },
-        });
-
-        // Notify via Socket.IO
-        if (this.io) {
-          this.io.to(`forum:${post.forumId}`).emit("forum:new-reply", {
-            postId,
-            author: npcMember.handle,
-            isNPC: true,
-          });
-        }
-
-        this.logger.info(
-          {
-            npcHandle: npcMember.handle,
-            postId,
-            replyUser: replyUser.username,
-          },
-          "NPC forum reply generated",
-        );
-      }
-      },
-      context: "Handle NPC reply",
+    return safeAI({
+      kind: "forum",
+      aiService,
+      prompt: userPrompt,
+      systemPrompt: enrichedSystemPrompt,
+      expectedFormat: '{ "reply": "string (5+ chars, or PASS)", "memoryEntry": {"summary": "string", "topic": "string"} | null }',
+      validate: validateForumReply,
+      fallback,
+      context: "NPC answers a player",
       logger: this.logger,
-    })();
+    });
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────

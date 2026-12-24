@@ -18,6 +18,7 @@ import { io as ioClient } from "../../client/node_modules/socket.io-client/build
 import { PrismaClient } from "@prisma/client";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
 import { replyText } from "./lib/socket-command";
+import { solveHandshake } from "./lib/handshake";
 
 let _missionRepo: any = null;
 function missionRepo() {
@@ -58,25 +59,6 @@ async function register(): Promise<{ token: string; userId: string }> {
   const userId = body.user?.id ?? body.data?.user?.id;
   if (!token || !userId) throw new Error(`no token/userId: ${JSON.stringify(body)}`);
   return { token, userId };
-}
-
-/**
- * Solve a TCP handshake table: rows whose flags are exactly "SYN" and whose
- * window is > 0 are real; reply ACK = SEQ + 1 in ascending port order.
- * Mirrors generateHandshakeChallenge()'s solution construction.
- */
-function solveHandshake(text: string): string[] | null {
-  const rows: Array<{ seq: number; port: number }> = [];
-  for (const line of text.split("\n")) {
-    // "  <seq>   <port>  <service>  <flags>  <window>"
-    const m = /^\s{2,}(\d{3,6})\s+(\d{1,5})\s+(\S+)\s+(\S+)\s+(\d+)\s*$/.exec(line);
-    if (!m) continue;
-    const [, seq, port, , flags, win] = m;
-    if (flags === "SYN" && Number(win) > 0) rows.push({ seq: Number(seq), port: Number(port) });
-  }
-  if (rows.length === 0) return null;
-  rows.sort((a, b) => a.port - b.port);
-  return rows.map((r) => String(r.seq + 1));
 }
 
 async function main() {

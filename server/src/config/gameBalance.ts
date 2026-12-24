@@ -803,3 +803,11 @@ export const WORLD_GROWTH_NAMED_TARGETS_PER_HOUR = 20;
 // ── SEED1b: content pools (src/content/) ──
 /** A forum is stocked (pool first, then the AI) up to this many posts. */
 export const FORUM_MIN_THREADS = 5;
+/**
+ * SEED3: NPC answers one player can draw per rolling hour (ForumContentService.
+ * answerPlayer). The world's `forum` AI budget is shared by everyone; this
+ * keeps one player's reply spree from spending it all.
+ */
+export const NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR = 6;
+/** SEED3: forum-NPC answers to one player's DMs per rolling hour (answerDirectMessage). */
+export const NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR = 10;

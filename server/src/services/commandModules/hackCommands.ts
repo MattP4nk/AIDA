@@ -27,7 +27,7 @@ import {
 import { successResult, errorResult, lockedPathRefusal, refreshComputerSpec } from "./helpers";
 import logger from "../../logger";
 import { publicChallenge } from "../../utils/publicChallenge";
-import { backdoors as backdoorsSvc, hacks, memory, messageEncryption, missionIntegration, servers, shop, traces } from "./deps";
+import { backdoors as backdoorsSvc, hacks, memory, messageEncryption, missionIntegration, presence, servers, shop, traces } from "./deps";
 import { bandForChance, skillAward, skillAwardLine, trainForDifficulty } from "../../utils/skillAward";
 
 /**
@@ -350,6 +350,29 @@ export class HackCommandsModule implements CommandModule {
     }
 
     const { serverId, ownerId } = targetResolution;
+
+    // SEED3: a crew server — refuse a short crew now, not after the prep, and
+    // tell the crew standing by that the hack is on.
+    const crew = await hacks().crewCheck(context.userId, serverId!);
+    if (crew.error) {
+      return {
+        success: false,
+        output: crew.error,
+        ...(crew.crew.includes(context.userId) ? { suggestedCommand: "players" } : crew.standOn ? { suggestedCommand: `connect ${crew.standOn}` } : {}),
+        timestamp: new Date(),
+      };
+    }
+    if (crew.need !== null && context.io) {
+      const me = presence().getOnlinePlayers().find((p) => p.userId === context.userId)?.username ?? "Your partner";
+      for (const id of crew.crew) {
+        if (id === context.userId) continue;
+        context.io.to(`player:${id}`).emit("command:result", {
+          success: true,
+          output: `[CREW] ${me} is cracking ${targetIp}. Stay connected where you are until it gives — if you leave, the lock resets.`,
+          timestamp: new Date(),
+        });
+      }
+    }
     const method = this.parseHackMethod(command.args);
     const requestedTools = this.parseTools(command.args);
     const toolCheck = await this.filterOwnedTools(context, requestedTools);

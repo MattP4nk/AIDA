@@ -647,13 +647,17 @@ export class NetworkCommandsModule implements CommandModule {
       r.server.serverName.substring(0, 20),
       r.server.serverRole,
       String(r.server.securityLevel),
-      accessLabel(r.server.accessMethod),
+      r.server.crew ? `CREW ${r.server.crew}` : accessLabel(r.server.accessMethod),
       r.server.link.linkType,
       r.isNew ? "*" : "",
     ]);
 
     const newCount = results.filter((r: any) => r.isNew).length;
-    const footer = `${results.length} adjacent server${results.length !== 1 ? "s" : ""}${newCount > 0 ? ` (${newCount} new)` : ""}. Use 'connect <ip>' to traverse.`;
+    // SEED3: say what CREW means once, when one is listed.
+    const crewNote = results.some((r: any) => r.server.crew)
+      ? " CREW n: hack it with n players connected here."
+      : "";
+    const footer = `${results.length} adjacent server${results.length !== 1 ? "s" : ""}${newCount > 0 ? ` (${newCount} new)` : ""}. Use 'connect <ip>' to traverse.${crewNote}`;
 
     const lines = [`Topology Scan from: ${networkLabel}`, ""];
     lines.push(...table(columns, rows, footer));

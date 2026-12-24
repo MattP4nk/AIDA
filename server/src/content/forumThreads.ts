@@ -30,7 +30,7 @@ export interface PoolThread {
   replies?: PoolReply[];
 }
 
-export type ForumPoolKey = "hub" | "tech" | "market" | "honeypot" | "garrison" | "dothackers" | "cybercorp" | "general";
+export type ForumPoolKey = "hub" | "recruiting" | "tech" | "market" | "honeypot" | "garrison" | "dothackers" | "cybercorp" | "general";
 
 export const FORUM_THREAD_POOL: Record<ForumPoolKey, PoolThread[]> = {
   // SEED2: The Junction — the level-1 public hub, where new players meet
@@ -61,7 +61,7 @@ export const FORUM_THREAD_POOL: Record<ForumPoolKey, PoolThread[]> = {
       authorHandle: "packet_pusher",
       authorPersonality: "Patient veteran",
       title: "LFG: walking the training network together",
-      content: "If you're new and stuck on 10.10.10.x, post here with your handle and when you're on. Easier with two: one of you reads the files while the other keeps an eye on the trace.",
+      content: "Post here with your handle and when you're on. Everyone starts on the same boxes off the Training Gateway (10.10.10.1): the Relay (10.10.10.40) is a fine first hack on your own, but the Vault (10.10.10.50) only opens to a crew of two — both of you connected to the Gateway at once, one hacking while the other holds. Get in and you're both in. 'players' shows who's online; 'msg <name>' to pair up.",
     },
     {
       id: "hub.which_faction",
@@ -89,6 +89,43 @@ export const FORUM_THREAD_POOL: Record<ForumPoolKey, PoolThread[]> = {
       authorPersonality: "Explorer of dead infrastructure",
       title: "Who's on late?",
       content: "Night shift here. If you're online when the IX goes quiet, say so — it's a good time to map things without company.",
+    },
+  ],
+  // SEED3: The Recruiting Floor. The faction leaders' pitches are stocked
+  // separately (content/recruiting.ts LEADER_PITCHES); these are the floor's
+  // own threads, from players weighing it up.
+  recruiting: [
+    {
+      id: "recruiting.how_joining_works",
+      pinned: true,
+      authorHandle: "floor_warden",
+      authorPersonality: "Neutral, dry steward of the recruiting floor who has seen every faction's sales pitch",
+      title: "How joining works (read this first)",
+      content: "Every faction that recruits in the open has a pinned pitch here, from the top.\n\nAsk a question in a faction's thread, or name the faction in your own post: Garrison, dotHackers or CyberCorp. Their people answer.\n\nJoin:     faction join <name>\nCompare:  faction list\nLeave:    faction leave (it costs you standing)\n\nYou can stay neutral. Plenty do.",
+    },
+    {
+      id: "recruiting.help_me_pick",
+      authorHandle: "quiet_kestrel",
+      authorPersonality: "Nervous beginner",
+      title: "Garrison or dotHackers? Can't decide",
+      content: "Garrison sounds safe but boring. dotHackers sounds fun but I don't want to get traced every night. What's it actually like day to day?",
+      replies: [
+        { authorHandle: "packet_pusher", authorPersonality: "Patient veteran", content: "Garrison hands you missions with a briefing. dotHackers hands you a target and a shrug. Depends whether you like homework." },
+      ],
+    },
+    {
+      id: "recruiting.corp_pay",
+      authorHandle: "scrap_kid",
+      authorPersonality: "Haggles over everything",
+      title: "Anyone actually joined CyberCorp? What's the pay like?",
+      content: "The pitch says competitive compensation. Competitive with what? Has anyone done the onboarding and lived?",
+    },
+    {
+      id: "recruiting.neutral",
+      authorHandle: "netrunner_anon",
+      authorPersonality: "Cautious independent hacker",
+      title: "Staying neutral, AMA",
+      content: "No faction, six months. You lose the backup, you keep every door open. Ask me anything about going it alone.",
     },
   ],
   tech: [
@@ -406,6 +443,7 @@ export function forumPoolKey(forum: { isHoneypot: boolean; category: string; fac
     if (f.includes("cyber")) return "cybercorp";
   }
   if (forum.category === "public") return "hub";
+  if (forum.category === "recruitment") return "recruiting";
   if (forum.category === "tech") return "tech";
   if (forum.category === "underground" || forum.category === "darkweb") return "market";
   return "general";

@@ -544,6 +544,52 @@ expand CyberCorp's market dominance and acquire valuable data.`,
     },
   });
 
+  // SEED3: shared starter targets — the same two boxes for every player, off
+  // the Training Gateway, so new players meet each other on the way in. The
+  // Relay is a first solo hack; the Vault opens only to a crew of two
+  // (accessRules `crew`, enforced by HackService.crewCheck): both connected
+  // to the Gateway at once. `update` sets the fields that make them what they
+  // are, so an already-seeded world gets them too.
+  const trainingRelay = await prisma.gameServer.upsert({
+    where: { ipAddress: "10.10.10.40" },
+    update: { isPublic: true, accessMethod: "hackable", securityLevel: 1 },
+    create: {
+      name: "Training Relay",
+      ipAddress: "10.10.10.40",
+      type: "tutorial",
+      role: "router",
+      networkId: trainingNetwork.id,
+      securityLevel: 1,
+      firewallLevel: 1,
+      encryptionLevel: 0,
+      discoveryLevel: 0,
+      isOnline: true,
+      isPublic: true,
+      accessMethod: "hackable",
+      maxConnections: 20,
+    },
+  });
+  const trainingVault = await prisma.gameServer.upsert({
+    where: { ipAddress: "10.10.10.50" },
+    update: { isPublic: true, accessMethod: "hackable", securityLevel: 1, accessRules: [{ type: "crew", value: 2 }] },
+    create: {
+      name: "Training Vault",
+      ipAddress: "10.10.10.50",
+      type: "tutorial",
+      role: "database",
+      networkId: trainingNetwork.id,
+      securityLevel: 1,
+      firewallLevel: 1,
+      encryptionLevel: 0,
+      discoveryLevel: 0,
+      isOnline: true,
+      isPublic: true,
+      accessMethod: "hackable",
+      accessRules: [{ type: "crew", value: 2 }],
+      maxConnections: 20,
+    },
+  });
+
   // --- Standalone servers (not part of faction networks) ---
 
   const corporateServer = await prisma.gameServer.upsert({
@@ -1228,8 +1274,10 @@ expand CyberCorp's market dominance and acquire valuable data.`,
     },
   });
 
+  // Counted, not written down: this said "34" as a literal while the seed
+  // made 38 (and 40 since SEED3's shared training targets).
   console.log(
-    "  [OK] Created 34 servers across 6 networks + internet exchange",
+    `  [OK] Created ${await prisma.gameServer.count({ where: { isPlayerHome: false } })} servers across ${await prisma.network.count()} networks + internet exchange`,
   );
 
   // ============================================================
@@ -1389,7 +1437,7 @@ expand CyberCorp's market dominance and acquire valuable data.`,
   });
 
   console.log(
-    `  [OK] Public: ${publicOpenServers.length + publicHackableServers.length + 1}, Private: ${privateServers.length}`,
+    `  [OK] Public: ${await prisma.gameServer.count({ where: { isPlayerHome: false, isPublic: true } })}, Private: ${await prisma.gameServer.count({ where: { isPlayerHome: false, isPublic: false } })}`,
   );
   console.log(
     "  [OK] Access keys generated (will be planted during content provisioning)",
@@ -1484,6 +1532,10 @@ expand CyberCorp's market dominance and acquire valuable data.`,
     "lan",
     2,
   );
+  // SEED3: the shared targets hang off the Gateway — the Vault ONLY off it, so
+  // the Gateway is where a crew stands.
+  await link(trainingGateway.id, trainingRelay.id, trainingNetwork.id, "lan", 2);
+  await link(trainingGateway.id, trainingVault.id, trainingNetwork.id, "lan", 2);
 
   // Garrison Defense Grid internal links
   await link(garrisonGw.id, garrisonFw.id, garrisonNetwork.id, "lan", 5);
@@ -1568,6 +1620,8 @@ expand CyberCorp's market dominance and acquire valuable data.`,
     { ...trainingArchive, factionId: null },
     { ...trainingComms, factionId: null },
     { ...trainingFirewall, factionId: null },
+    { ...trainingRelay, factionId: null },
+    { ...trainingVault, factionId: null },
     // Standalone
     { ...corporateServer, role: "general", factionId: null },
     { ...undergroundServer, role: "general", factionId: null },
@@ -1728,6 +1782,39 @@ NOTES=Use for emergency bypass when firewall is unresponsive.
     console.log("  [OK] Firewall credentials planted on Training Gateway");
   } else {
     console.log("  [WARN] Could not find config directory on Training Gateway");
+  }
+
+  // --- SEED3: the Training Vault says what it is, to whoever gets in ---
+  const vaultData = await prisma.fileSystemNode.findFirst({
+    where: { serverId: trainingVault.id, name: "data", type: "directory", parentId: { not: null } },
+  });
+  if (vaultData) {
+    const exists = await prisma.fileSystemNode.findFirst({ where: { serverId: trainingVault.id, parentId: vaultData.id, name: "crew_manifest.txt" } });
+    if (!exists) {
+      await prisma.fileSystemNode.create({
+        data: {
+          serverId: trainingVault.id,
+          parentId: vaultData.id,
+          name: "crew_manifest.txt",
+          type: "file",
+          size: 420,
+          permissions: DEFAULT_PERMISSIONS,
+          content: `TRAINING VAULT — CREW MANIFEST
+
+If you are reading this, you did not do it alone.
+
+This lock only gives while two people hold the Gateway (10.10.10.1) at
+once: one runs the hack, the other stays connected and keeps the door
+open. Walk away mid-hack and the lock resets.
+
+Every crew that opens it is in — all of you, not just the one typing.
+The bigger nets out there work the same way. Remember who stood with you.`,
+        },
+      });
+    }
+    console.log("  [OK] Crew manifest planted on Training Vault");
+  } else {
+    console.log("  [WARN] Could not find /data directory on Training Vault");
   }
 
   // --- Silver Tower: DNS pointer on CyberCorp DNS ---
@@ -1921,6 +2008,25 @@ rm -rf /var/log/auth.log`,
     },
   });
   console.log(`  [OK] Forum: ${hubForum.name} (public hub)`);
+
+  // SEED3: The Recruiting Floor. Faction boards are members-only (FA), so
+  // this is where a new player meets the factions: each leader's pitch is
+  // pinned at boot (content/recruiting.ts) and the leaders answer recruits.
+  const recruitingForum = await prisma.forum.upsert({
+    where: { url: "recruiting.pub" },
+    update: {},
+    create: {
+      name: "The Recruiting Floor",
+      url: "recruiting.pub",
+      description: "Every faction that recruits in the open, in one room. Ask them anything.",
+      category: "recruitment",
+      securityLevel: 1,
+      isHoneypot: false,
+      isActive: true,
+      requiresProxy: false,
+    },
+  });
+  console.log(`  [OK] Forum: ${recruitingForum.name} (faction recruitment)`);
 
   const undergroundForum = await prisma.forum.upsert({
     where: { url: "underground.onion" },

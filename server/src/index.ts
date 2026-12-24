@@ -280,6 +280,15 @@ function wireServiceEvents(storyProgression: StoryProgressionService): void {
   // one — the only setter is the superseded first-boot populator — so this is
   // correct but dormant until story content exists. Tracked in PLAN.
   const forumService = getService<ForumService>(FORUM_SERVICE);
+  // SEED3: a player who posts or replies is answered by an NPC (the AI, or
+  // the forum's answer pool). Deferred: the answer must not hold up the
+  // player's own command, and its AI call can take seconds.
+  forumService.on("forum:post_created", (e: { postId: string; userId: string; content: string }) => {
+    defer(() => forumService.content.answerPlayer({ postId: e.postId, playerId: e.userId, content: e.content }), "NPC answer error on forum:post_created");
+  });
+  forumService.on("forum:reply_created", (e: { postId: string; replyId: string; userId: string; content: string }) => {
+    defer(() => forumService.content.answerPlayer({ postId: e.postId, replyId: e.replyId, playerId: e.userId, content: e.content }), "NPC answer error on forum:reply_created");
+  });
   forumService.access.on("story:post-read", (data: StoryPostReadEvent) => {
     defer(() => storyProgression.recordEvent({
       type: "story_post_read",
@@ -350,6 +359,18 @@ function wireServiceEvents(storyProgression: StoryProgressionService): void {
     // evidence and what the defences did, and persists. See alertVictim.
   });
 
+  // SEED3: a crew breach — tell everyone who stood by that they are in too.
+  hackService.on("hack:crew_breach", (data: { attackerName: string; memberIds: string[]; serverName: string; targetIp: string; accessLevel: number }) => {
+    for (const id of data.memberIds) {
+      io.to(`player:${id}`).emit("command:result", {
+        success: true,
+        output: `[CREW] ${data.attackerName} cracked ${data.serverName} — the crew is in (access ${data.accessLevel}/10). Try: connect ${data.targetIp}`,
+        suggestedCommand: `connect ${data.targetIp}`,
+        soundEvent: "success",
+        timestamp: new Date(),
+      });
+    }
+  });
   hackService.on("ids_alert", (data: IdsAlertEvent) => {
     defer(() => dynamicContent.processEvent("ids_alert", data), "Dynamic content error on ids_alert");
     // Push IDS alert to player via Socket.IO
@@ -661,6 +682,10 @@ function wireServiceEvents(storyProgression: StoryProgressionService): void {
   const msgSvc = getService<MessageService>(MESSAGE_SERVICE);
   msgSvc.onPrivateMessageSent((senderId, recipientId, content, subject) => {
     defer(() => tutorialService.handlePlayerReply(senderId, recipientId, content, subject), "Tutorial reply handler error");
+  });
+  // SEED3: a forum NPC who is DMed answers (deferred: an AI call).
+  msgSvc.onPrivateMessageSent((senderId, recipientId, content, subject) => {
+    defer(() => getService<ForumService>(FORUM_SERVICE).content.answerDirectMessage({ senderId, recipientId, content, ...(subject ? { subject } : {}) }), "NPC DM answer error");
   });
 
   logger.info("✅ Tutorial service initialized");

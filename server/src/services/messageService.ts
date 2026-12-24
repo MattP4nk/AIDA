@@ -87,6 +87,15 @@ export type { ChatContact } from "../../../shared/types/commandData";
 
 // ==================== MESSAGE SERVICE CLASS ====================
 
+/** A post-send hook: the message as sent, in plaintext, and its id. */
+export type MessageSentCallback = (
+  senderId: string,
+  recipientId: string,
+  content: string,
+  subject: string | undefined,
+  meta: { messageId: string },
+) => void;
+
 @injectable()
 export class MessageService {
   private deliveryQueue: Map<string, QueuedMessage[]> = new Map();
@@ -94,14 +103,7 @@ export class MessageService {
   private missionIntegration: MissionIntegrationService | null = null;
 
   // Post-send hooks — called after a private message is successfully sent
-  private messageSentCallbacks: Array<
-    (
-      senderId: string,
-      recipientId: string,
-      content: string,
-      subject?: string,
-    ) => void
-  > = [];
+  private messageSentCallbacks: Array<MessageSentCallback> = [];
 
   constructor(
     @inject(LOGGER) private logger: Logger,
@@ -136,14 +138,7 @@ export class MessageService {
    * Register a callback to be invoked after any private message is sent.
    * Used by TutorialService to intercept messages to The Architect.
    */
-  onPrivateMessageSent(
-    callback: (
-      senderId: string,
-      recipientId: string,
-      content: string,
-      subject?: string,
-    ) => void,
-  ): void {
+  onPrivateMessageSent(callback: MessageSentCallback): void {
     this.messageSentCallbacks.push(callback);
   }
 
@@ -367,14 +362,11 @@ export class MessageService {
         );
       }
 
-      // Fire post-send hooks (e.g., tutorial system listens for messages to AI personas)
-      for (const cb of this.messageSentCallbacks) {
-        try {
-          cb(senderId, recipientId, finalContent, filteredSubject);
-        } catch {
-          // Hook errors should not break message sending
-        }
-      }
+      // Fire post-send hooks (the tutorial's Architect, SEED3's NPC answers).
+      // The PLAINTEXT (after censorship): `finalContent` is the ciphertext
+      // when the player encrypted, so a hook matching words (the tutorial's
+      // isTrainingRelatedMessage) read gibberish.
+      this.runSentHooks(senderId, recipientId, filteredContent, filteredSubject, message.id);
 
       return {
         success: true,
@@ -526,6 +518,32 @@ export class MessageService {
         error: error.message,
       };
     }
+  }
+
+  /** Post-send hooks, for a message that reached its recipient. Never throws. */
+  private runSentHooks(senderId: string, recipientId: string, plaintext: string, subject: string, messageId: string): void {
+    for (const cb of this.messageSentCallbacks) {
+      try {
+        cb(senderId, recipientId, plaintext, subject, { messageId });
+      } catch (err) {
+        this.logger.warn({ err, messageId }, "Post-send message hook failed");
+      }
+    }
+  }
+
+  /**
+   * SEED3: a forum NPC's direct message to a player — its answer to their
+   * DM (ForumContentService.answerDirectMessage). Like sendAIMessage it skips
+   * the player-side checks (mute, censorship, moderation): the sender is the
+   * world, and its per-player rate is answerDirectMessage's to bound.
+   */
+  async sendNpcMessage(npcUserId: string, recipientId: string, subject: string, content: string): Promise<string> {
+    const message = await prisma.message.create({
+      data: { senderId: npcUserId, recipientId, subject, content, isRead: false, isEncrypted: false, messageType: "private" },
+    });
+    const delivered = await this.deliverMessageRealtime(message.id, recipientId);
+    if (!delivered) this.queueMessage(recipientId, { messageId: message.id, timestamp: new Date() });
+    return message.id;
   }
 
   /**
@@ -1666,6 +1684,16 @@ export class MessageService {
     if (this.missionIntegration) {
       await this.missionIntegration.onMessageSent(message.senderId, message.recipientId, message.id);
     }
+    // SEED3: the post-send hooks too — a held DM to the Architect or a forum
+    // NPC, once released, was delivered and never answered. Plaintext, as on
+    // the send path.
+    const plaintext = !message.isEncrypted
+      ? message.content
+      : message.encryptionKey
+        ? await decryptContent(message.content, message.encryptionKey).catch(() => null)
+        : null;
+    if (plaintext !== null) this.runSentHooks(message.senderId, message.recipientId, plaintext, message.subject, message.id);
+    else this.logger.warn({ messageId }, "Released message could not be decrypted — post-send hooks not run");
     this.logger.info({ messageId }, "Held message released by admin review");
     return true;
   }

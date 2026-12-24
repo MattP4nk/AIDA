@@ -8,7 +8,10 @@
     "factionService.on(faction:member_left)",
     "factionService.on(faction:rank_achieved)",
     "factionService.on(faction:reputation_changed)",
+    "forumService.on(forum:post_created)",
+    "forumService.on(forum:reply_created)",
     "hackService.on(hack:attempt)",
+    "hackService.on(hack:crew_breach)",
     "hackService.on(hack:detected)",
     "hackService.on(ids_alert)",
     "hackService.on(player:levelup)",
@@ -33,6 +36,9 @@
     "CONTENT_QUEUE_SERVICE",
     "EVENT_SERVICE",
     "FACTION_SERVICE",
+    "FORUM_SERVICE",
+    "FORUM_SERVICE",
+    "FORUM_SERVICE",
     "FORUM_SERVICE",
     "FORUM_SERVICE",
     "GAME_STATE_MANAGER",
@@ -60,5 +66,5 @@
     "FRAGMENT_RESPAWN_CHECK_INTERVAL_MS",
     "NOTIFICATION_PURGE_INTERVAL_MS"
   ],
-  "deferCount": 43
+  "deferCount": 47
 }

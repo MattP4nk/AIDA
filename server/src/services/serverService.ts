@@ -917,9 +917,9 @@ class ServerService {
         // The body of this update used to be entirely commented out, which is
         // why reconnecting kept a STALE accessLevel. Take the max rather than
         // overwriting: `canAccessServer` derives a level from skill vs
-        // encryption, while `hackService` writes an EARNED one — a plain
-        // assignment would silently demote a player who had hacked their way to
-        // a higher level than travelling there grants.
+        // encryption, and a plain assignment would demote a player to it.
+        // (This said `hackService` writes an EARNED level here. It never did —
+        // it writes a separate inactive row, since SEED3: recordEntry.)
         const mergedAccess = Math.max(
           existingConnection.accessLevel,
           accessCheck.accessLevel,

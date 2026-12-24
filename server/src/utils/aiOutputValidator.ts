@@ -504,7 +504,11 @@ export function validateForumReply(parsed: any): ValidatedForumReply | null {
     return null;
   }
 
-  if (!isNonEmptyString(parsed.reply, 5)) {
+  // "PASS" is the prompt's own way to decline, and four characters: the
+  // 5-character minimum rejected it as malformed, so every decline was
+  // retried until the budget ran out and the fallback was served (SEED3).
+  const passed = typeof parsed.reply === "string" && parsed.reply.trim().toUpperCase() === "PASS";
+  if (!passed && !isNonEmptyString(parsed.reply, 5)) {
     logInvalid("ForumReply", "reply too short or missing");
     return null;
   }
