@@ -17,6 +17,31 @@ import { successResult, errorResult } from "./helpers";
 import { fragments } from "./deps";
 
 
+/**
+ * The categories `help` lists, in order. A module's `category` that is not
+ * here never appears in `help` — its commands run, but nobody finds them.
+ * `admin` is absent on purpose: moderator-and-up only, never advertised.
+ */
+const HELP_CATEGORIES: ReadonlyArray<{ name: string; desc: string }> = [
+  { name: "system", desc: "File operations and navigation" },
+  { name: "file", desc: "Advanced file operations" },
+  { name: "text", desc: "grep, find, head, tail, wc, sort, uniq" },
+  { name: "process", desc: "Process and resource management" },
+  { name: "math", desc: "Mathematics and calculations" },
+  { name: "network", desc: "Network and connection tools" },
+  { name: "social", desc: "Communication and messaging" },
+  { name: "player", desc: "Status, skills, and intel reporting" },
+  { name: "faction", desc: "Faction membership and management" },
+  { name: "mission", desc: "Missions, stories, and objectives" },
+  { name: "shop", desc: "Shop, inventory, and equipment" },
+  { name: "hack", desc: "Hacking and exploitation tools" },
+  { name: "file_access", desc: "Hidden file detection and encryption cracking" },
+  { name: "fragment", desc: "AIDA fragment powers (Sword, Collar, Key)" },
+  { name: "alias", desc: "Identity alias management" },
+  { name: "defense", desc: "Home server defenses" },
+  { name: "help", desc: "Help and documentation" },
+];
+
 export class HelpCommandsModule implements CommandModule {
   public category = "help";
   public commands: Set<string> = new Set(["help", "man", "history", "stats"]);
@@ -124,24 +149,7 @@ export class HelpCommandsModule implements CommandModule {
     }>,
     knowsAboutAida: boolean = false,
   ): CommandResult {
-    const categories = [
-      { name: "system", desc: "File operations and navigation" },
-      { name: "file", desc: "Advanced file operations" },
-      { name: "process", desc: "Process and resource management" },
-      { name: "math", desc: "Mathematics and calculations" },
-      { name: "network", desc: "Network and connection tools" },
-      { name: "social", desc: "Communication and messaging" },
-      { name: "player", desc: "Status, skills, and intel reporting" },
-      { name: "faction", desc: "Faction membership and management" },
-      { name: "mission", desc: "Missions, stories, and objectives" },
-      { name: "shop", desc: "Shop, inventory, and equipment" },
-      { name: "hack", desc: "Hacking and exploitation tools" },
-      { name: "file_access", desc: "Hidden file detection and encryption cracking" },
-      ...(knowsAboutAida ? [{ name: "fragment", desc: "AIDA fragment powers (Sword, Collar, Key)" }] : []),
-      { name: "alias", desc: "Identity alias management" },
-      { name: "defense", desc: "Home server defenses" },
-      { name: "help", desc: "Help and documentation" },
-    ];
+    const categories = HELP_CATEGORIES.filter((c) => c.name !== "fragment" || knowsAboutAida);
 
     // Count unlocked commands per category
     const categoryCounts: Record<string, number> = {};
@@ -197,22 +205,10 @@ export class HelpCommandsModule implements CommandModule {
     );
 
     if (categoryCommands.length === 0) {
-      const validCategories = [
-        "system",
-        "file",
-        "process",
-        "math",
-        "network",
-        "social",
-        "player",
-        "faction",
-        "mission",
-        "shop",
-        "hack",
-        "alias",
-        "defense",
-        "help",
-      ];
+      // Derived from the same list the category overview shows. It was a
+      // second hand-kept copy, and had already lost `file_access` (2026-12-24).
+      // `fragment` stays out: it is gated behind AIDA discovery.
+      const validCategories = HELP_CATEGORIES.map((c) => c.name).filter((n) => n !== "fragment");
       return errorResult(
         `Unknown category: ${category}\n\n` +
         `Available categories: ${validCategories.join(", ")}\n\n` +

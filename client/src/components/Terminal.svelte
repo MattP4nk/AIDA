@@ -78,6 +78,13 @@
         "mv",
         "echo",
         "write",
+        "grep",
+        "wc",
+        "head",
+        "tail",
+        "sort",
+        "uniq",
+        "find",
         "scan",
         "servers",
         "connect",
@@ -848,7 +855,14 @@
             // Determine render speed: server renderMode > user setting
             const renderSpeed = result.renderMode || $settings.typewriterSpeed;
 
-            if (activeTabId) {
+            // A failure that printed nothing is `grep` finding no match (exit
+            // 1) or `grep -q`: a shell shows nothing and does not beep. It was
+            // drawn as an empty red ✖ row with the error sound (Phase 9 step 4).
+            const silentFailure = !result.success && resultOutput === "";
+
+            if (silentFailure) {
+                // nothing to draw
+            } else if (activeTabId) {
                 // Typewriter only works with local outputLines — for tabs, render to tab store directly
                 terminalTabsStore.addOutputLine(activeTabId, resultOutput, resultType);
             } else {
@@ -865,7 +879,7 @@
                 if (typeof sfn === "function") sfn();
             } else if (result.success) {
                 sound.success();
-            } else {
+            } else if (!silentFailure) {
                 sound.error();
             }
 

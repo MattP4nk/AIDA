@@ -24,6 +24,7 @@ import { AliasCommandsModule } from "./aliasCommands";
 import { AdminCommandsModule } from "./adminCommands";
 import { DefenseCommandsModule } from "./defenseCommands";
 import { FileAccessCommandsModule } from "./fileAccessCommands";
+import { TextCommandsModule } from "./textCommands";
 
 /** All registered module constructors in load order. */
 const MODULE_CONSTRUCTORS: Array<new () => CommandModule> = [
@@ -44,6 +45,7 @@ const MODULE_CONSTRUCTORS: Array<new () => CommandModule> = [
   AdminCommandsModule,
   DefenseCommandsModule,
   FileAccessCommandsModule,
+  TextCommandsModule,
 ];
 
 /** Create all command module instances. */

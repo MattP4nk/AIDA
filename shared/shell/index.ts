@@ -43,3 +43,5 @@ export {
   type AppliedCompletion,
   type CommandWordSpan,
 } from "./complete";
+
+export { globMatch, type GlobOptions } from "./glob";

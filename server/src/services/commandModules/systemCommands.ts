@@ -9,10 +9,8 @@ import {
   successResult,
   errorResult,
 } from "./helpers";
-import { VAULT_PAYLOAD_FILENAME, AIDA_FILE_PREFIX } from "../../config/gameBalance";
-import { redactSensitiveContent } from "../../utils/contentRedaction";
-import { darknetDiscovery, darknetDungeons, fragments, users } from "./deps";
-import logger from "../../logger";
+import { viewerRedactor, censorForViewer, fileReadRewards, CENSOR_UNAVAILABLE } from "./fileView";
+import { users } from "./deps";
 
 
 export class SystemCommandsModule implements CommandModule {
@@ -400,150 +398,23 @@ export class SystemCommandsModule implements CommandModule {
         return errorResult(`cat: ${filename}: ${result.message}`);
       }
 
-      let output = result.data?.content || "";
+      // Content redaction: garble AIDA mentions, emails, classified terms —
+      // off the home server only. Shared with the text utilities (fileView.ts).
+      let output = await viewerRedactor(context, serverId)(result.data?.content || "");
 
-      // ── Content redaction: garble AIDA mentions, emails, classified terms ──
-      // Skip redaction on the player's home server (downloaded/decrypted copies are clean)
-      {
-      const currentSession = getSession(context);
-      const isHomeServer = serverId === currentSession?.homeServerId;
-
-      if (!isHomeServer) {
-        // Get player's crypto skill for partial reveals
-        let cryptoSkill = 0;
-        try {
-          const progress = await context.playerProgress.get(context.userId);
-          cryptoSkill = progress?.cryptography ?? 0;
-        } catch (err) { logger.warn({ err }, "systemCommands.handleReadFile: non-critical step failed"); }
-
-        output = redactSensitiveContent(output, {
-          skipRedaction: false,
-          cryptoSkill,
-        });
-      }
-      } // end redaction block
-
-      // DarkNet vault conquest: reading vault payload triggers reward
-      if (filename === VAULT_PAYLOAD_FILENAME) {
-        try {
-          const dungeonService = darknetDungeons();
-          const conquest = await dungeonService.conquerVault(
-            context.userId,
-            serverId,
-          );
-          if (conquest.conquered && conquest.reward) {
-            const rewardLines = [
-              "",
-              "╔══════════════════════════════════════════╗",
-              "║        ⚡ VAULT CONQUERED ⚡             ║",
-              "╠══════════════════════════════════════════╣",
-              `║  Reward: ${String(conquest.reward.type).replace(/_/g, " ").toUpperCase().padEnd(30)}║`,
-              "║                                          ║",
-              "║  The signal shifts. This network will    ║",
-              "║  collapse. A new path will emerge...     ║",
-              "║                                          ║",
-              "║           — The Architect                ║",
-              "╚══════════════════════════════════════════╝",
-            ];
-            output += "\n" + rewardLines.join("\n");
-          }
-        } catch (err) {
-          // Never fails the read — but a failure is logged, not hidden.
-          logger.warn({ err, userId: context.userId }, "cat: dungeon reward check failed");
-        }
-      }
-
-      // DarkNet discovery: reading AIDA-related files triggers discovery check
-      if (filename.startsWith(AIDA_FILE_PREFIX) || filename.endsWith(AIDA_FILE_PREFIX)) {
-        try {
-          const darknetService = darknetDiscovery();
-          const discovered = await darknetService.checkDiscoveryTrigger(
-            context.userId,
-            {
-              type: "hidden_file",
-              metadata: { filename, serverId },
-            },
-          );
-          if (discovered) {
-            output +=
-              "\n\n[SYSTEM] Something shifted in the network. A new faction has appeared in your faction list...";
-          }
-        } catch (err) {
-          // Never fails the read — but a failure is logged, not hidden.
-          logger.warn({ err, userId: context.userId }, "cat: darknet discovery check failed");
-        }
-      }
-
-      // Key fragment discovery: check if this server contains a fragment
-      try {
-        const keyFragmentService = fragments();
-        const fragmentResult = await keyFragmentService.checkServerFragment(
-          context.userId,
-          serverId,
-        );
-        if (fragmentResult.claimed && fragmentResult.fragment) {
-          const frag = fragmentResult.fragment;
-          output +=
-            "\n\n" +
-            "╔══════════════════════════════════════════╗\n" +
-            "║       ◆ FRAGMENT CLAIMED ◆              ║\n" +
-            "╠══════════════════════════════════════════╣\n" +
-            `║  ${String(frag.name).padEnd(38)}║\n` +
-            `║  Type: ${String(frag.keyType).toUpperCase().padEnd(33)}║\n` +
-            "║                                          ║\n" +
-            "║  You now hold this piece of AIDA.        ║\n" +
-            "║  Use 'fragments' to view your holdings.  ║\n" +
-            "╚══════════════════════════════════════════╝";
-        } else if (!fragmentResult.claimed && fragmentResult.currentHolder) {
-          output +=
-            "\n\n[INTEL] This server contains an AIDA fragment, but it is already held by " +
-            fragmentResult.currentHolder +
-            ". Hack their home server to steal it, or negotiate a trade.";
-        }
-      } catch (err) {
-        // Never fails the read — but a failure is logged, not hidden.
-        logger.warn({ err, userId: context.userId }, "cat: fragment discovery check failed");
-      }
-
-      // Access key hint: tell the player this file contains credentials
-      try {
-        const keyServers = await context.fileService.scanForAccessKeys(
-          result.data?.content || "",
-          serverId,
-        );
-        if (keyServers.length > 0) {
-          const serverList = keyServers.join(", ");
-          output +=
-            "\n\n" +
-            "┌──────────────────────────────────────────┐\n" +
-            "│  [!] CREDENTIALS DETECTED                │\n" +
-            "│                                          │\n" +
-            `│  This file contains access keys for:     │\n` +
-            `│    ${serverList.padEnd(38)}│\n` +
-            "│                                          │\n" +
-            "│  Use 'download " + filename.split("/").pop()?.padEnd(25, " ") + "' │\n" +
-            "│  to save and unlock access.              │\n" +
-            "└──────────────────────────────────────────┘";
-        }
-      } catch (err) {
-        // Never fails the read — but a failure is logged, not hidden.
-        logger.warn({ err, userId: context.userId }, "cat: access key scan failed");
-      }
+      // What reading THIS file earns (vault, .aida discovery, fragment,
+      // credentials hint) — shared with the text utilities, so `head` earns
+      // exactly what `cat` earns (maintainer's call, 2026-12-24).
+      output += (await fileReadRewards(context, serverId, filePath, result.data?.content || "")).join("");
 
       // Apply censorship filtering to file content on faction-owned servers
       try {
-        const { filterContentOrThrow } = await import("../censorshipService");
-        output = await filterContentOrThrow(output, {
-          userId: context.userId,
-          serverId,
-        });
+        output = await censorForViewer(context, serverId, output);
       } catch {
         // A9: FAIL CLOSED, and on a READ path the reasoning is even starker —
         // this filter REDACTS sensitive content, so passing through on failure
         // hands the player exactly what censorship exists to withhold.
-        return errorResult(
-          "Unable to verify file contents right now. Try again shortly.",
-        );
+        return errorResult(CENSOR_UNAVAILABLE);
       }
 
       return successResult(output);

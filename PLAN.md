@@ -5907,7 +5907,8 @@ a shell, because nothing is ever handed to a shell.
       `{success}` — it just isn't exposed or composable.
 - [ ] **Globbing.** `rm log_*`, `cat *.conf`, `download data_??.dat`. Expand in the FS layer where
       `resolvePath` already walks the tree.
-- [ ] **Text utilities that make pipes worth having:** `grep` (the hacker verb), `wc`, `head`,
+- [~] **Text utilities that make pipes worth having — DONE 2026-12-24 except `diff`, `stat`**
+      (SHELL_DESIGN §11 step 4; entry "Phase 9 step 4" below): `grep` (the hacker verb), `wc`, `head`,
       `tail`, `sort`, `uniq`, `find`, `diff`, `stat`. Cheap to implement against the virtual FS,
       and each one multiplies the value of the pipe work.
 - [ ] **Readline keybindings:** Ctrl+A/E (line start/end), Ctrl+W (delete word), Ctrl+K (kill to
@@ -5984,7 +5985,8 @@ Tokenizer → completion → text utilities → pipes/redirection → streaming 
 readline/keys → man/paging → env/rc/scripting. The tokenizer genuinely gates the rest; almost
 everything else composes once it exists.
 
-Done so far: tokenizer (2026-08-30), completion (2026-12-24). **Next: text utilities.**
+Done so far: tokenizer (2026-08-30), completion (2026-12-24), text utilities (2026-12-24, all
+but `diff`/`stat`). **Next: pipes + redirection** (SHELL_DESIGN §11 step 5).
 
 ### Phase 9 step 3 — argument tab completion (2026-12-24)
 
@@ -6061,6 +6063,92 @@ test directly after the suggested-command block and a single write to `tabMatche
 Paths complete on whichever server the session is on (`currentServerId`, else home), so they
 follow `connect`. Not done: flags, and globs (step 7). Commands not in `ARG_KINDS` complete
 nothing on purpose — better silence than a wrong guess.
+
+### Phase 9 step 4 — text utilities (2026-12-24)
+
+`grep`, `wc`, `head`, `tail`, `sort`, `uniq`, `find` — new module `commandModules/textCommands.ts`,
+category `text`. No pipes yet (step 5), so each reads file operands; but each is written against
+the stream interface, so step 5 hands them a stdin without touching them.
+
+- **`services/shell/stream.ts`** — `ShellIO {stdin, stdout, stderr, fs, signal}`, `StreamCommand
+  {run(argv, io) → exit code}`, and `runStandalone` (stdin null; stdout+stderr interleaved into one
+  `CommandResult`; **`exitCode` set**, so grep's 1 "no match" vs 2 "trouble" reaches the client;
+  output capped at 2000 lines with a "[N more lines not shown]" note). Differs from SHELL_DESIGN
+  §6.2 on purpose: `fs` instead of `serverId` + context (the only way a utility can read), no
+  `env` until step 10.
+- **`commandModules/fileView.ts`** — **the security half.** `cat`'s redaction and censorship lived
+  inline in `cat`, not in `readFile`. A utility reading through `readFile` alone would have shown
+  what they withhold, and `grep -c AIDA` / `grep -l` would answer questions about redacted text
+  without printing it. Both transforms are now `viewerRedactor` / `censorForViewer`, used by `cat`
+  and by `playerShellFs` (the utilities' `fs`): every read is readFile → redaction → censorship
+  (FAIL CLOSED), and matching runs on the result. readFile's own side effects (mission `read`
+  objectives, honeypot alerts, access log) come along for free.
+- **`services/shell/safeRegex.ts`** — grep's matcher, NOT `RegExp`. A player's pattern runs on
+  the one event loop, and `(a+)+$` against a backtracking engine stalls every player. Thompson NFA
+  over state sets: cost ≤ line × states, states capped at 4000, `{n,m}` ≤ 255, and every step is
+  charged to a per-command budget (20M; grep reports "pattern too expensive" past it). ERE dialect
+  (`grep -E` is the default — `a|b`, `(x)+`, `{1,3}` work unescaped), plus `\d \w \s \b \< \>`,
+  POSIX classes, `-i -w -F`. No back-references (they cannot be linear).
+- **`services/shell/getopt.ts`** — short options with values (`-n 5`, `-n5`, `-k2`, `-e PAT`),
+  `-5` = `-n 5` for head/tail, GNU permutation. `parseArgs` has no short value options.
+- **`shared/shell/glob.ts`** — `globMatch` for `find -name`; two-pointer, no blow-up. Meant for
+  step 7.
+- **`services/shell/textUtils.ts`** — the seven. grep `-icvnlLrRwFEsHhq -e`; `-r` walks (hidden
+  files included, as `ls -a` shows them), **encrypted files are skipped and counted once** (what a
+  binary file is to GNU grep) instead of one error each, stops at 200 files / 200 directories.
+  wc `-lwc` (a last line without a newline counts; chars include one newline per line). head/tail
+  `-n N`, `-N`, head `-n -K`, tail `-n +K`, headers for several files. sort `-rnuf -k N[,M] -t C`
+  (C byte order; equal keys fall back to the whole line except under `-u`). uniq `-cdui` (a second
+  operand is refused — it would be an output file; that is redirection's job). find `PATH...
+  -name -iname -type f|d -maxdepth -mindepth`; a locked directory is printed, then reported.
+  GNU exit codes and the shell's wording (`head: x: No such file or directory`).
+- Completion: `ARG_KINDS` gained `{from, kind}` — grep's pattern is not a path, its files are;
+  find completes its start dir only. Client `KNOWN_COMMANDS` gained the seven.
+- **`help`**: categories were two hand-kept lists; the "unknown category" one had already lost
+  `file_access`. One `HELP_CATEGORIES` now, with `text` (without it the seven ran but `help`
+  never showed them). The golden master's `help` case was re-recorded for that line.
+- **Found on the way (pre-existing): `cat`'s name triggers compared the argument as typed**, so
+  `cat /vault_payload.enc` or `cat ./.aida_x` read the file and never conquered the vault /
+  triggered DarkNet discovery. Now the resolved path's basename.
+
+- **Found by the golden master (pre-existing): `calc` / `expr` / `math` were broken for every
+  expression.** `ExpressionEngine.evaluate` returned the raw value (`calc 2+2` → the NUMBER 4) as
+  command output and `formatCommandOutput`'s `.split` threw, so every calc answered "Command
+  execution failed" — and the golden baseline had recorded that as the expected output. Now
+  formatted like the engine's other branches; `ExpressionResult.result` typed `string | null` (the
+  `any` is what let a number through). Golden re-recorded: exactly the `help` line and `calc 2+2 → 4`.
+- **Client:** a failed result with no output (grep, no match) drew an empty red ✖ row and played
+  the error sound; now it draws nothing, as a shell does (`silentFailure` in Terminal.svelte).
+
+Harness `verify-phase9-text-utils.ts`, **122 checks**: the matcher (39 dialect cases, malformed
+patterns, the state cap, `(a+)+$` over 20k chars in ms, budget charging), getopt, globs, ~70
+exact-output cases over a fake filesystem (stdout, stderr and exit code each), stdin / early stop /
+Ctrl+C / output cap / exit codes, wiring, `cat`↔`head` parity in-process with stubbed services
+(redaction, censorship, fail closed, home exemption, hidden listing, the basename triggers, every
+reward from a utility with cat's exact output, fragment once, notices not data, find earns
+nothing), and end to end on the dev server. **30 controls RED** across the rounds (22 + calc + the client guard + 6 for the shared rewards; the first two trigger controls were superseded when the triggers moved into `fileReadRewards`). Browser-checked
+on the 8080 client: find, `grep -rn`, wc, `calc 2+2` → 4, `grep NEURAL /home/p9<Tab>`, `gr<Tab>`,
+`help text`, the silent no-match.
+
+Seen in the browser, not fixed: `grep PAT missing.txt real.txt` paints the real match red too —
+exit 2 makes the whole result an error, and the protocol has no separate stderr. Streaming output
+(step 8) is where stdout/stderr get their own channels.
+
+**DECIDED (maintainer, same day): "if head and cat do the same work they should get the same
+result."** `cat`'s four rewards (vault conquest, `.aida` discovery, the server's key fragment, the
+CREDENTIALS DETECTED hint) moved verbatim into `fileView.fileReadRewards(context, serverId, path,
+rawContent, once?)`, called by `cat` and by every utility read (`playerShellFs.readText`). The
+notices are NOT part of the text a read returns — `grep` must not match a CREDENTIALS box nor `wc`
+count it — so `playerShellFs` collects them (each once per command) and `TextCommandsModule`
+appends them after the output, censored, exactly where `cat` puts them: `head -n <all> f` prints
+byte-for-byte what `cat f` prints. The per-server fragment check runs once per command (`grep -r`
+over 200 files is one check). `find` reads no content and earns nothing. In a pipeline (step 5)
+the notices belong on the terminal, not in the pipe.
+
+Known, not this step: `ls | grep x` still degrades to the legacy split (pipes are step 5);
+Ctrl+C cannot interrupt a utility (the standalone signal never aborts — streaming/job control);
+`find -name *.log` works unquoted only because there is no globbing yet (step 7 will expand it
+first, as bash does — quote it).
 
 ---
 

@@ -25,10 +25,13 @@ export type ArgKind = "path" | "dir" | "ip" | "pid" | "shop_item" | "owned_item"
 
 /**
  * What each argument of a command is. A single kind covers every positional;
- * an array is by position (a hole: nothing to complete there). Commands that
+ * an array is by position (a hole: nothing to complete there); `{ from, kind }`
+ * is that kind from position `from` on (`grep PATTERN FILE...`). Commands that
  * are not listed complete nothing — better silence than a wrong guess.
  */
-export const ARG_KINDS: Record<string, ArgKind | Array<ArgKind | undefined>> = {
+export type ArgSpec = ArgKind | Array<ArgKind | undefined> | { from: number; kind: ArgKind };
+
+export const ARG_KINDS: Record<string, ArgSpec> = {
   // files and directories (systemCommands, fileCommands, hackCommands, fragments)
   ls: "path", cat: "path", rm: "path", cp: "path", mv: "path", touch: "path",
   cd: ["dir"], mkdir: ["dir"], breach: ["dir"], protect: ["dir"],
@@ -36,6 +39,10 @@ export const ARG_KINDS: Record<string, ArgKind | Array<ArgKind | undefined>> = {
   encrypt: ["path"], decrypt: ["path"],
   crack: ["path"], "crack.protected": ["path"], "crack.storm": ["path"],
   "collar.shield": ["path"], "fragment.crack": ["path"],
+  // text utilities (textCommands). find: only its starting directory — the
+  // words after a predicate are globs and types, not paths.
+  grep: { from: 1, kind: "path" }, wc: "path", head: "path", tail: "path", sort: "path", uniq: ["path"],
+  find: ["dir"],
   // hosts (networkCommands, hackCommands)
   connect: ["ip"], probe: ["ip"], traceroute: ["ip"], hack: ["ip"], exploit: ["ip"],
   backdoor: ["ip"], "backdoor.use": ["ip"], "backdoor.remove": ["ip"], rootkit: ["ip"],
@@ -63,7 +70,9 @@ export function argKindAt(ctx: CursorContext): ArgKind | null {
   if (!ctx.command || ctx.argIndex < 0) return null;
   const spec = ARG_KINDS[ctx.command];
   if (!spec) return null;
-  return (typeof spec === "string" ? spec : spec[ctx.argIndex]) ?? null;
+  if (typeof spec === "string") return spec;
+  if (Array.isArray(spec)) return spec[ctx.argIndex] ?? null;
+  return ctx.argIndex >= spec.from ? spec.kind : null;
 }
 
 const EMPTY = (ctx: CursorContext | null, cursor: number): CompletionReply =>

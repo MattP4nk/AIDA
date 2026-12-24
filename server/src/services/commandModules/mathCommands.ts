@@ -178,7 +178,7 @@ export class MathCommandsModule implements CommandModule {
       return errorResult(`Error: ${result.error}`);
     }
 
-    return successResult(result.result);
+    return successResult(result.result ?? "");
   }
 
   private async handleListVariables(
@@ -263,7 +263,7 @@ export class MathCommandsModule implements CommandModule {
 
     const result = engine.evaluate(`delete ${varName}`);
     return result.success
-      ? successResult(result.result)
+      ? successResult(result.result ?? "")
       : errorResult(result.error || "Failed to delete variable");
   }
 

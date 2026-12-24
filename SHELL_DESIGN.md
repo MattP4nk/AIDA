@@ -213,6 +213,13 @@ interface StreamCommand {
 }
 ```
 
+**As built (step 4, `server/src/services/shell/stream.ts`):** `io.fs` (a `ShellFs`: resolve /
+readText / list / stat) replaces `serverId` and the `ctx` argument — a utility reads files ONLY
+through it, so it cannot skip the permission + redaction + censorship path `cat` uses
+(`commandModules/fileView.ts`), and a harness can hand it a fake filesystem. `env` waits for step
+10. `run(argv, io)`; exit codes are GNU's (grep 1 = no match, 2 = trouble) and travel in
+`CommandResult.exitCode`.
+
 ### 6.3 The adapter
 
 ```ts
@@ -372,7 +379,7 @@ orientation is solid. Don't change it.
 | N5 | **`cd` with no argument goes to `/`, not home.** Every shell on earth sends you `$HOME`. | `systemCommands.ts:272` |
 | N6 | **`cd` prints `Changed directory to /x` on success.** Real shells are silent. With the typewriter effect, every navigation costs a line of scrollback and a beat of time. | `systemCommands.ts:290` |
 | N7 | **`ls` is one entry per line inside a drawn box.** A 30-file directory is 30+ lines plus borders, where a real `ls` is 4 dense columns. This is likely the single largest felt cost. | `systemCommands.ts:243` |
-| N8 | No `tree`, no `find` — verified, zero matches repo-wide. In a game *about* exploring filesystems, structure below the current level is invisible. | — |
+| N8 | No `tree`, no `find` — verified, zero matches repo-wide. **`find` DONE 2026-12-24 (§11 step 4); `tree` still missing.** In a game *about* exploring filesystems, structure below the current level is invisible. | — |
 | N9 | No `cd -`, no path completion. | — |
 | N10 | `ls -l` falls back to a literal `"rwxr-xr-x"` when permissions are absent, so the column can show fiction. | `systemCommands.ts:227` |
 
@@ -405,7 +412,8 @@ to `table()`, so the width is available today.
 7. **`tree [-L depth]`** — the highest-value *new* command for this game specifically. Exploring
    unfamiliar filesystems is the core loop; seeing structure without a dozen round-trips is a
    large quality-of-life win. Cap depth and node count.
-8. **`find` / `grep -r`** — the hacker verbs, and the payoff for the pipe work.
+8. **`find` / `grep -r`** — ✅ DONE 2026-12-24 (§11 step 4). The hacker verbs, and the payoff
+   for the pipe work. `tree` (item 7) is still open.
 9. **Path tab completion** (§11 step 3) — ✅ DONE 2026-12-24. The largest single fix, listed
    last only because it depended on the tokenizer.
 
@@ -440,7 +448,7 @@ touching the entry point of every command.
 | 1 | ✅ **DONE 2026-08-30** — lexer + parser + argv parsing in `shared/shell/` | quoting/escaping fixed G8 at the root; `ls -l`/`-a`, `rm -r`, `cp -r` work; `cat "a b.txt"` works |
 | 2 | ✅ **DONE (compatibility form)** — `tryShellParse()` in `commandProcessor`, single-command path only | Rather than a `SHELL_V2` flag, the rollout is **fallback-based**: non-simple ASTs and parse errors degrade to the legacy split, so no input can regress. Becomes a real executor at step 5. |
 | 3 | ✅ **DONE 2026-12-24** — tab completion using the shared lexer for cursor context | `shared/shell/cursor.ts` + `complete.ts`; server `services/shellCompletion.ts` over `shell:complete`. Argument kinds: path, dir, ip, pid, shop/owned item. PLAN "Phase 9 step 3". |
-| 4 | Text utilities (`grep`, `wc`, `head`, `tail`, `sort`, `uniq`, `find`) | stream-aware from birth |
+| 4 | ✅ **DONE 2026-12-24** — text utilities (`grep`, `wc`, `head`, `tail`, `sort`, `uniq`, `find`) | stream-aware from birth: `services/shell/` (`stream.ts`, `textUtils.ts`, linear-time `safeRegex.ts`), files read through `commandModules/fileView.ts` (cat's redaction + censorship). PLAN "Phase 9 step 4". |
 | 5 | Pipes + redirection | now worth having, because step 4 exists |
 | 6 | Exit codes, `$?`, `&&` / `\|\|` | |
 | 7 | Globbing | |

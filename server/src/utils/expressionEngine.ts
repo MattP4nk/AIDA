@@ -11,7 +11,8 @@ export interface Variable {
 
 export interface ExpressionResult {
   success: boolean;
-  result: any;
+  /** What to show the player — always text (an `any` here let a number through). */
+  result: string | null;
   error?: string;
   type: string;
 }
@@ -50,10 +51,15 @@ export class ExpressionEngine {
       }
 
       // Evaluate expression
+      // Formatted for display, like every other branch. The raw value went
+      // out as-is: `calc 2+2` returned the NUMBER 4 as command output, and
+      // formatCommandOutput's `.split` threw, so calc/expr/math answered
+      // "Command execution failed" for every expression (the golden master
+      // had recorded that as expected; found 2026-12-24).
       const result = this.evaluateExpression(cleanExpr);
       return {
         success: true,
-        result: result.value,
+        result: this.formatValue(result.value, result.type),
         type: result.type,
       };
     } catch (error) {
