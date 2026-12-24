@@ -11,16 +11,35 @@ import { injectable, inject } from "tsyringe";
 import type { GameIO } from "../sockets/types";
 import type { Logger } from "pino";
 import { safeExecute } from "../utils/safeExecute";
+import { forumHandle } from "../utils/forumHandle";
 import { KEY_FRAGMENT_SERVICE, LOGGER, REPUTATION_ENGINE, SOCKET_IO } from "../di/tokens";
 import type { ReputationEngine } from "./reputationEngine";
 
-export interface ForumWithPosts extends Forum {
-  posts: Post[];
+export interface ForumWithCounts extends Forum {
   _count?: {
     members: number;
     posts: number;
   };
 }
+
+/**
+ * A faction's own board — only that faction's members may enter it. Not every
+ * forum with a factionId: the honeypot is CyberCorp's and the Underground
+ * Market DarkNet's, and both exist for outsiders to walk into.
+ */
+export function isFactionBoard(forum: { category: string; factionId: string | null }): boolean {
+  return forum.category === "faction" && forum.factionId !== null;
+}
+
+/** What each security level asks of a player (calculateMaxSecurityLevel, in words). */
+const LEVEL_REQUIREMENT: Record<number, string> = {
+  2: "Networking 20",
+  3: "Networking 40 and Hacking 30",
+  4: "Networking 60, Hacking 50 and a proxy",
+  5: "Networking 80, Hacking 70 and a proxy",
+};
+
+export type EntryVerdict = { ok: true; discovered: boolean } | { ok: false; reason: string };
 
 export interface ProxyServer {
   id: string;
@@ -32,8 +51,7 @@ export interface ProxyServer {
 }
 
 export interface ForumAccessResult {
-  forum: ForumWithPosts;
-  posts: Post[];
+  forum: ForumWithCounts;
   isMember: boolean;
   requiresProxy: boolean;
   isHoneypot: boolean;
@@ -41,6 +59,8 @@ export interface ForumAccessResult {
 }
 
 export interface ScanResult {
+  /** Other factions' boards — named, never entered (FA). */
+  membersOnly?: string[];
   forums: Forum[];
   newDiscoveries: number;
   requiresHigherSkills: string[];
@@ -103,6 +123,108 @@ export class ForumAccessService extends EventEmitter {
   }
 
   /**
+   * FA (2026-12-23): THE rule for entering a forum — every player-facing
+   * path (access, read, search, tags, members, profiles, register, post,
+   * reply, vote, report, forum moderation) asks it, through assertCanEnter.
+   *
+   *   1. A faction's own board: members of that faction only, checked LIVE —
+   *      leaving the faction locks you out of a board you registered on.
+   *      Membership stands in for the skill level (it is your home board).
+   *   2. A proxy-only forum needs a LIVE proxy connection. (The `--proxy`
+   *      flag used to be the whole check: typing it was enough.)
+   *   3. Found already (`forum scan`, or an earlier entry): in.
+   *   4. Not found: in only if `forum scan` would find it now — an id or a
+   *      name works as a targeted scan. It saves typing, not skill.
+   *
+   * Before this, `accessForum` discovered ANY forum it was handed an id for,
+   * with no level check, and reading, searching, tags, member lists and
+   * profiles checked nothing at all.
+   */
+  public async checkEntry(
+    userId: string,
+    forum: { id: string; name: string; category: string; factionId: string | null; securityLevel: number; requiresProxy: boolean },
+    proxied: boolean,
+  ): Promise<EntryVerdict> {
+    let factionMember = false;
+    if (isFactionBoard(forum)) {
+      const member = await prisma.factionMember.findUnique({
+        where: { userId_factionId: { userId, factionId: forum.factionId! } },
+        select: { id: true },
+      });
+      if (!member) {
+        const faction = await prisma.faction.findUnique({ where: { id: forum.factionId! }, select: { name: true } });
+        return { ok: false, reason: `${forum.name} is for members of ${faction?.name ?? "its faction"} only.` };
+      }
+      factionMember = true;
+    }
+    if (forum.requiresProxy && !proxied) {
+      return { ok: false, reason: `${forum.name} requires a proxy connection. Use 'proxy connect <id>' first.` };
+    }
+    const discovered = !!(await prisma.forumDiscovery.findUnique({
+      where: { userId_forumId: { userId, forumId: forum.id } },
+      select: { id: true },
+    }));
+    if (discovered || factionMember) return { ok: true, discovered };
+    const progress = await prisma.playerProgress.findUnique({ where: { userId }, select: { networking: true, hacking: true } });
+    const reach = progress ? this.calculateMaxSecurityLevel(progress.networking, progress.hacking, proxied) : 1;
+    if (forum.securityLevel > reach) {
+      return {
+        ok: false,
+        reason: `${forum.name} is a level ${forum.securityLevel} forum — it needs ${LEVEL_REQUIREMENT[forum.securityLevel] ?? `security level ${forum.securityLevel}`}.`,
+      };
+    }
+    return { ok: true, discovered: false };
+  }
+
+  /**
+   * checkEntry, throwing its reason; records the forum as found when this
+   * entry is how the player found it. Returns the forum.
+   */
+  public async assertCanEnter(userId: string, forumId: string, method = "direct_access"): Promise<Forum> {
+    const forum = await prisma.forum.findUnique({ where: { id: forumId } });
+    if (!forum) throw new Error("Forum not found");
+    const proxied = (await this.getProxyStatus(userId)).connected;
+    const verdict = await this.checkEntry(userId, forum, proxied);
+    if (!verdict.ok) throw new Error(verdict.reason);
+    if (!verdict.discovered) await this.discoverForum(userId, forumId, method);
+    return forum;
+  }
+
+  /**
+   * A `--proxy` flag means "through my proxy" — refused when there is none,
+   * rather than (as it used to) standing in for one.
+   */
+  private async proxyFor(userId: string, requested: boolean): Promise<boolean> {
+    const connected = (await this.getProxyStatus(userId)).connected;
+    if (requested && !connected) throw new Error("No proxy connected. Use 'proxy connect <id>' first.");
+    return connected;
+  }
+
+  /**
+   * SEED2: the forum a player means. An exact id passes through unchanged.
+   * Anything else is matched case-insensitively by short name, url or name
+   * among active forums and the ones this player has found. (SEED2 matched
+   * only forums already found, because `accessForum` then discovered
+   * anything it was handed; FA put the entry rule behind every path, so
+   * naming a forum is now asking for it — the rule answers.)
+   */
+  public async resolveForumRef(userId: string, ref: string): Promise<string> {
+    if (await prisma.forum.findUnique({ where: { id: ref }, select: { id: true } })) return ref;
+    const wanted = ref.toLowerCase();
+    const forums = await prisma.forum.findMany({
+      where: { OR: [{ isActive: true }, { discoveredBy: { some: { userId } } }] },
+      select: { id: true, name: true, url: true },
+    });
+    const matches = forums
+      .filter((f) => forumHandle(f) === wanted || f.url.toLowerCase() === wanted || f.name.toLowerCase() === wanted);
+    if (matches.length === 1) return matches[0]!.id;
+    if (matches.length > 1) {
+      throw new Error(`'${ref}' matches ${matches.length} forums: ${matches.map((f) => f.id).join(", ")} — use the id.`);
+    }
+    throw new Error(`No forum called '${ref}'. 'forum' lists the ones you have found; 'forum scan' finds more.`);
+  }
+
+  /**
    * Scan for available forums based on player skills and proxy usage
    */
   public async scanForForums(
@@ -127,26 +249,33 @@ export class ForumAccessService extends EventEmitter {
 
       const discoveredIds = discovered.map((d: any) => d.forumId);
 
-      // Determine what security level player can find
+      // Determine what security level player can find. FA: a proxy counts
+      // only if one is connected — `--proxy` alone used to reach level 4-5.
+      const proxied = await this.proxyFor(userId, useProxy);
       const maxSecurityLevel = this.calculateMaxSecurityLevel(
         progress.networking,
         progress.hacking,
-        useProxy,
+        proxied,
       );
+      const myFactions = (await prisma.factionMember.findMany({ where: { userId }, select: { factionId: true } }))
+        .map((m) => m.factionId);
+      const notABoard = { NOT: { category: "faction", factionId: { not: null } } };
 
-      // Find forums player can discover
+      // Find forums player can discover: in reach and not a faction's board,
+      // or the board of a faction they belong to (whatever its level).
       const availableForums = await prisma.forum.findMany({
         where: {
           isActive: true,
-          securityLevel: {
-            lte: maxSecurityLevel,
-          },
+          OR: [
+            { securityLevel: { lte: maxSecurityLevel }, ...notABoard },
+            { category: "faction", factionId: { in: myFactions } },
+          ],
         },
         include: {
           _count: {
             select: {
               members: true,
-              posts: true,
+              posts: { where: { isHidden: false } },
             },
           },
         },
@@ -167,7 +296,7 @@ export class ForumAccessService extends EventEmitter {
           data: {
             userId,
             forumId: forum.id,
-            method: useProxy ? "scan_proxy" : "scan_direct",
+            method: proxied ? "scan_proxy" : "scan_direct",
           },
         });
       }
@@ -182,11 +311,16 @@ export class ForumAccessService extends EventEmitter {
           id: {
             notIn: discoveredIds,
           },
+          ...notABoard,
         },
         select: {
           name: true,
           securityLevel: true,
         },
+      });
+      const otherBoards = await prisma.forum.findMany({
+        where: { isActive: true, category: "faction", factionId: { not: null, notIn: myFactions } },
+        select: { name: true, faction: { select: { name: true } } },
       });
 
       // `forum:scan-complete` DELETED 2026-10-07 — no listener anywhere, and
@@ -199,6 +333,7 @@ export class ForumAccessService extends EventEmitter {
         requiresHigherSkills: higherLevelForums.map(
           (f: any) => `${f.name} (Level ${f.securityLevel})`,
         ),
+        membersOnly: otherBoards.map((f) => `${f.name} (${f.faction?.name ?? "faction"})`),
       };
     } catch (error) {
       this.logger.error({ err: error }, "Error scanning forums");
@@ -219,7 +354,7 @@ export class ForumAccessService extends EventEmitter {
               _count: {
                 select: {
                   members: true,
-                  posts: true,
+                  posts: { where: { isHidden: false } },
                 },
               },
             },
@@ -230,7 +365,13 @@ export class ForumAccessService extends EventEmitter {
         },
       });
 
-      return discoveries.map((d: any) => d.forum);
+      // FA: a board you found while in its faction is not yours to list
+      // once you have left it.
+      const myFactions = new Set((await prisma.factionMember.findMany({ where: { userId }, select: { factionId: true } }))
+        .map((m) => m.factionId));
+      return discoveries
+        .map((d: any) => d.forum)
+        .filter((f: any) => !isFactionBoard(f) || myFactions.has(f.factionId));
     } catch (error) {
       this.logger.error({ err: error }, "Error getting discovered forums");
       throw error;
@@ -281,18 +422,10 @@ export class ForumAccessService extends EventEmitter {
       const forum = await prisma.forum.findUnique({
         where: { id: forumId },
         include: {
-          posts: {
-            take: 20,
-            orderBy: [
-              { isSticky: "desc" },
-              { isPinned: "desc" },
-              { createdAt: "desc" },
-            ],
-          },
           _count: {
             select: {
               members: true,
-              posts: true,
+              posts: { where: { isHidden: false } },
             },
           },
         },
@@ -302,27 +435,13 @@ export class ForumAccessService extends EventEmitter {
         throw new Error("Forum not found");
       }
 
-      // Check if forum requires proxy
-      if (forum.requiresProxy && !useProxy) {
-        throw new Error(
-          `Forum requires proxy connection. Use 'proxy connect <id>' first or access with --proxy flag`,
-        );
-      }
-
-      // Check if player has discovered this forum
-      const hasDiscovered = await prisma.forumDiscovery.findUnique({
-        where: {
-          userId_forumId: {
-            userId,
-            forumId,
-          },
-        },
-      });
-
-      if (!hasDiscovered) {
-        // Auto-discover if they somehow got the ID
-        await this.discoverForum(userId, forumId, "direct_access");
-      }
+      // FA: the entry rule (faction, live proxy, found-or-in-reach). This
+      // used to discover ANY forum it was given an id for, and the proxy
+      // check accepted the bare `--proxy` flag.
+      const proxied = await this.proxyFor(userId, useProxy);
+      const verdict = await this.checkEntry(userId, forum, proxied);
+      if (!verdict.ok) throw new Error(verdict.reason);
+      if (!verdict.discovered) await this.discoverForum(userId, forumId, "direct_access");
 
       // Check membership
       const membership = await prisma.forumMember.findUnique({
@@ -336,8 +455,8 @@ export class ForumAccessService extends EventEmitter {
 
       const isMember = !!membership;
 
-      // Check if this is a honeypot and player isn't using proxy
-      if (forum.isHoneypot && !useProxy) {
+      // Check if this is a honeypot and player isn't behind a proxy
+      if (forum.isHoneypot && !proxied) {
         await this.triggerHoneypot(userId, forumId);
       }
 
@@ -346,8 +465,7 @@ export class ForumAccessService extends EventEmitter {
       // warning and the proxy requirement inline.
 
       return {
-        forum: forum as ForumWithPosts,
-        posts: forum.posts,
+        forum: forum as ForumWithCounts,
         isMember,
         requiresProxy: forum.requiresProxy,
         isHoneypot: forum.isHoneypot,
@@ -379,14 +497,25 @@ export class ForumAccessService extends EventEmitter {
    * subscribed a player to feeds the authenticate path would have refused, and
    * the same player saw them in one session and not the next.
    */
-  private static readonly LIVE_FEED_MEMBERSHIP = {
-    isBanned: false,
-    forum: { isActive: true, requiresProxy: false },
-  } as const;
+  private static liveFeedMembership(userId: string) {
+    return {
+      isBanned: false,
+      forum: {
+        isActive: true,
+        requiresProxy: false,
+        // FA: a faction board streams only to the faction's members.
+        OR: [
+          { category: { not: "faction" } },
+          { factionId: null },
+          { faction: { members: { some: { userId } } } },
+        ],
+      },
+    };
+  }
 
   public async getLiveFeedForums(userId: string): Promise<string[]> {
     const memberships = await prisma.forumMember.findMany({
-      where: { userId, ...ForumAccessService.LIVE_FEED_MEMBERSHIP },
+      where: { userId, ...ForumAccessService.liveFeedMembership(userId) },
       select: { forumId: true },
     });
     return memberships.map((m) => m.forumId);
@@ -408,7 +537,7 @@ export class ForumAccessService extends EventEmitter {
   public async syncLiveFeedRoom(userId: string, forumId: string): Promise<void> {
     try {
       const eligible = await prisma.forumMember.findFirst({
-        where: { userId, forumId, ...ForumAccessService.LIVE_FEED_MEMBERSHIP },
+        where: { userId, forumId, ...ForumAccessService.liveFeedMembership(userId) },
         select: { id: true },
       });
       const room = `forum:${forumId}`;
@@ -417,6 +546,12 @@ export class ForumAccessService extends EventEmitter {
     } catch (err) {
       this.logger.warn({ err, userId, forumId }, "Could not sync forum live-feed room");
     }
+  }
+
+  /** FA: after joining or leaving a faction — its boards' rooms follow. */
+  public async syncFactionBoardRooms(userId: string, factionId: string): Promise<void> {
+    const boards = await prisma.forum.findMany({ where: { category: "faction", factionId }, select: { id: true } });
+    for (const b of boards) await this.syncLiveFeedRoom(userId, b.id);
   }
 
   /**
@@ -438,40 +573,11 @@ export class ForumAccessService extends EventEmitter {
         throw new Error("Forum not found");
       }
 
-      // YOU MUST HAVE FOUND IT FIRST.
-      //
-      // `forum register <forumId> <handle>` takes a raw id from the player, and
-      // this enforced nothing beyond existence — so anyone who learned an id,
-      // from a post, a leak or a guess, could create an identity on a forum
-      // they had never reached. `accessForum` AUTO-discovers rather than
-      // refusing, so the legitimate route is unchanged: access it, then
-      // register. The error says so, because "Forum not found" for a forum
-      // that plainly exists is the kind of message that reads as a bug.
-      const discovered = await prisma.forumDiscovery.findUnique({
-        where: { userId_forumId: { userId, forumId } },
-        select: { id: true },
-      });
-      if (!discovered) {
-        throw new Error(
-          "You have not found this forum yet. Access it first to register.",
-        );
-      }
-
-      // THE PROXY REQUIREMENT, which only `accessForum` enforced.
-      //
-      // Reading a proxy-only forum needed a proxy; registering an account on
-      // one needed nothing. Checked against the LIVE proxy status rather than
-      // against `accessForum`'s `useProxy` flag — there is no flag on this
-      // path, and status is the stronger question anyway. The two checks are
-      // deliberately not shared: one answers "did this request opt into the
-      // proxy", the other "is this player actually behind one", and collapsing
-      // them would change `accessForum`'s behaviour as a side effect.
+      // FA: the entry rule. Registration used to check only that the forum
+      // had been found — and finding one by id checked nothing — plus the
+      // proxy; a faction board took anyone's account.
+      await this.assertCanEnter(userId, forumId);
       const proxyStatus = await this.getProxyStatus(userId);
-      if (forum.requiresProxy && !proxyStatus.connected) {
-        throw new Error(
-          "Forum requires proxy connection. Use 'proxy connect <id>' first.",
-        );
-      }
 
       // Check if honeypot
       if (forum.isHoneypot && !proxyStatus.connected) {

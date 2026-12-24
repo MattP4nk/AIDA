@@ -180,9 +180,13 @@ export class ForumContentService {
 
     const key = forumPoolKey({ isHoneypot: forum.isHoneypot, category: forum.category, factionShortName: forum.faction?.shortName ?? null });
     const used = new Set(existing.map((p) => p.title));
-    const threads = pickUnusedSome(FORUM_THREAD_POOL[key], used, (t) => t.title, missing);
+    // A pinned thread (the hub's house rules) is never left to the draw.
+    const pool = FORUM_THREAD_POOL[key];
+    const pinned = pool.filter((t) => t.pinned && !used.has(t.title)).slice(0, missing);
+    const threads = [...pinned, ...pickUnusedSome(pool.filter((t) => !t.pinned), used, (t) => t.title, missing - pinned.length)];
     for (const thread of threads) {
       const post = await this.createNPCPost(forum.id, thread);
+      if (thread.pinned) await prisma.post.update({ where: { id: post.id }, data: { isSticky: true, isPinned: true } });
       for (const reply of thread.replies ?? []) await this.createNPCReply(post.id, forum.id, reply);
       added++;
     }

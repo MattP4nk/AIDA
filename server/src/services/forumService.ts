@@ -63,25 +63,26 @@ export class ForumService extends EventEmitter {
   // ==================== FORUM DISCOVERY ====================
 
   /**
-   * Get posts from a forum with pagination
+   * A page of a forum's posts — what `forum access <forum> [page]` lists.
+   * FA: zero callers until now, so `forum access` showed the first 5 of the
+   * 20 posts accessForum fetched and every older thread was unreachable.
    */
   public async getPosts(
-    _userId: string,
+    userId: string,
     forumId: string,
     page: number = 1,
     limit: number = 20,
   ): Promise<{ posts: Post[]; total: number; hasMore: boolean }> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       const skip = (page - 1) * limit;
+      // S7 review: posts must filter `isHidden` like replies already do —
+      // and so must the count, or a page of blocked posts reads as "more".
+      const where = { forumId, isHidden: false };
 
       const [posts, total] = await Promise.all([
         prisma.post.findMany({
-          // S7 review: posts must filter `isHidden` like replies already do
-          // (:572, :2035, :2041). Without it, moderation "blocking" a post only
-          // suppressed the socket notification — the post still rendered for
-          // every player on the next `forum list`, so the whole gate was inert
-          // on the read path.
-          where: { forumId, isHidden: false },
+          where,
           skip,
           take: limit,
           orderBy: [
@@ -90,9 +91,7 @@ export class ForumService extends EventEmitter {
             { createdAt: "desc" },
           ],
         }),
-        prisma.post.count({
-          where: { forumId },
-        }),
+        prisma.post.count({ where }),
       ]);
 
       return {
@@ -113,8 +112,9 @@ export class ForumService extends EventEmitter {
     userId: string,
     forumId: string,
     postId: string,
-  ): Promise<Post & { replies?: PostReply[] }> {
+  ): Promise<Post> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       const post = await prisma.post.findUnique({
         where: { id: postId },
       });
@@ -147,14 +147,13 @@ export class ForumService extends EventEmitter {
         await this.access.checkKeyFragment(userId, post);
       }
 
-      // Fetch first page of replies
-      const replies = await prisma.postReply.findMany({
-        where: { postId, isHidden: false },
-        take: 10,
-        orderBy: { createdAt: "asc" },
-      });
+      // SEED2: reading is forum activity. `forum_interaction` ("Any forum
+      // activity"; the tutorial's "Browse or post on a forum") was credited
+      // only by posting and replying, so a player who browsed, as told, was
+      // stuck on tutorial step 6.
+      if (this.missionIntegration) await this.missionIntegration.onForumActivity(userId, "read", forumId, postId);
 
-      return { ...post, replies };
+      return post;
     } catch (error) {
       this.logger.error({ err: error }, "Error reading post");
       throw error;
@@ -172,6 +171,7 @@ export class ForumService extends EventEmitter {
     tags?: string[],
   ): Promise<Post> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       // Check membership
       const member = await prisma.forumMember.findUnique({
         where: {
@@ -394,11 +394,12 @@ export class ForumService extends EventEmitter {
    * Search posts in a forum
    */
   public async searchPosts(
-    _userId: string,
+    userId: string,
     forumId: string,
     query: string,
   ): Promise<Post[]> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       const posts = await prisma.post.findMany({
         where: {
           forumId,
@@ -443,6 +444,7 @@ export class ForumService extends EventEmitter {
     content: string,
   ): Promise<PostReply> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       // Check membership
       const member = await prisma.forumMember.findUnique({
         where: {
@@ -548,26 +550,31 @@ export class ForumService extends EventEmitter {
   }
 
   /**
-   * Get paginated replies for a post
+   * A page of a post's replies — `forum read <forum> <postId> [page]`.
+   * FA: zero callers until now; readPost returns the first 10 only.
    */
   public async getReplies(
+    userId: string,
+    forumId: string,
     postId: string,
     page: number = 1,
-    limit: number = 20,
+    limit: number = 10,
   ): Promise<{ replies: PostReply[]; total: number; hasMore: boolean }> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
+      const post = await prisma.post.findUnique({ where: { id: postId }, select: { forumId: true } });
+      if (!post || post.forumId !== forumId) throw new Error("Post not found");
       const skip = (page - 1) * limit;
+      const where = { postId, isHidden: false };
 
       const [replies, total] = await Promise.all([
         prisma.postReply.findMany({
-          where: { postId, isHidden: false },
+          where,
           skip,
           take: limit,
           orderBy: { createdAt: "asc" },
         }),
-        prisma.postReply.count({
-          where: { postId, isHidden: false },
-        }),
+        prisma.postReply.count({ where }),
       ]);
 
       return {
@@ -595,6 +602,7 @@ export class ForumService extends EventEmitter {
     userVote: number | null;
   }> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       // Check membership
       const member = await prisma.forumMember.findUnique({
         where: {
@@ -715,6 +723,7 @@ export class ForumService extends EventEmitter {
     userVote: number | null;
   }> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       // Check membership
       const member = await prisma.forumMember.findUnique({
         where: {
@@ -828,12 +837,14 @@ export class ForumService extends EventEmitter {
    * Get posts filtered by tag with pagination
    */
   public async getPostsByTag(
+    userId: string,
     forumId: string,
     tag: string,
     page: number = 1,
     limit: number = 20,
   ): Promise<{ posts: Post[]; total: number; hasMore: boolean }> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       const skip = (page - 1) * limit;
 
       const where = {
@@ -902,11 +913,13 @@ export class ForumService extends EventEmitter {
    * Get paginated forum members
    */
   public async getForumMembers(
+    userId: string,
     forumId: string,
     page: number = 1,
     limit: number = 20,
   ): Promise<{ members: ForumMember[]; total: number; hasMore: boolean }> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       const skip = (page - 1) * limit;
 
       const [members, total] = await Promise.all([
@@ -934,10 +947,12 @@ export class ForumService extends EventEmitter {
    * Get a specific member's profile
    */
   public async getMemberProfile(
+    userId: string,
     forumId: string,
     handle: string,
   ): Promise<ForumMember> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       const member = await prisma.forumMember.findFirst({
         where: {
           forumId,

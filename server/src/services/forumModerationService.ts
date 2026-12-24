@@ -51,6 +51,9 @@ export class ForumModerationService {
       return member;
     }
 
+    // FA: a forum moderator who has left the faction (or lost the proxy)
+    // no longer moderates its board.
+    await this.access.assertCanEnter(userId, forumId);
     const member = await prisma.forumMember.findUnique({
       where: {
         userId_forumId: {
@@ -152,6 +155,7 @@ export class ForumModerationService {
     reason: string,
   ): Promise<PostReport> {
     try {
+      await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       // Check membership
       const member = await prisma.forumMember.findUnique({
         where: {

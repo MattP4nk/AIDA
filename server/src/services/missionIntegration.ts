@@ -636,7 +636,7 @@ export class MissionIntegrationService {
    */
   public async onForumActivity(
     userId: string,
-    activityType: "post" | "reply",
+    activityType: "post" | "reply" | "read",
     _forumId: string,
     threadId?: string,
   ): Promise<void> {

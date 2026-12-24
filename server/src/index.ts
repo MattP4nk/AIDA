@@ -494,6 +494,15 @@ function wireServiceEvents(storyProgression: StoryProgressionService): void {
     defer(() => dynamicContent.processEvent("faction:member_left", data), "Dynamic content error on faction:member_left");
   });
 
+  // FA: a faction's board streams to its members only, so the live-feed
+  // rooms follow membership — a member who leaves stops receiving the board
+  // mid-session, one who joins (and has registered there) starts.
+  for (const evt of ["faction:member_joined", "faction:member_left"] as const) {
+    factionService.on(evt, (data: FactionMembershipEvent) => {
+      defer(() => getService<ForumService>(FORUM_SERVICE).access.syncFactionBoardRooms(data.userId, data.factionId), `Forum room sync error on ${evt}`);
+    });
+  }
+
   factionService.on("faction:reputation_changed", (data: FactionReputationChangedEvent) => {
     defer(() => storyProgression.recordEvent({
       type: "player_choice", category: "diplomacy", actorId: data.userId, actorType: "player",

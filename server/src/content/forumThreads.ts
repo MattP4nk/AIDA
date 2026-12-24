@@ -25,12 +25,72 @@ export interface PoolThread {
   title: string;
   content: string;
   storyRelevant?: boolean;
+  /** Stocked as the forum's sticky (SEED2: the hub's house rules). */
+  pinned?: boolean;
   replies?: PoolReply[];
 }
 
-export type ForumPoolKey = "tech" | "market" | "honeypot" | "garrison" | "dothackers" | "cybercorp" | "general";
+export type ForumPoolKey = "hub" | "tech" | "market" | "honeypot" | "garrison" | "dothackers" | "cybercorp" | "general";
 
 export const FORUM_THREAD_POOL: Record<ForumPoolKey, PoolThread[]> = {
+  // SEED2: The Junction — the level-1 public hub, where new players meet
+  // before they can reach (or hack) anything else. Its first thread is the
+  // command cheat sheet: the forum's own hints are how a player learns it.
+  hub: [
+    {
+      id: "hub.house_rules",
+      pinned: true,
+      authorHandle: "junction_mod",
+      authorPersonality: "Tired, fair moderator of the public hub",
+      title: "Start here: how this board works",
+      content: "Welcome to the Junction — the one board every new handle can reach.\n\nRead:     forum read junction <postId>\nJoin:     forum register junction <handle>\nPost:     forum post junction \"title\" \"text\"\nReply:    forum reply junction <postId> <text>\n\nSee who is online with 'players' and message them with 'msg <name> <text>'. No doxxing, no selling homes, no hacking each other in here. Out there is your business.",
+    },
+    {
+      id: "hub.introductions",
+      authorHandle: "lantern_lou",
+      authorPersonality: "Friendly regular who greets everyone",
+      title: "Introduce yourself!",
+      content: "New faces welcome. Say hi, say which faction you're leaning toward (or none), and what you're working on. Nobody bites. Mostly.",
+      replies: [
+        { authorHandle: "quiet_kestrel", authorPersonality: "Nervous beginner", content: "hi. two days in. still haven't gotten past the training firewall. leaning dotHackers?" },
+        { authorHandle: "lantern_lou", authorPersonality: "Friendly regular", content: "Welcome! The firewall has a back door — look around the gateway before you try to break it." },
+      ],
+    },
+    {
+      id: "hub.lfg_training",
+      authorHandle: "packet_pusher",
+      authorPersonality: "Patient veteran",
+      title: "LFG: walking the training network together",
+      content: "If you're new and stuck on 10.10.10.x, post here with your handle and when you're on. Easier with two: one of you reads the files while the other keeps an eye on the trace.",
+    },
+    {
+      id: "hub.which_faction",
+      authorHandle: "mx_rumor",
+      authorPersonality: "Loves gossip",
+      title: "Which faction? Ask here, not in their boards",
+      content: "Garrison: discipline, clean records, they hunt the rest of us. CyberCorp: money, quotas, a vault you'll never see. dotHackers: free net, dead drops, no masters. DarkNet: nobody joins DarkNet. DarkNet finds you. Ask away.",
+      replies: [
+        { authorHandle: "broker_vane", authorPersonality: "Businesslike fixer", content: "Pick the one whose missions you'd do for free. You'll be doing a lot of them." },
+      ],
+    },
+    {
+      id: "hub.first_credits",
+      authorHandle: "scrap_kid",
+      authorPersonality: "Haggles over everything",
+      title: "Fastest honest credits for a level 1?",
+      content: "Missions board, obviously, but what's actually worth the time early? I keep taking jobs two levels too high and getting traced.",
+      replies: [
+        { authorHandle: "hexdump_hannah", authorPersonality: "Precise", content: "Take the ones you can finish without a trace warning. Credits from a finished easy job beat zero from a hard one." },
+      ],
+    },
+    {
+      id: "hub.quiet_hours",
+      authorHandle: "void_walker",
+      authorPersonality: "Explorer of dead infrastructure",
+      title: "Who's on late?",
+      content: "Night shift here. If you're online when the IX goes quiet, say so — it's a good time to map things without company.",
+    },
+  ],
   tech: [
     {
       id: "tech.welcome_newbies",
@@ -345,6 +405,7 @@ export function forumPoolKey(forum: { isHoneypot: boolean; category: string; fac
     if (f.includes("dothack")) return "dothackers";
     if (f.includes("cyber")) return "cybercorp";
   }
+  if (forum.category === "public") return "hub";
   if (forum.category === "tech") return "tech";
   if (forum.category === "underground" || forum.category === "darkweb") return "market";
   return "general";

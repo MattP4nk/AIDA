@@ -14,6 +14,7 @@ import {
   helpPanel,
   statusCard,
   HelpEntry,
+  textRows,
 } from "./asciiBox";
 import { getInlineGlyph } from "../../utils/asciiAvatars";
 import {
@@ -22,7 +23,18 @@ import {
   shouldRequireToken,
 } from "../../utils/tokenConsumption";
 import { chat, forums as forumsSvc, messages as messagesSvc, users } from "./deps";
+import { forumHandle } from "../../utils/forumHandle";
 
+
+
+const POSTS_PER_PAGE = 8;
+const REPLIES_PER_PAGE = 10;
+
+/** An optional page argument: absent → 1, a positive integer → it, else null. */
+function pageArg(arg: string | undefined): number | null {
+  if (arg === undefined) return 1;
+  return /^[1-9]\d{0,3}$/.test(arg) ? Number(arg) : null;
+}
 
 export class SocialCommandsModule implements CommandModule {
   public category = "social";
@@ -531,8 +543,19 @@ export class SocialCommandsModule implements CommandModule {
     const forumService = forumsSvc();
 
     try {
-      // forum (no args) - list discovered forums
-      if (!subCommand) {
+      // SEED2: the forum argument may be a short name ("junction"), url or
+      // name, among the forums this player has found — resolved once here
+      // for every subcommand that takes one (all but scan and the listing).
+      // The forum as the player typed it, for hints that repeat it.
+      const forumRef = command.args[1] ?? "";
+      if (subCommand && subCommand !== "scan" && subCommand !== "list" && command.args[1]) {
+        const forumId = await forumService.access.resolveForumRef(userId, command.args[1]);
+        command = { ...command, args: [command.args[0]!, forumId, ...command.args.slice(2)] };
+      }
+
+      // forum / forum list - list discovered forums ("forum list" is what
+      // the tutorial tells a new player to type)
+      if (!subCommand || subCommand === "list") {
         const forums = await forumService.access.getDiscoveredForums(userId);
 
         if (forums.length === 0) {
@@ -553,7 +576,8 @@ export class SocialCommandsModule implements CommandModule {
             rows.push({ label: "", value: "[!] Requires proxy connection" });
           if (forum.isHoneypot)
             rows.push({ label: "", value: "[!] WARNING: Potential honeypot" });
-          return { heading: `[${forum.id}] ${forum.name}`, rows };
+          rows.unshift({ label: "Open with:    ", value: `forum access ${forumHandle(forum)}` });
+          return { heading: `${forum.name}  [${forum.id}]`, rows };
         });
 
         const output = multiPanel("DISCOVERED FORUMS", sections, 46);
@@ -577,6 +601,17 @@ export class SocialCommandsModule implements CommandModule {
           },
           { label: "New discoveries:  ", value: `${result.newDiscoveries}` },
         ];
+        // SEED2: name what was found — this used to give only the count, and
+        // every next step needs the forum.
+        for (const f of result.forums) {
+          rows.push({ label: `  ${forumHandle(f).padEnd(14)}`, value: f.name });
+        }
+        if (result.forums.length > 0) {
+          // The public hub when it is in reach — that is where people are.
+          const first = result.forums.find((f: { category: string }) => f.category === "public") ?? result.forums[0]!;
+          rows.push({ label: "", value: "" });
+          rows.push({ label: "Open one:  ", value: `forum access ${forumHandle(first)}` });
+        }
 
         if (result.requiresHigherSkills.length > 0) {
           rows.push({ label: "", value: "" });
@@ -584,6 +619,14 @@ export class SocialCommandsModule implements CommandModule {
           result.requiresHigherSkills.forEach((f: string) =>
             rows.push({ label: "  - ", value: f }),
           );
+        }
+
+        // FA: other factions' boards — named so a player knows they exist,
+        // never entered by anyone outside the faction.
+        if (result.membersOnly && result.membersOnly.length > 0) {
+          rows.push({ label: "", value: "" });
+          rows.push({ label: "Members only:", value: "" });
+          result.membersOnly.forEach((f: string) => rows.push({ label: "  - ", value: f }));
         }
 
         const output = infoBox("FORUM SCAN RESULTS", rows, 44);
@@ -595,12 +638,14 @@ export class SocialCommandsModule implements CommandModule {
         };
       }
 
-      // forum access <forumId> - access a specific forum
+      // forum access <forum> [page] - open a forum (by name or id) at a page of posts
       if (subCommand === "access") {
         const forumId = command.args[1];
         if (!forumId) {
-          return errorResult("Usage: forum access <forumId> [--proxy]");
+          return errorResult("Usage: forum access <forum> [page] [--proxy]");
         }
+        const page = pageArg(command.args.slice(2).filter((a) => a !== "--proxy")[0]);
+        if (page === null) return errorResult("Usage: forum access <forum> [page] [--proxy]");
 
         const useProxy = command.args.includes("--proxy");
         const access = await forumService.access.accessForum(
@@ -610,7 +655,7 @@ export class SocialCommandsModule implements CommandModule {
         );
 
         const infoRows: Array<{ label: string; value: string }> = [
-          { label: "", value: access.forum.description },
+          ...textRows(access.forum.description, 48),
           {
             label: "Members:       ",
             value: `${access.forum._count?.members || 0}`,
@@ -636,32 +681,46 @@ export class SocialCommandsModule implements CommandModule {
           });
         }
 
+        // FA: a page of posts. This showed the first 5 of accessForum's 20
+        // with no way to see the rest, so a board's sixth thread was
+        // unreachable.
+        const ref = forumHandle(access.forum);
+        const listing = await forumService.getPosts(userId, access.forum.id, page, POSTS_PER_PAGE);
+        const pages = Math.max(1, Math.ceil(listing.total / POSTS_PER_PAGE));
         const postRows: Array<{ label: string; value: string }> = [];
-        access.posts.slice(0, 5).forEach((post: any) => {
-          postRows.push({
-            label: `  [${post.id}] `,
-            value: `${post.title} (by ${post.authorHandle})`,
-          });
+        // The title wraps on its own rows and the id gets one of its own: a
+        // row is 46 characters, and `[<25-char id>] title` cut every title to
+        // its first 17 — players read by id but choose by title.
+        listing.posts.forEach((post: any, i: number) => {
+          if (i > 0) postRows.push({ label: "", value: "" });
+          postRows.push(...textRows(`${post.title} — ${post.authorHandle}`, 48));
+          postRows.push({ label: "  ", value: post.id });
         });
+        if (listing.posts.length === 0) postRows.push({ label: "", value: page > 1 ? `No page ${page} — there ${pages === 1 ? "is 1 page" : `are ${pages} pages`}.` : "No posts yet." });
+        if (listing.hasMore) postRows.push({ label: "", value: `More: forum access ${ref} ${page + 1}` });
 
+        // SEED2: the real usage, with the forum's short name. These read
+        // `forum read <postId>` and `forum post <title> <content>` — both
+        // fail, as each needs the forum too — so a player following the
+        // board's own hints could neither read nor post.
         const cmdRows: Array<{ label: string; value: string }> = [
-          { label: "forum read <postId>", value: "  Read a post" },
+          { label: `forum read ${ref} <postId>`, value: "  Read a post" },
         ];
         if (access.isMember) {
           cmdRows.push({
-            label: "forum post <title> <content>",
+            label: `forum post ${ref} "title" "text"`,
             value: "  Create a post",
           });
         } else {
           cmdRows.push({
-            label: `forum register ${forumId} <handle>`,
+            label: `forum register ${ref} <handle>`,
             value: "  Register",
           });
         }
 
         const sections = [
           { rows: infoRows },
-          { heading: "RECENT POSTS", rows: postRows },
+          { heading: pages > 1 ? `POSTS (page ${Math.min(page, pages)} of ${pages})` : "POSTS", rows: postRows },
           { heading: "COMMANDS", rows: cmdRows },
         ];
 
@@ -680,7 +739,7 @@ export class SocialCommandsModule implements CommandModule {
         const handle = command.args[2];
 
         if (!forumId || !handle) {
-          return errorResult("Usage: forum register <forumId> <handle>");
+          return errorResult("Usage: forum register <forum> <handle>");
         }
 
         await forumService.access.registerForumAccount(userId, forumId, handle);
@@ -713,7 +772,7 @@ export class SocialCommandsModule implements CommandModule {
         const content = contentParts.join(" ");
 
         if (!forumId || !title || !content) {
-          return errorResult("Usage: forum post <forumId> <title> <content> [--tags tag1,tag2]");
+          return errorResult("Usage: forum post <forum> <title> <content> [--tags tag1,tag2]");
         }
 
         const post = await forumService.createPost(
@@ -740,11 +799,14 @@ export class SocialCommandsModule implements CommandModule {
         const forumId = command.args[1];
         const postId = command.args[2];
 
-        if (!forumId || !postId) {
-          return errorResult("Usage: forum read <forumId> <postId>");
+        const page = pageArg(command.args[3]);
+        if (!forumId || !postId || page === null) {
+          return errorResult("Usage: forum read <forum> <postId> [reply page]");
         }
 
         const post = await forumService.readPost(userId, forumId, postId);
+        // FA: replies a page at a time — readPost carries the first 10 only.
+        const replyPage = await forumService.getReplies(userId, forumId, postId, page, REPLIES_PER_PAGE);
 
         const authorGlyph = getInlineGlyph("player");
         const metaRows: Array<{ label: string; value: string }> = [
@@ -756,9 +818,7 @@ export class SocialCommandsModule implements CommandModule {
           { label: "Views:   ", value: `${post.viewCount}` },
         ];
 
-        const contentRows: Array<{ label: string; value: string }> = [
-          { label: "", value: post.content },
-        ];
+        const contentRows: Array<{ label: string; value: string }> = textRows(post.content, 48);
 
         if (post.storyRelevant) {
           contentRows.push({ label: "", value: "" });
@@ -780,7 +840,32 @@ export class SocialCommandsModule implements CommandModule {
           { rows: metaRows },
           { heading: "CONTENT", rows: contentRows },
         ];
+        // SEED2: the replies — readPost fetched them and nothing showed them,
+        // so a conversation could be joined but never read.
+        const replies = replyPage.replies;
+        const replyPages = Math.max(1, Math.ceil(replyPage.total / REPLIES_PER_PAGE));
+        if (replies.length > 0 || page > 1) {
+          const from = (page - 1) * REPLIES_PER_PAGE;
+          sections.push({
+            heading: replyPage.total > replies.length
+              ? `REPLIES (${replies.length ? `${from + 1}-${from + replies.length}` : "none"} of ${replyPage.total})`
+              : `REPLIES (${replies.length})`,
+            rows: [
+              ...replies.flatMap((r: any, i: number) => [
+                ...(i > 0 ? [{ label: "", value: "" }] : []),
+                { label: "", value: `${r.authorHandle}:` },
+                ...textRows(r.content, 48, "  "),
+              ]),
+              ...(replies.length === 0 ? [{ label: "", value: `No reply page ${page} — there ${replyPages === 1 ? "is 1" : `are ${replyPages}`}.` }] : []),
+              // Spelled with <postId>: with a real id the command is a
+              // character wider than the row.
+              ...(replyPage.hasMore ? [{ label: "", value: "" }, ...textRows(`More: add the page — forum read ${forumRef} <postId> ${page + 1}`, 48)] : []),
+            ],
+          });
+        }
 
+        // A title too long for the header row is cut there — so say it in full.
+        if (post.title.length > 46) sections.unshift({ rows: textRows(post.title, 48) });
         const output = multiPanel(post.title, sections, 48);
 
         return {
@@ -796,7 +881,7 @@ export class SocialCommandsModule implements CommandModule {
         const query = command.args.slice(2).join(" ");
 
         if (!forumId || !query) {
-          return errorResult("Usage: forum search <forumId> <query>");
+          return errorResult("Usage: forum search <forum> <query>");
         }
 
         const posts = await forumService.searchPosts(userId, forumId, query);
@@ -830,7 +915,7 @@ export class SocialCommandsModule implements CommandModule {
         const content = command.args.slice(3).join(" ");
 
         if (!forumId || !postId || !content) {
-          return errorResult("Usage: forum reply <forumId> <postId> <content>");
+          return errorResult("Usage: forum reply <forum> <postId> <content>");
         }
 
         await forumService.createReply(
@@ -861,7 +946,7 @@ export class SocialCommandsModule implements CommandModule {
             !replyId ||
             (direction !== "up" && direction !== "down")
           ) {
-            return errorResult("Usage: forum vote <forumId> <postId> <replyId> up|down");
+            return errorResult("Usage: forum vote <forum> <postId> <replyId> up|down");
           }
 
           const value = direction === "up" ? 1 : -1;
@@ -887,7 +972,7 @@ export class SocialCommandsModule implements CommandModule {
             !postId ||
             (direction !== "up" && direction !== "down")
           ) {
-            return errorResult("Usage: forum vote <forumId> <postId> up|down");
+            return errorResult("Usage: forum vote <forum> <postId> up|down");
           }
 
           const value = direction === "up" ? 1 : -1;
@@ -912,10 +997,10 @@ export class SocialCommandsModule implements CommandModule {
         const tag = command.args[2];
 
         if (!forumId || !tag) {
-          return errorResult("Usage: forum tag <forumId> <tag>");
+          return errorResult("Usage: forum tag <forum> <tag>");
         }
 
-        const result = await forumService.getPostsByTag(forumId, tag);
+        const result = await forumService.getPostsByTag(userId, forumId, tag);
 
         if (result.posts.length === 0) {
           return successResult(`No posts found with tag '${tag}'.`);
@@ -945,7 +1030,7 @@ export class SocialCommandsModule implements CommandModule {
         const reason = command.args.slice(3).join(" ");
 
         if (!forumId || !postId || !reason) {
-          return errorResult("Usage: forum report <forumId> <postId> <reason>");
+          return errorResult("Usage: forum report <forum> <postId> <reason>");
         }
 
         await forumService.moderation.reportContent(
@@ -1045,7 +1130,7 @@ export class SocialCommandsModule implements CommandModule {
           !reportId ||
           (action !== "dismiss" && action !== "action")
         ) {
-          return errorResult("Usage: forum resolve <forumId> <reportId> dismiss|action");
+          return errorResult("Usage: forum resolve <forum> <reportId> dismiss|action");
         }
 
         const { released } = await forumService.resolveReport(
@@ -1068,7 +1153,7 @@ export class SocialCommandsModule implements CommandModule {
         const postId = command.args[2];
 
         if (!forumId || !postId) {
-          return errorResult("Usage: forum pin <forumId> <postId>");
+          return errorResult("Usage: forum pin <forum> <postId>");
         }
 
         const post = await forumService.moderation.pinPost(userId, forumId, postId);
@@ -1086,7 +1171,7 @@ export class SocialCommandsModule implements CommandModule {
         const postId = command.args[2];
 
         if (!forumId || !postId) {
-          return errorResult("Usage: forum lock <forumId> <postId>");
+          return errorResult("Usage: forum lock <forum> <postId>");
         }
 
         const post = await forumService.moderation.lockPost(userId, forumId, postId);
@@ -1104,7 +1189,7 @@ export class SocialCommandsModule implements CommandModule {
         const handle = command.args[2];
 
         if (!forumId || !handle) {
-          return errorResult("Usage: forum ban <forumId> <handle>");
+          return errorResult("Usage: forum ban <forum> <handle>");
         }
 
         await forumService.moderation.banMember(userId, forumId, handle);
@@ -1122,7 +1207,7 @@ export class SocialCommandsModule implements CommandModule {
         const handle = command.args[2];
 
         if (!forumId || !handle) {
-          return errorResult("Usage: forum unban <forumId> <handle>");
+          return errorResult("Usage: forum unban <forum> <handle>");
         }
 
         await forumService.moderation.unbanMember(userId, forumId, handle);
@@ -1140,7 +1225,7 @@ export class SocialCommandsModule implements CommandModule {
         const postId = command.args[2];
 
         if (!forumId || !postId) {
-          return errorResult("Usage: forum delete <forumId> <postId>");
+          return errorResult("Usage: forum delete <forum> <postId>");
         }
 
         await forumService.moderation.deletePost(userId, forumId, postId);
@@ -1159,7 +1244,7 @@ export class SocialCommandsModule implements CommandModule {
         const newContent = command.args.slice(3).join(" ");
 
         if (!forumId || !postId || !newContent) {
-          return errorResult("Usage: forum edit <forumId> <postId> <content>");
+          return errorResult("Usage: forum edit <forum> <postId> <content>");
         }
 
         await forumService.moderation.editPost(
@@ -1181,10 +1266,10 @@ export class SocialCommandsModule implements CommandModule {
         const forumId = command.args[1];
 
         if (!forumId) {
-          return errorResult("Usage: forum members <forumId>");
+          return errorResult("Usage: forum members <forum>");
         }
 
-        const result = await forumService.getForumMembers(forumId);
+        const result = await forumService.getForumMembers(userId, forumId);
 
         if (result.members.length === 0) {
           return successResult("No members found.");
@@ -1215,10 +1300,10 @@ export class SocialCommandsModule implements CommandModule {
         const handle = command.args[2];
 
         if (!forumId) {
-          return errorResult("Usage: forum profile <forumId> [handle]");
+          return errorResult("Usage: forum profile <forum> [handle]");
         }
 
-        const member = await forumService.getMemberProfile(
+        const member = await forumService.getMemberProfile(userId, 
           forumId,
           handle ?? forumId,
         );
@@ -1250,32 +1335,32 @@ export class SocialCommandsModule implements CommandModule {
       const entries: HelpEntry[] = [
         { command: "forum", description: "List discovered forums" },
         { command: "forum scan [--proxy]", description: "Scan for forums" },
-        { command: "forum access <id>", description: "Access a forum" },
+        { command: "forum access <forum> [page]", description: "Open a forum by name or id" },
         {
-          command: "forum register <id> <handle>",
+          command: "forum register <forum> <handle>",
           description: "Register on a forum",
         },
         {
-          command: "forum post <id> <title> <content>",
+          command: "forum post <forum> <title> <content>",
           description: "Create a post (--tags tag1,tag2)",
         },
-        { command: "forum read <id> <postId>", description: "Read a post" },
-        { command: "forum search <id> <query>", description: "Search posts" },
+        { command: "forum read <forum> <postId> [page]", description: "Read a post and its replies" },
+        { command: "forum search <forum> <query>", description: "Search posts" },
         {
-          command: "forum reply <id> <postId> <content>",
+          command: "forum reply <forum> <postId> <content>",
           description: "Reply to a post",
         },
         {
-          command: "forum vote <id> <postId> up|down",
+          command: "forum vote <forum> <postId> up|down",
           description: "Vote on a post",
         },
         {
-          command: "forum vote <id> <postId> <replyId> up|down",
+          command: "forum vote <forum> <postId> <replyId> up|down",
           description: "Vote on a reply",
         },
-        { command: "forum tag <id> <tag>", description: "Browse posts by tag" },
+        { command: "forum tag <forum> <tag>", description: "Browse posts by tag" },
         {
-          command: "forum report <id> <postId> <reason>",
+          command: "forum report <forum> <postId> <reason>",
           description: "Report a post",
         },
         {
@@ -1283,22 +1368,22 @@ export class SocialCommandsModule implements CommandModule {
           description: "View reports (no id = all forums, system admin only)",
         },
         {
-          command: "forum reports <id> <reportId>",
+          command: "forum reports <forum> <reportId>",
           description: "Read one report in full, content included",
         },
         {
-          command: "forum resolve <id> <reportId> dismiss|action",
+          command: "forum resolve <forum> <reportId> dismiss|action",
           description: "Resolve a report",
         },
         {
-          command: "forum pin <id> <postId>",
+          command: "forum pin <forum> <postId>",
           description: "Toggle pin on a post",
         },
         {
-          command: "forum lock <id> <postId>",
+          command: "forum lock <forum> <postId>",
           description: "Toggle lock on a thread",
         },
-        { command: "forum ban <id> <handle>", description: "Ban a member" },
+        { command: "forum ban <forum> <handle>", description: "Ban a member" },
         { command: "forum unban <id> <handle>", description: "Unban a member" },
         { command: "forum delete <id> <postId>", description: "Delete a post" },
         {

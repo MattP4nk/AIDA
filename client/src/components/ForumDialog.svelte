@@ -88,7 +88,7 @@
         } else if (sub === "read" && parts[2] && parts[3]) {
             nav.forumId = parts[2];
             nav.postId = parts[3];
-        } else if (!sub || sub === "scan") {
+        } else if (!sub || sub === "scan" || sub === "list") {
             nav.forumId = "";
             nav.postId = "";
         }

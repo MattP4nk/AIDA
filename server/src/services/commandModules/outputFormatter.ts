@@ -9,37 +9,10 @@
  *   - Preserves intentional line breaks and empty lines
  */
 
-import { TERM_WIDTH } from "./asciiBox";
+import { TERM_WIDTH, wordWrap } from "./asciiBox";
 
 // Detect any box-drawing characters (double or single line)
 const HAS_BOX_CHARS = /[╔╗╚╝╠╣║═┌┐└┘├┤│─┬┴┼]/;
-
-/**
- * Word-wrap a plain text line at word boundaries.
- */
-function wordWrap(text: string, maxWidth: number): string[] {
-  if (text.length <= maxWidth) return [text];
-
-  const lines: string[] = [];
-  let remaining = text;
-
-  while (remaining.length > maxWidth) {
-    // Find last space within maxWidth
-    let breakAt = remaining.lastIndexOf(" ", maxWidth);
-    if (breakAt <= 0) {
-      // No space found — force break
-      breakAt = maxWidth;
-    }
-    lines.push(remaining.slice(0, breakAt));
-    remaining = remaining.slice(breakAt).trimStart();
-  }
-
-  if (remaining.length > 0) {
-    lines.push(remaining);
-  }
-
-  return lines;
-}
 
 /**
  * Format command output to fit within the target terminal width.

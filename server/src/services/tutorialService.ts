@@ -203,14 +203,16 @@ const TUTORIAL_STEPS: TutorialStepDefinition[] = [
     description: "Explore the underground forums and learn about network defense.",
     objective: { type: "forum_interaction", description: "Browse or post on a forum", target: 1 },
     reward: { xp: 75, credits: 150 },
-    hint: "Use 'forum list' to see available forums, 'forum read <id>' to browse threads, or 'forum post <id>' to contribute. Also check 'status' for your profile and 'shop' for upgrades.",
+    // SEED2: these named `forum read <id>` and `forum post <id>`, which both
+    // need the forum AND more — a player following them got a usage error.
+    hint: "Run 'forum scan' to find the boards you can reach, then 'forum access junction' — the public hub. Read a thread with 'forum read junction <postId>', or 'forum register junction <handle>' and post. Also check 'status' for your profile and 'shop' for upgrades.",
     architectMail: {
       subject: "Training Assignment: Going Dark",
       content:
         "You can hack, you can steal, you can fight. But can you listen?\n\n" +
         "The forums are where the real conversations happen — faction politics, bounty postings, rumors about things best left unsaid. Information is currency here.\n\n" +
         "OBJECTIVE: Interact with a forum (browse, post, or reply).\n\n" +
-        "Use 'forum list' to see what's out there. Browse threads with 'forum read <id>'. Post or reply to join the conversation.\n\n" +
+        "Run 'forum scan' to see what you can reach, then 'forum access junction' — the public hub, where every new handle ends up. Read a thread with 'forum read junction <postId>'. Register ('forum register junction <handle>') to post or reply.\n\n" +
         "While you're exploring, check 'status' for your full profile, and 'shop' to see what upgrades are available. Defense matters when you have something worth stealing.\n\n" +
         "— The Architect",
     },

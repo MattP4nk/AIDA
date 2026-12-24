@@ -89,6 +89,46 @@ export function boxRow(content: string, width: number): string {
   return `║ ${pad(content, width)} ║`;
 }
 
+/**
+ * Word-wrap a plain text line at word boundaries.
+ */
+export function wordWrap(text: string, maxWidth: number): string[] {
+  if (text.length <= maxWidth) return [text];
+
+  const lines: string[] = [];
+  let remaining = text;
+
+  while (remaining.length > maxWidth) {
+    // Find last space within maxWidth
+    let breakAt = remaining.lastIndexOf(" ", maxWidth);
+    if (breakAt <= 0) {
+      // No space found — force break
+      breakAt = maxWidth;
+    }
+    lines.push(remaining.slice(0, breakAt));
+    remaining = remaining.slice(breakAt).trimStart();
+  }
+
+  if (remaining.length > 0) {
+    lines.push(remaining);
+  }
+
+  return lines;
+}
+
+/**
+ * SEED2: free text as panel rows — its own line breaks kept, each line
+ * word-wrapped to the box. `boxLine` truncates a row to the width, and a
+ * newline inside a row breaks the box, so a post body passed as one row
+ * showed its first ~46 characters and nothing else.
+ */
+export function textRows(text: string, width: number, indent = ""): Array<{ label: string; value: string }> {
+  const room = Math.max(10, width - 2 - indent.length);
+  return text.split("\n").flatMap((line) =>
+    line.trim() === "" ? [{ label: "", value: "" }] : wordWrap(line, room).map((part) => ({ label: indent, value: part })),
+  );
+}
+
 /** ║  Label:           Value      ║ — aligned label-value pair */
 export function boxLine(label: string, value: string, width: number): string {
   const content = `  ${label}${value}`;

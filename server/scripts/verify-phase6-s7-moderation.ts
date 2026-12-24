@@ -219,8 +219,12 @@ async function main() {
       (forum.match(/emit\("forum:new-post"/g) || []).length === 1 && publishPost.includes('emit("forum:new-post"') &&
         (forum.match(/emit\("forum:new-reply"/g) || []).length === 1 && publishReply.includes('emit("forum:new-reply"') &&
         (forum.match(/this\.emit\("forum:post_created"/g) || []).length === 1 && publishPost.includes('this.emit("forum:post_created"') &&
-        (forum.match(/onForumActivity\(/g) || []).length === 2 &&
-        publishPost.includes("onForumActivity(") && publishReply.includes("onForumActivity("),
+        // Credits for AUTHORED content: exactly one each, inside publish*.
+        // SEED2 added a third call, for READING (already-published posts),
+        // which is pinned by its exact form so no authored credit hides as it.
+        (forum.match(/onForumActivity\(/g) || []).length === 3 &&
+        (forum.match(/onForumActivity\(userId, "read", forumId, postId\)/g) || []).length === 1 &&
+        publishPost.includes('onForumActivity(userId, "post"') && publishReply.includes('onForumActivity(reply.authorId, "reply"'),
       "so the withheld guard in front of them covers all of it",
     );
     check(

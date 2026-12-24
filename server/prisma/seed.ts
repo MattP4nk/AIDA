@@ -1902,6 +1902,26 @@ rm -rf /var/log/auth.log`,
   });
   console.log(`  [OK] Forum: ${techForum.name}`);
 
+  // SEED2: the public hub. Level 1 and proxy-free like the Tech board, but a
+  // place to meet rather than a topic: a new player's `forum scan` reaches
+  // exactly these two. Its threads (house rules pinned, intros, LFG) are the
+  // "hub" pool, stocked at boot (content/forumThreads.ts).
+  const hubForum = await prisma.forum.upsert({
+    where: { url: "junction.pub" },
+    update: {},
+    create: {
+      name: "The Junction",
+      url: "junction.pub",
+      description: "The public hub. Every new handle ends up here — say hi, find a crew, ask anything.",
+      category: "public",
+      securityLevel: 1,
+      isHoneypot: false,
+      isActive: true,
+      requiresProxy: false,
+    },
+  });
+  console.log(`  [OK] Forum: ${hubForum.name} (public hub)`);
+
   const undergroundForum = await prisma.forum.upsert({
     where: { url: "underground.onion" },
     update: {},
@@ -2644,7 +2664,7 @@ and the program is still running.
   console.log(
     `  AI Personas:  5 (Architect, AIDA, Steele, gh0st, Chen)`,
   );
-  console.log(`  Forums:       6 (with ${postCount} AI posts)`);
+  console.log(`  Forums:       ${await prisma.forum.count()} (with ${postCount} AI posts; the rest are stocked at boot)`);
   console.log(`  Shop:         from SHOP_CATALOG (synced at server boot)`);
   console.log(`  Fragments:    9`);
   console.log(`  Files:        ${await prisma.fileSystemNode.count({ where: { type: "file" } })} (${totalFilesCreated} Tier 1, the rest curated)`);

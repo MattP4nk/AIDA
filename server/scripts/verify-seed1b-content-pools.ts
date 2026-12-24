@@ -21,6 +21,7 @@ import "reflect-metadata";
 import { PrismaClient } from "@prisma/client";
 import { readFileSync } from "node:fs";
 import { deleteFixtureUsers } from "./lib/delete-fixture-user";
+import { deleteNewIdleNpcs, snapshotNpcIds } from "./lib/npc-handles";
 import { freeIp } from "./lib/free-ip";
 import { stripComments } from "./lib/strip-comments";
 
@@ -155,6 +156,9 @@ async function main() {
   const persona: any = getService<any>(TOKENS.PERSONA_SERVICE);
   const content: any = getService<any>(TOKENS.SERVER_CONTENT_SERVICE);
 
+  // Fixture forums are stocked with pool threads, which creates the NPC
+  // handle accounts that do not exist yet; those are fixture residue too.
+  const npcsBefore = await snapshotNpcIds(prisma);
   const tag = `s1b${Date.now().toString(36)}`;
   const userIds: string[] = [], serverIds: string[] = [], forumIds: string[] = [], messageIds: string[] = [];
   try {
@@ -305,6 +309,8 @@ async function main() {
     if (forumIds.length) await prisma.forum.deleteMany({ where: { id: { in: forumIds } } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — forums: ${e}`); });
     if (serverIds.length) await prisma.gameServer.deleteMany({ where: { id: { in: serverIds } } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — servers: ${e}`); });
     await deleteFixtureUsers(prisma, userIds).catch((e) => { fail++; console.log(`  [FAIL] cleanup — users: ${e}`); });
+    const gone = await deleteNewIdleNpcs(prisma, npcsBefore).catch((e) => { fail++; console.log(`  [FAIL] cleanup — npc handles: ${e}`); return [] as string[]; });
+    if (gone.length) console.log(`  (removed ${gone.length} NPC handle account(s) only fixture content used: ${gone.join(", ")})`);
   }
   const leftF = await prisma.forum.count({ where: { id: { in: forumIds } } });
   const leftS = await prisma.gameServer.count({ where: { id: { in: serverIds } } });

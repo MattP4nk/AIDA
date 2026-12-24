@@ -5183,9 +5183,110 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
             witness is the core `motd`.
           - `verify-phase5-r7-timelimit` calls `generateFromTemplate` directly; `seen` is now
             optional and defaults to no history.
-      - **SEED2 — a starter social space.** A new player's `forum scan` found 1 forum, with 5 others
-        locked behind Level 2-4 (observed 2026-12-22). Seed a level-1 public forum/hub and
-        starter threads, so players meet before they can hack each other.
+      - **SEED2 — a starter social space (DONE 2026-12-23).** A new player reaches level-1 forums
+        only: Networking 10, Social Engineering 5, and the forum gate is SE 5. Walking that path
+        as two fresh players over the socket showed the Tech board was reachable, but **almost
+        every step a new player is told to take failed:**
+        - `forum scan` gave a count and never named the forum, and everything after it needs a
+          25-character id.
+        - The access box advertised `forum read <postId>` and `forum post <title> <content>`.
+          Both are usage errors, because each needs the forum as well.
+        - **`forum read` showed the first ~46 characters of every post.** `boxLine` truncates and
+          the whole body was one row; a newline also broke the box.
+        - Replies were fetched by `readPost` but never rendered.
+        - Tutorial step 6 says `forum list` (no such subcommand), `forum read <id>` and
+          `forum post <id>` (both wrong). Its objective `forum_interaction` ("Browse or post") was
+          credited only by posting or replying, so a player who browsed as told stayed stuck.
+
+        **Fixes:**
+        - **The Junction** (`junction.pub`, category `public`, level 1, no proxy): the hub, seeded
+          next to the Tech board. It is stocked at boot from a `hub` pool (6 threads: house rules,
+          intros, LFG on the training network, faction Q&A, early credits, night shift). The
+          house rules are pinned, and `PoolThread.pinned` is never left to the draw.
+        - **Forum names.** `ForumAccessService.resolveForumRef` accepts an exact id unchanged, or a
+          short name / url / name in any case. Names are matched **only among forums the player
+          has found**: a name is easy to guess, and `accessForum` discovers whatever it is handed.
+          The control proved it, since unrestricted names let `forum access underground` through
+          to the proxy check. An ambiguous name is refused and both ids are named. The resolver
+          runs once in `handleForum` for every subcommand, so the client's ForumDialog (which
+          re-sends what was typed) gets it too. `utils/forumHandle.ts` holds the short name.
+        - `forum scan` names each forum and suggests `forum access <hub>`. `forum list` is an
+          alias, and the listing shows "Open with: forum access X". The access hints are now the
+          real commands.
+        - `asciiBox.textRows` (with `wordWrap` moved from `outputFormatter`) renders post bodies in
+          full, and a REPLIES section follows the post.
+        - Reading credits `forum_interaction` only (`onForumActivity(…, "read")`). The tutorial
+          text names real commands.
+        - `verify-phase6-s7-moderation` pinned exactly 2 `onForumActivity` calls. It now pins 3:
+          the two authored credits still inside `publish*`, and the read credit by its exact form.
+        - Harness: `scripts/verify-seed2-starter-hub.ts`, 23 checks, needs the dev server. It has
+          6 code negative controls, all red and restored, and the pinned-house-rules check is a
+          deterministic control (`Math.random = () => 0` rotates the first pool entry out).
+        - A fresh-DB suite run caught a leak in SEED1b's harness through `check-fixture-leaks`.
+          Stocking a fixture forum creates the NPC handle accounts it posts as, and deleting
+          the forum does not remove them. Fixed with `scripts/lib/npc-handles.ts`: snapshot the
+          NPC ids, then delete only new accounts with no post, reply or membership left. Used by
+          both seed harnesses, and the control reproduced the leak (29 → 33 NPC accounts).
+        - The open question it raised (ids bypassed levels) was settled by FA, below.
+      - **FA — one entry rule for every forum door (DONE 2026-12-23).** The maintainer decided:
+        "Players should be able to ask for access to a forum by its name too. Faction forums must
+        only be accessed by members of the faction."
+        **Before:**
+        - `accessForum` discovered ANY forum it was handed an id for, with no level check.
+        - Read, search, tags, member lists and profiles checked nothing at all.
+        - Faction boards were gated by level, so any level-3 rival could read the Garrison
+          Briefing Room.
+        - The `--proxy` FLAG stood in for a proxy, in scan and access alike.
+
+        **The rule:** `ForumAccessService.checkEntry`, with `assertCanEnter` as its throwing form.
+        1. A faction's board (`category "faction"` + factionId, `isFactionBoard`) is for its
+           members only, checked LIVE. Membership stands in for the level.
+        2. Proxy-only forums need a live connection (`proxyFor`). A `--proxy` flag with none
+           connected is refused.
+        3. A forum already found is open.
+        4. Otherwise it opens only if `forum scan` would find it now. An id or a name works as a
+           targeted scan; it saves typing, not skill.
+
+        **Where it is enforced:** all 14 player doors call it. Those are access, read, search,
+        tag, members, profile, the two pagers, post, reply, both votes, report, and register;
+        a forum moderator's `checkAdmin` calls it too (system staff are exempt).
+
+        **Names:** `resolveForumRef` now matches among active forums plus the ones the player has
+        found. SEED2's found-only limit existed because of the id hole, which is now closed.
+
+        **Scan and listing:**
+        - `forum scan` names other factions' boards under "Members only".
+        - The forum list drops a board whose faction you have left.
+        - The live feed (`liveFeedMembership(userId)`) streams faction boards to members only.
+        - `index.ts` re-syncs board rooms on `faction:member_joined`/`member_left`, so a leaver
+          stops receiving posts mid-session.
+
+        **Paging:** `getPosts` and `getReplies` had zero callers. The maintainer asked whether
+        they were unneeded; they were needed. `forum access` showed the first 5 of 20 fetched
+        posts, so The Junction's 6th thread was unreachable, and `forum read` showed 10 replies
+        while saying there were more. Both are now wired:
+        - `forum access <forum> [page]`, 8 posts per page.
+        - `forum read <forum> <postId> [page]`, 10 replies per page.
+        - `accessForum`'s own post list was dropped. It had no `isHidden` filter, so
+          moderation-blocked posts still showed in `forum access`, the same S7 gap missed on a
+          second path. `_count.posts` now skips hidden posts everywhere.
+
+        **Box layout:** post rows were `[<25-char id>] title` in a 46-column row, which cut
+        every title to 17 characters. The title and author now wrap on their own rows, with the
+        id on the next row. Descriptions wrap, and a long post title is repeated in full.
+
+        **Not changed:** forum `isActive` has no writer in `src/`. It only hides a forum from
+        scans (harness fixtures rely on that), so the entry rule ignores it. If deactivating a
+        forum ever becomes a feature, decide then whether it locks out members.
+
+        **Harness:** `verify-fa-forum-access.ts`, 31 checks, needs the dev server. L1 is end to
+        end: two members on real sockets, one runs `faction leave`, and only the other keeps
+        hearing the board. 10 negative controls. SEED2's name checks were updated, and its new
+        title-and-id check fails on the old row layout.
+        `verify-forum-feed-access` pinned "registering needs discovery first", which this
+        decision replaced. It now asserts both sides: an unfound forum out of reach is refused
+        with its requirement and leaves no row; one in reach registers and is recorded as found.
+        Its control (level gate off) went red.
       - **SEED3 — interaction hooks:** first, `ForumContentService.handleNPCReply` / `createAIReply`
         have ZERO callers (re-verified 2026-12-23), so no NPC ever answers a player's post — wire
         them (AI-budgeted, pool-fallback). Then faction recruitment boards, co-op-friendly starter targets,

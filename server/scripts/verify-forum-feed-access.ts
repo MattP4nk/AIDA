@@ -326,22 +326,40 @@ async function main() {
           "the registration gate and the feed predicate are independent defences",
         );
 
-        // ── Discovery is required ────────────────────────────────────
+        // ── An id alone is not entry ─────────────────────────────────
+        // This pinned "you must have found it first". FA (2026-12-23, the
+        // maintainer's call: players may ask for a forum by name too) made
+        // the rule ForumAccessService.checkEntry: an unfound forum is entered
+        // — registered on — only if `forum scan` would find it now. The
+        // intent survives: knowing an id is not enough for one out of reach.
         const undiscovered = await mkForum("undiscovered", true);
+        await prisma.forum.update({ where: { id: undiscovered.id }, data: { securityLevel: 3 } });
         let discErr: any = null;
         try {
           await forums.access.registerForumAccount(joiner.id, undiscovered.id, `${tag}_ju`);
         } catch (e) { discErr = e; }
+        const leaked = await prisma.forumDiscovery.count({ where: { userId: joiner.id, forumId: undiscovered.id } })
+          + await prisma.forumMember.count({ where: { userId: joiner.id, forumId: undiscovered.id } });
         check(
-          "registering on a forum you have never found is refused",
-          discErr !== null && /found this forum/i.test(String(discErr?.message)),
-          `${discErr?.message ?? "no error — knowing the id was enough"}`,
+          "registering on an unfound forum out of reach is refused, and leaves no trace",
+          discErr !== null && leaked === 0,
+          `${discErr?.message ?? "no error — knowing the id was enough"} · ${leaked} row(s)`,
         );
         check(
-          "and the refusal names the fix rather than claiming it does not exist",
-          /access it first/i.test(String(discErr?.message)),
-          `"${discErr?.message}" — "Forum not found" for a forum that plainly exists ` +
-          "reads as a bug",
+          "and the refusal names what it takes rather than claiming it does not exist",
+          /level 3 forum — it needs Networking 40 and Hacking 30/.test(String(discErr?.message)),
+          `"${discErr?.message}"`,
+        );
+        const inReach = await mkForum("inreach", true);
+        let reachErr: any = null;
+        try {
+          await forums.access.registerForumAccount(joiner.id, inReach.id, `${tag}_jr`);
+        } catch (e) { reachErr = e; }
+        const how = await prisma.forumDiscovery.findFirst({ where: { userId: joiner.id, forumId: inReach.id }, select: { method: true } });
+        check(
+          "an unfound forum in reach registers like `forum access` does, and is recorded as found",
+          reachErr === null && how?.method === "direct_access",
+          `${reachErr?.message ?? "registered"} · ${how?.method ?? "no discovery"}`,
         );
       } finally {
         (forums as any).access.io = realIo;
