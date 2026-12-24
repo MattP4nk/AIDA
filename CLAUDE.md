@@ -273,6 +273,11 @@ Each was re-verified against source on 2026-09-24; the verdict is marked.
   maintainer declared all dev-DB data test data and the dev DB was reset with it (MD1); it is
   sanctioned there now, and the fresh-DB suite is the seed's test. Still stop the dev server
   first (it caches DB state in memory) and restart it after. Never against anything else.
+  **A bare `npm run db:seed` is exactly as destructive**: it truncates every table first
+  (`prisma/clearWorld.ts`, Prisma's own model list) and builds the same world a reset does
+  (SEED4, proven with `scripts/world-fingerprint.ts`). `prisma/` is in **no tsconfig** — typecheck
+  the seed with a scratch config extending `tsconfig.scripts.json` (set `typeRoots` to
+  `server/node_modules/@types`), or a seed-only edit goes unchecked.
 - **The client build now REQUIRES `VITE_API_URL`** — but only for
   `mode === "production"` ([vite.config.ts:13](client/vite.config.ts:13)). The dev
   fallback `http://localhost:3001/api` is still live in

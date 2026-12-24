@@ -5364,8 +5364,41 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
         Suite: 115/116 before the re-record (only a8), a8 9/0 after; golden 23/0.
         **Gotcha:** `prisma/seed.ts` is in NO tsconfig — typecheck it ad hoc with a config
         extending tsconfig.scripts.json (typeRoots → server/node_modules/@types).
-      - **SEED4 — the seed stays idempotent and fast**, with the fresh-DB suite as its test: after
-        `npm run db:reset` the full `npm run verify` must pass.
+      - [x] **SEED4 — the seed stays idempotent and fast — DONE 2026-12-24 (uncommitted at time of
+        writing).** "Idempotent" here = a bare `npm run db:seed` on a populated DB builds the same
+        world `db:reset` builds (the seed is itself a reset: wipe, then build).
+        **It was not.** The wipe was a hand list of 57 `deleteMany()`; the schema has 70 models.
+        `db:reset` never noticed — `db push --force-reset` empties the schema first, so the list
+        only ever ran on empty tables. On a populated DB the 13 unlisted models survived where no
+        cascade reached them: measured after a boot + one registration, HEAD's seed left
+        **NarrativeEpoch 1, StoryLedger 6, ContentDraft 4** — the reseeded world carried the old
+        world's epoch and story ledger.
+        **Fix:** `prisma/clearWorld.ts` — `worldTables()` = Prisma's DMMF model list (by db table
+        name), `clearWorld(db)` = one `TRUNCATE … RESTART IDENTITY` (no CASCADE: every FK is inside
+        the list, so a foreign reference should error, not wipe). The seed calls it first. A model
+        added later is cleared without anyone remembering.
+        Consequences in the seed: every `upsert` always creates, so the three non-empty `update`
+        branches were dead — U2b's comment ("the retune has to reach databases that are already
+        seeded") was false even before this change (the old list also deleted every gameServer),
+        and so was mine from SEED3 for the Relay/Vault. All `update: {}` now, comments corrected.
+        "Deterministic key generator for reproducible seeds" sat above `Math.random()` — corrected
+        (keys, NPC passwords and view counts are random per run).
+        **Proof (one-off, destructive, so not in the suite):** `scripts/world-fingerprint.ts`
+        (structure of the world: every table's row count + servers, links, users, personas,
+        factions, forums, files, posts; no ids/timestamps/random values). Boot + register → HEAD
+        seed → F0; boot + register → new seed → F1; `db:reset` → F2; seed again → F3.
+        **F1 == F2 == F3** (whole fingerprint); F0 differs only in those 3 counts.
+        **Fast:** seed 2.7-2.8 s, `db push --force-reset` 2.3 s — about 5 s for a reset. Nothing to
+        optimize.
+        **Harness** `verify-seed4-world-clear` (6, no dev server needed): W1 the list = every model
+        in schema.prisma; W2 the real clear run in a transaction that always rolls back (17
+        non-empty tables → 0 rows; world shape identical afterwards; `lock_timeout` 5s so it fails
+        instead of waiting on the dev server); W3 the seed clears through clearWorld before its
+        first write, no bare `deleteMany()`, no live `update` branch. 4 controls RED (a dropped
+        model fails W1 and W2 — "left: NarrativeEpoch=1").
+        **The SEED4 test itself — fresh-DB suite:** dev server stopped → `db:reset` (all 70 tables
+        cleared, 40 servers) → server restarted with `RATE_LIMIT_MAX_REQUESTS=1000` → `npm run
+        verify` **117 ok / 0 fail, 2314 checks** → golden **23/0**.
 - [x] **AI MODEL REPLACED 2026-12-22: `AI_MODEL=deepseek-v4.1-flash`** (maintainer). Probed:
       ~0.6-1.2s per moderation verdict and per short JSON generation. **Turning the AI back on
       exposed three defects, all fixed the same day:**

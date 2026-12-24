@@ -1,6 +1,7 @@
 import { PrismaClient } from "@prisma/client";
 import bcrypt from "bcryptjs";
 import { assignNpcOwnership } from "./npcOwnership";
+import { clearWorld } from "./clearWorld";
 import { reconcileShopItems } from "./reconcileShopItems";
 import { systemUserCreateData } from "../src/utils/systemUserData";
 import { provisionStaticWorldContent } from "../src/services/staticWorldContent";
@@ -40,104 +41,13 @@ async function main() {
   console.log("========================================\n");
 
   // ============================================================
-  // SECTION 0: CLEAR EXISTING DATA (reverse dependency order)
+  // SECTION 0: CLEAR EXISTING DATA
   // ============================================================
+  // Every table the schema defines (prisma/clearWorld.ts). This was a hand
+  // list of 57 deleteMany() calls that had fallen 13 models behind.
   console.log("Clearing existing data...");
-
-  // PvP / hacking
-  await prisma.bounty.deleteMany();
-  await prisma.activeTrace.deleteMany();
-  await prisma.backdoor.deleteMany();
-  await prisma.hackSession.deleteMany();
-
-  // Phase 5 misc
-  await prisma.censorshipRule.deleteMany();
-  await prisma.darkNetDiscovery.deleteMany();
-  await prisma.playerAlias.deleteMany();
-  await prisma.factionWar.deleteMany();
-  await prisma.factionResourceTick.deleteMany();
-  await prisma.contestParticipant.deleteMany();
-  await prisma.serverContest.deleteMany();
-
-  // Notifications & inventory
-  await prisma.notification.deleteMany();
-  await prisma.inventoryItem.deleteMany();
-  await prisma.shopItem.deleteMany();
-
-  // Network topology
-  await prisma.discoveredLink.deleteMany();
-  await prisma.serverLink.deleteMany();
-
-  // Forums & posts
-  await prisma.postReport.deleteMany();
-  await prisma.postVote.deleteMany();
-  await prisma.postReply.deleteMany();
-  await prisma.post.deleteMany();
-  await prisma.forumDiscovery.deleteMany();
-  await prisma.forumMember.deleteMany();
-  await prisma.forumReply.deleteMany();
-  await prisma.forumPost.deleteMany();
-  await prisma.forum.deleteMany();
-
-  // Story & intel
-  await prisma.keyFragmentDiscovery.deleteMany();
-  await prisma.keyFragment.deleteMany();
-  await prisma.intelligenceReport.deleteMany();
-  await prisma.storyProgress.deleteMany();
-
-  // AI system
-  await prisma.aidaClue.deleteMany();
-  await prisma.factionKnowledge.deleteMany();
-  await prisma.aIAction.deleteMany();
-  await prisma.aIKnowledge.deleteMany();
-
-  // Missions & story arcs
-  await prisma.mission.deleteMany();
-  await prisma.storyArc.deleteMany();
-
-  // Events
-  await prisma.eventSubscription.deleteMany();
-  await prisma.gameEvent.deleteMany();
-
-  // Security & audit
-  await prisma.hackLog.deleteMany();
-  await prisma.auditLog.deleteMany();
-
-  // Factions
-  await prisma.factionEvent.deleteMany();
-  await prisma.factionStanding.deleteMany();
-  await prisma.factionMember.deleteMany();
-
-  // Servers & files
-  await prisma.serverAccessKey.deleteMany();
-  await prisma.serverConnection.deleteMany();
-  await prisma.fileSystemNode.deleteMany();
-  await prisma.gameServer.deleteMany();
-  await prisma.network.deleteMany();
-
-  // Proxy
-  await prisma.proxyConnection.deleteMany();
-
-  // Messages & contacts
-  await prisma.contact.deleteMany();
-  await prisma.message.deleteMany();
-
-  // Player
-  await prisma.progressBackup.deleteMany();
-  await prisma.playerProgress.deleteMany();
-  await prisma.userSession.deleteMany();
-
-  // Config
-  await prisma.gameConfig.deleteMany();
-
-  // Faction depends on AIPersona, so clear faction first, then persona
-  await prisma.faction.deleteMany();
-  await prisma.aIPersona.deleteMany();
-
-  // Users last
-  await prisma.user.deleteMany();
-
-  console.log("  [OK] All tables cleared\n");
+  const cleared = await clearWorld(prisma);
+  console.log(`  [OK] All ${cleared} tables cleared\n`);
 
   // ============================================================
   // SECTION 1: NPC SYSTEM USERS (for AI persona forum posts)
@@ -516,11 +426,11 @@ expand CyberCorp's market dominance and acquire valuable data.`,
 
   const trainingFirewall = await prisma.gameServer.upsert({
     where: { ipAddress: "10.10.10.30" },
-    // Deliberately NOT `{}` like its neighbours: the U2b retune has to reach
-    // databases that are already seeded, or the change is inert everywhere
-    // except a fresh reset and would read as applied while doing nothing.
-    // Scoped to the one field being retuned so nothing else is clobbered.
-    update: { securityLevel: 3 },
+    // This was `update: { securityLevel: 3 }`, "so the U2b retune reaches
+    // databases that are already seeded". It never could: SECTION 0 empties
+    // every table first, so every upsert here creates. A seeded world changes
+    // by reseeding, which rebuilds it (SEED4).
+    update: {},
     create: {
       name: "Training Firewall",
       ipAddress: "10.10.10.30",
@@ -548,11 +458,11 @@ expand CyberCorp's market dominance and acquire valuable data.`,
   // the Training Gateway, so new players meet each other on the way in. The
   // Relay is a first solo hack; the Vault opens only to a crew of two
   // (accessRules `crew`, enforced by HackService.crewCheck): both connected
-  // to the Gateway at once. `update` sets the fields that make them what they
-  // are, so an already-seeded world gets them too.
+  // to the Gateway at once. (Like every upsert here, this always creates —
+  // SECTION 0 empties every table first.)
   const trainingRelay = await prisma.gameServer.upsert({
     where: { ipAddress: "10.10.10.40" },
-    update: { isPublic: true, accessMethod: "hackable", securityLevel: 1 },
+    update: {},
     create: {
       name: "Training Relay",
       ipAddress: "10.10.10.40",
@@ -571,7 +481,7 @@ expand CyberCorp's market dominance and acquire valuable data.`,
   });
   const trainingVault = await prisma.gameServer.upsert({
     where: { ipAddress: "10.10.10.50" },
-    update: { isPublic: true, accessMethod: "hackable", securityLevel: 1, accessRules: [{ type: "crew", value: 2 }] },
+    update: {},
     create: {
       name: "Training Vault",
       ipAddress: "10.10.10.50",
@@ -1285,7 +1195,10 @@ expand CyberCorp's market dominance and acquire valuable data.`,
   // ============================================================
   console.log("\nSetting server visibility and access controls...");
 
-  // Deterministic key generator for reproducible seeds
+  // Access keys: RANDOM per seed run (this said "deterministic … for
+  // reproducible seeds" above Math.random()). Every reseed issues new keys.
+  // Also random per run: NPC login passwords and post view counts — so two
+  // seeded worlds match in structure, not bytes.
   const genKey = (prefix: string) =>
     `${prefix}-${Math.random().toString(36).substring(2, 10).toUpperCase()}`;
 
