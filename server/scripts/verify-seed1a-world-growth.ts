@@ -364,7 +364,9 @@ async function main() {
       const call = at >= 0 ? persona.slice(persona.lastIndexOf("safeAI", at), persona.indexOf("});", at)) : "";
       check(`${ctx}: no retry (a retry sent the mail twice)`, !!call && !/retry:\s*true/.test(call) && !/onRetrySuccess/.test(call), call ? "" : "call not found");
     }
-    check("the welcome is addressed by name, not by user id", /fallbackWelcomeMessage\([^)]*playerName/.test(persona));
+    // SEED1b moved the fallback to the mail pool; verify-seed1b-content-pools
+    // proves the pool mail names the player (C6). Here: the welcome still uses it.
+    check("the welcome falls back to pool mail addressed by name", /this\.poolMail\(factionShort, "welcome", userId\)/.test(persona));
   } finally {
     for (const p of bindings) await personaGen.discardBinding(p).catch((e: unknown) => { fail++; console.log(`  [FAIL] cleanup — binding: ${e}`); });
     if (draftIds.length) await prisma.contentDraft.deleteMany({ where: { id: { in: draftIds } } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — drafts: ${e}`); });

@@ -36,6 +36,7 @@ import {
   buildDesignedObjectives,
   deriveObjectiveRules,
 } from "./missionDesign";
+import { pickUnused } from "../content/pick";
 
 /**
  * MissionGenerator Service
@@ -159,6 +160,9 @@ export class MissionGeneratorService {
 
       // Track used template IDs for deduplication within this batch
       const usedTemplateIds = new Set<string>();
+      // SEED1b: briefings this player has had (any mission they hold or
+      // held), so a template's title and description come unused-first.
+      const seenBriefings = await this.seenBriefings(userId);
 
       // GEN3 (2026-12-23): the first AI_DESIGNED_MISSIONS_PER_BATCH offers are
       // designed by the Game Master — it chooses and mixes the objectives,
@@ -191,7 +195,7 @@ export class MissionGeneratorService {
         );
         if (!template) continue;
         usedTemplateIds.add(template.id);
-        const mission = this.generateFromTemplate(template, progress);
+        const mission = this.generateFromTemplate(template, progress, seenBriefings);
         const missionId = await this.createMission(mission, userId);
         if (missionId) {
           missionIds.push(missionId);
@@ -303,24 +307,38 @@ export class MissionGeneratorService {
     return selectWeightedTemplate(eligible, playerLevel) ?? null;
   }
 
+  /** SEED1b: the titles and descriptions of every mission the player holds or held. */
+  private async seenBriefings(userId: string): Promise<{ titles: Set<string>; descriptions: Set<string> }> {
+    const held = await this.playerMissions.list(userId);
+    const missions = held.length
+      ? await db.client.mission.findMany({
+        where: { id: { in: held.map((h) => h.missionId) } },
+        select: { title: true, description: true },
+      })
+      : [];
+    return {
+      titles: new Set(missions.map((m) => m.title)),
+      descriptions: new Set(missions.map((m) => m.description)),
+    };
+  }
+
   /**
    * Generate mission from template
    */
   private generateFromTemplate(
     template: MissionTemplate,
     progress: any,
+    /** What the player has had (seenBriefings); none given = no history. */
+    seen: { titles: Set<string>; descriptions: Set<string> } = { titles: new Set(), descriptions: new Set() },
   ): GeneratedMission {
     const playerLevel = this.calculateLevel(progress.experience);
 
-    // Select random title and description
-    const title =
-      template.titleTemplates[
-        Math.floor(Math.random() * template.titleTemplates.length)
-      ] || "Mission";
+    // SEED1b: a title and description the player has not had, else any.
+    const title = pickUnused(template.titleTemplates, seen.titles, (t) => t) ?? "Mission";
     const description =
-      template.descriptionTemplates[
-        Math.floor(Math.random() * template.descriptionTemplates.length)
-      ] || "Complete the mission objectives.";
+      pickUnused(template.descriptionTemplates, seen.descriptions, (d) => d) ?? "Complete the mission objectives.";
+    seen.titles.add(title);
+    seen.descriptions.add(description);
 
     // Pick a difficulty value from the template's range
     const difficulty =

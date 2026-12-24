@@ -822,6 +822,11 @@ function scheduleBackgroundJobs(
   ));
   logger.info("✅ Architect periodic evaluation scheduled (every 2h)");
 
+  // SEED1b: stock the forums — pool threads first, the AI only past them.
+  // Fire-and-forget like the dungeon below; re-entrant per forum.
+  getService<ForumService>(FORUM_SERVICE).content.populateForumContent()
+    .catch((err) => logger.error({ err }, "Forum stocking failed"));
+
   // Initialize DarkNet Dungeon system — ensure at least one active dungeon
   const dungeonService = getService<DarkNetDungeonService>(
     DARKNET_DUNGEON_SERVICE,

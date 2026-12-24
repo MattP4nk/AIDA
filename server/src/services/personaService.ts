@@ -9,15 +9,13 @@ import { LOGGER, FILE_SERVICE } from "../di/tokens";
 import { PersonaMissionGenService } from "./personaMissionGenService";
 import { PersonaActionService } from "./personaActionService";
 import {
-  fallbackWelcomeMessage,
-  fallbackDepartureMessage,
-  fallbackPromotionMessage,
   fallbackContestPost,
   fallbackWarDeclarationPost,
   fallbackWarEndPost,
 } from "../utils/aiFallbacks";
 import { validateMessageOutput } from "../utils/aiOutputValidator";
 import { safeExecute, safeAI } from "../utils/safeExecute";
+import { pickNpcMail, type MailEntry, type MailKind } from "../content/npcMail";
 
 /** Inline validator for ad-hoc { title, content } forum post shapes */
 function validateTitleContent(parsed: any): { title: string; content: string } | null {
@@ -121,8 +119,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const { enrichWithTopology } = await import("./worldTopologyContext");
       const enrichedSystemPrompt = await enrichWithTopology(leader.systemPrompt, this.prisma, this.logger);
 
-      // SEED1a: the fallback addresses the player by NAME (it was given the userId).
-      const playerName = (await this.prisma.user.findUnique({ where: { id: userId }, select: { username: true } }))?.username ?? "operative";
+      const fallbackMail = await this.poolMail(factionShort, "welcome", userId);
 
       const msg = await safeAI({
         kind: "persona",
@@ -131,7 +128,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
         systemPrompt: enrichedSystemPrompt,
         expectedFormat: '{ "subject": "string", "content": "string (min 5 chars)" }',
         validate: validateMessageOutput,
-        fallback: () => ({ subject: "Welcome", content: fallbackWelcomeMessage(factionShort, playerName) }),
+        fallback: fallbackMail,
         context: "Welcome message for new faction member",
         logger: this.logger,
       });
@@ -163,7 +160,8 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
 
       const { enrichWithTopology } = await import("./worldTopologyContext");
       const enrichedSystemPrompt = await enrichWithTopology(leader.systemPrompt, this.prisma, this.logger);
-
+      // SEED1b: by name — this passed the userId as the username.
+      const fallbackMail = await this.poolMail(factionShort, "departure", userId);
 
       const msg = await safeAI({
         kind: "persona",
@@ -172,7 +170,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
         systemPrompt: enrichedSystemPrompt,
         expectedFormat: '{ "subject": "string", "content": "string (min 5 chars)" }',
         validate: validateMessageOutput,
-        fallback: () => ({ subject: "Departure", content: fallbackDepartureMessage(factionShort, userId) }),
+        fallback: fallbackMail,
         context: "Departure message for leaving faction member",
         logger: this.logger,
       });
@@ -207,7 +205,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
 
       const faction = await this.prisma.faction.findUnique({ where: { id: factionId }, select: { shortName: true } });
       const factionShort = faction?.shortName || "garrison";
-
+      const fallbackMail = await this.poolMail(factionShort, "promotion", userId, newRank.replace(/_/g, " "));
 
       const msg = await safeAI({
         kind: "persona",
@@ -216,7 +214,7 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
         systemPrompt: enrichedSystemPrompt,
         expectedFormat: '{ "subject": "string", "content": "string (min 5 chars)" }',
         validate: validateMessageOutput,
-        fallback: () => ({ subject: "Promotion", content: fallbackPromotionMessage(factionShort, newRank) }),
+        fallback: fallbackMail,
         context: "Promotion acknowledgment message",
         logger: this.logger,
       });
@@ -227,6 +225,23 @@ Respond ONLY with JSON: { "subject": "...", "content": "..." }`;
       const err = error instanceof Error ? error : new Error(String(error));
       this.logger.debug?.({ err, context: "onHighRankAchieved" }, `[onHighRankAchieved] ${err.message}`);
     }
+  }
+
+  /**
+   * SEED1b: a leader's mail from the pool (content/npcMail.ts), one this
+   * player has not received — their inbox is the used-set.
+   */
+  private async poolMail(factionShort: string, kind: MailKind, userId: string, rank?: string): Promise<MailEntry> {
+    const [user, inbox] = await Promise.all([
+      this.prisma.user.findUnique({ where: { id: userId }, select: { username: true } }),
+      this.prisma.message.findMany({
+        where: { recipientId: userId },
+        orderBy: { timestamp: "desc" },
+        take: 200,
+        select: { content: true },
+      }),
+    ]);
+    return pickNpcMail(factionShort, kind, { name: user?.username ?? "operative", ...(rank ? { rank } : {}) }, new Set(inbox.map((m) => m.content)));
   }
 
   /**

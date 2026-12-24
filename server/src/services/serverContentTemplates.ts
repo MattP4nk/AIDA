@@ -8,6 +8,7 @@
  * matrix, and the move left all 228 cases byte-identical.
  */
 import { ContentEncoder } from "../utils/contentEncoder";
+import { rolePoolFiles } from "../content/roleFiles";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -554,7 +555,22 @@ export const DEFAULT_CONTENT: ServerContentPlan = {
 // Role-based static content generators (with network context injection)
 // ---------------------------------------------------------------------------
 
+/**
+ * SEED1b: a server's Tier 1 content — its role's core set (below, the same
+ * for every server of the role) plus EXTRAS_PER_SERVER entries from the
+ * role's pool (content/roleFiles.ts), chosen stably by address and role.
+ */
 export function generateRoleContent(ctx: NetworkContext): ServerContentPlan {
+  const core = coreRoleContent(ctx);
+  const taken = new Set(core.files.map((f) => f.path));
+  return {
+    directories: core.directories,
+    files: [...core.files, ...rolePoolFiles(ctx).filter((f) => !taken.has(f.path))],
+  };
+}
+
+/** The files every server of a role gets — where the navigation hints live. */
+export function coreRoleContent(ctx: NetworkContext): ServerContentPlan {
   const { server, linkedServers, allNetworkServers, employeeRoster, network } =
     ctx;
   const e = (i: number) => employeeRoster[i % employeeRoster.length]!;

@@ -5121,12 +5121,74 @@ All fixed, each negative-controlled (reverted → red → restored byte-identica
         Open: `exfiltrate_data` binding is held by two layers (the planting set and the
         control) — removing either alone stays green; admin-created servers (`adminApi/servers`)
         are not linked automatically (the admin links them).
-      - **SEED1 — pre-authored content pools** the generators draw from before calling the AI:
-        server file sets per role, mission briefings/targets, forum thread starters, NPC mail.
+      - **SEED1b — pre-authored content pools, drawn pool-first (DONE 2026-12-23).** Typed data
+        in `server/src/content/`, drawn by `content/pick.ts`, in one of two ways. **Stable** choices
+        are seeded by address and role, so the seed, runtime Tier 1 and re-provisioning agree.
+        **Unused-first** choices come from what the reader has not seen, and a pool repeats only
+        once it is spent.
+        - **Server files.** `roleFiles.ts` holds 34 entries over 8 roles. A server keeps
+          `coreRoleContent` (the old Tier 1 set, which carries the navigation hints, unchanged
+          byte for byte against the A8 baseline) plus `EXTRAS_PER_SERVER` = 2 stable extras. An
+          extra never takes a core path. The seed's separate `getFilesForRole` set (~350 lines) is
+          gone: Tier 1 now lives in `services/staticWorldContent.ts`, which uses Prisma only, so
+          the seed can call it without booting DI or the AI. The seed calls
+          `provisionStaticWorldContent` and stamps `staticContentAt`; runtime calls
+          `loadNetworkContext` / `buildStaticPlan` / `writeContentPlan`.
+          - Fixed along the way: directory flags were applied by bare NAME, so a hidden `/a/cache`
+            hid whichever `cache` the database returned first. The control returned `["b"]`.
+            Flags are now applied by path.
+          - The seed's summary counts are real now; "34 servers" had been hardcoded.
+        - **Forums.** `forumThreads.ts` holds tech 6, market 8, honeypot 5, garrison 5,
+          dothackers 5, cybercorp 5 and general 3.
+          - `populateForumContent` had **no caller**, and its doc claimed `index.ts` called it. It
+            also skipped everything if any post existed, and the seed writes 11. So the tech board
+            and the honeypot were empty.
+          - It now runs at boot and is re-entrant per forum: `stockForum` fills a forum to
+            `FORUM_MIN_THREADS` = 5 with threads it does not have yet, and the AI is asked only
+            once the pool is spent. Replies are posted and counted.
+          - The `retry`/`onRetrySuccess` double-post is gone. `insertFallbackPosts` and
+            `fallbackForumPost` are deleted, since nothing called them any more.
+          - The leader sticky now goes only to a faction's OWN forum that has no sticky yet.
+            Before, it went to any forum with a `factionId`, which pinned CyberCorp's "Employee
+            Forum Guidelines" on the CyberCorp-owned honeypot.
+          - The DarkNet pool merged into the market pool: the Underground Market is DarkNet's,
+            but its category is `underground`, so a separate DarkNet pool could never be reached.
+        - **Mail.** `npcMail.ts` holds 5 each of welcome, departure and promotion for 4 factions,
+          with `{name}` and `{rank}` placeholders. Mail stays AI-first; the pool is the fallback,
+          and the player's inbox is the used-set (`PersonaService.poolMail`).
+          - Departure passed the userId as the username.
+          - The welcome's "personalisation" was a regex that swapped in the name for the first
+            occurrence of operative|recruit|node|associate.
+          - The 2-3 inline templates per faction were deleted.
+        - **Missions.**
+          - A template's title and description are drawn unused-first against every mission the
+            player holds or held, and against the current batch (`seenBriefings`).
+          - Target names: `targetNames.ts` holds 25, 20 and 20 names per zone, none already used in
+            the world. Past the pool a name gets the lowest free numeral; it was 10 per zone at
+            random, with no check.
+        - Harness: `scripts/verify-seed1b-content-pools.ts`, 50 checks, with 7 code negative
+          controls (all red, all restored). The A8 server-content baseline was re-recorded only
+          after proving that `coreRoleContent` matched the old baseline in all 49 changed cases.
+        - Not covered: `fallbackRecruitmentDM` and `fallbackMissionFlavor` were in the plan but
+          do not exist in source.
+        - The suite caught three harnesses still pinned to the old code; each was retargeted,
+          not narrowed.
+          - `verify-seed-fs-uniques` parsed `getFilesForRole` out of `seed.ts`. It now builds
+            800 real Tier 1 plans (8 roles × 5 factions × 20 addresses) and checks each one: no
+            duplicate file and no file named like a directory. This matters because
+            `writeContentPlan` upserts, so a collision drops a node silently instead of throwing.
+            Two code controls went red.
+          - `verify-tutorial-altpath` used the seed's `/etc/firewall.conf` as the visible sibling
+            of the hidden key. That file is now a pool extra and is not on every gateway, so the
+            witness is the core `motd`.
+          - `verify-phase5-r7-timelimit` calls `generateFromTemplate` directly; `seen` is now
+            optional and defaults to no history.
       - **SEED2 — a starter social space.** A new player's `forum scan` found 1 forum, with 5 others
         locked behind Level 2-4 (observed 2026-12-22). Seed a level-1 public forum/hub and
         starter threads, so players meet before they can hack each other.
-      - **SEED3 — interaction hooks:** faction recruitment boards, co-op-friendly starter targets,
+      - **SEED3 — interaction hooks:** first, `ForumContentService.handleNPCReply` / `createAIReply`
+        have ZERO callers (re-verified 2026-12-23), so no NPC ever answers a player's post — wire
+        them (AI-budgeted, pool-fallback). Then faction recruitment boards, co-op-friendly starter targets,
         seeded NPC contacts that answer `msg`, so a fresh world has someone to talk to.
       - **SEED4 — the seed stays idempotent and fast**, with the fresh-DB suite as its test: after
         `npm run db:reset` the full `npm run verify` must pass.

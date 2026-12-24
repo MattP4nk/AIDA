@@ -226,8 +226,11 @@ async function main() {
   const lsShowsKey = lsOut.includes(".fw_maintenance.key");
   const lsPlain = await run("ls", ["/etc"]);
   // Positive control: bare `ls` must still list the non-hidden sibling,
-  // else "key absent" would pass vacuously on empty output.
-  const lsHidesKey = lsPlain.includes("firewall.conf") && !lsPlain.includes(".fw_maintenance.key");
+  // else "key absent" would pass vacuously on empty output. The sibling is
+  // `motd`, which every gateway's core Tier 1 set writes to /etc; it was
+  // `firewall.conf`, from the seed's own role set, gone since SEED1b (that file
+  // is now one of a gateway's pool extras, so not on every gateway).
+  const lsHidesKey = lsPlain.includes("motd") && !lsPlain.includes(".fw_maintenance.key");
 
   log("STEP 3", "cat the key file — expect the CREDENTIALS DETECTED hint");
   const catOut = await run("cat", ["/etc/.fw_maintenance.key"], 4000);

@@ -799,3 +799,7 @@ export const WORLD_GROWTH_MAX_SERVERS_PER_NETWORK = 40;
  * mission takes an existing target like any other.
  */
 export const WORLD_GROWTH_NAMED_TARGETS_PER_HOUR = 20;
+
+// ── SEED1b: content pools (src/content/) ──
+/** A forum is stocked (pool first, then the AI) up to this many posts. */
+export const FORUM_MIN_THREADS = 5;

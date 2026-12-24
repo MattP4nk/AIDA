@@ -13,7 +13,30 @@ import type { Logger } from "pino";
 import { safeExecute, safeAI } from "../utils/safeExecute";
 import { AI_SERVICE, LOGGER, SOCKET_IO } from "../di/tokens";
 import { validateForumPosts, validateForumReply } from "../utils/aiOutputValidator";
-import { fallbackForumPost } from "../utils/aiFallbacks";
+import { FORUM_THREAD_POOL, forumPoolKey } from "../content/forumThreads";
+import { pickUnusedSome } from "../content/pick";
+import { FORUM_MIN_THREADS } from "../config/gameBalance";
+
+/** A forum handle as stored: lowercase, safe characters, at most 30. */
+function npcHandle(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9_.-]/g, "_").slice(0, 30);
+}
+
+/** Each faction forum's pinned post from its leader. */
+const LEADER_STICKIES: Record<string, { title: string; content: string }> = {
+  garrison: {
+    title: "OFFICIAL: Standing Orders & Briefing Protocol",
+    content: "All operatives must review current briefings before field deployment. Maintain OPSEC at all times. Report suspicious activity through proper channels. Unauthorized disclosures will be prosecuted under Section 7.",
+  },
+  dothackers: {
+    title: "READ FIRST: Assembly Rules & Opsec",
+    content: "Welcome to the Assembly. Rules: 1) No snitches. 2) Encrypt everything. 3) Share knowledge freely. 4) If Garrison or CyberCorp come knocking, you were never here. Stay sharp. Stay free.",
+  },
+  cybercorp: {
+    title: "MEMO: Employee Forum Guidelines & Updates",
+    content: "Welcome to the CyberCorp Employee Portal. Please keep discussions professional and aligned with company values. All communications are monitored per your employment agreement. Contact HR for policy questions.",
+  },
+};
 
 @injectable()
 export class ForumContentService {
@@ -120,58 +143,95 @@ export class ForumContentService {
   // ═══════════════════════════════════════════════════════════════════════
 
   /**
-   * Populate all forums with AI-generated NPC posts on first startup.
-   * Idempotent — skips if any posts already exist across all forums.
-   * Fire-and-forget from index.ts.
+   * SEED1b: stock every forum that holds fewer than FORUM_MIN_THREADS posts —
+   * from its kind's pool first (content/forumThreads.ts), the AI only once
+   * the pool is spent — and give each faction forum its leader's sticky.
+   * Per forum and re-entrant: called at boot (index.ts).
+   *
+   * This used to skip if ANY forum had a post — the seed writes 11, so it
+   * never ran — and nothing called it anyway (its doc said index.ts did).
+   * Returns the number of posts added.
    */
-  public async populateForumContent(): Promise<void> {
-    await safeExecute({
-      fn: async () => {
-        const totalPosts = await prisma.post.count();
-        if (totalPosts > 0) {
-          this.logger.info(
-            "Forums already populated (%d posts), skipping",
-            totalPosts,
-          );
-          return;
-        }
+  public async populateForumContent(): Promise<number> {
+    const forums = await prisma.forum.findMany({ include: { faction: true } });
+    let added = 0;
+    for (const forum of forums) {
+      try {
+        added += await this.stockForum(forum);
+      } catch (err) {
+        this.logger.error({ err, forumId: forum.id, forumName: forum.name }, "Failed to stock forum");
+      }
+    }
+    if (added > 0) this.logger.info({ added, forums: forums.length }, "Forums stocked");
+    return added;
+  }
 
-        const forums = await prisma.forum.findMany({
-          include: { faction: true },
-        });
+  /** SEED1b: one forum — see populateForumContent. Returns posts added. */
+  public async stockForum(forum: any): Promise<number> {
+    let added = 0;
+    // A faction's OWN forum. Not any forum with a factionId: the honeypot
+    // belongs to CyberCorp, and its Employee Guidelines memo pinned there
+    // (as the code before SEED1b did) gives the trap away.
+    if (forum.factionId && forum.category === "faction" && !forum.isHoneypot) added += await this.ensureLeaderSticky(forum);
 
-        this.logger.info(
-          "Populating %d forums with NPC content...",
-          forums.length,
-        );
+    const existing = await prisma.post.findMany({ where: { forumId: forum.id }, select: { title: true } });
+    const missing = FORUM_MIN_THREADS - existing.length;
+    if (missing <= 0) return added;
 
-        for (const forum of forums) {
-          try {
-            await this.generateForumPosts(forum);
-          } catch (err) {
-            this.logger.error(
-              { err, forumId: forum.id, forumName: forum.name },
-              "Failed to populate forum, using fallback",
-            );
-            await this.insertFallbackPosts(forum);
-          }
-        }
+    const key = forumPoolKey({ isHoneypot: forum.isHoneypot, category: forum.category, factionShortName: forum.faction?.shortName ?? null });
+    const used = new Set(existing.map((p) => p.title));
+    const threads = pickUnusedSome(FORUM_THREAD_POOL[key], used, (t) => t.title, missing);
+    for (const thread of threads) {
+      const post = await this.createNPCPost(forum.id, thread);
+      for (const reply of thread.replies ?? []) await this.createNPCReply(post.id, forum.id, reply);
+      added++;
+    }
 
-        const finalCount = await prisma.post.count();
-        this.logger.info(
-          "Forum population complete: %d posts created",
-          finalCount,
-        );
-      },
-      context: "Populate forum content",
-      logger: this.logger,
-    })();
+    // The pool is spent for this forum: the AI writes the rest.
+    if (threads.length < missing) {
+      try {
+        added += await this.generateForumPosts(forum);
+      } catch (err) {
+        this.logger.warn({ err, forumId: forum.id }, "AI forum posts failed — the forum keeps its pool threads");
+      }
+    }
+    return added;
+  }
+
+  /** A pool reply, by an NPC handle, on a post. */
+  private async createNPCReply(postId: string, forumId: string, reply: { authorHandle: string; authorPersonality: string; content: string }): Promise<void> {
+    const handle = npcHandle(reply.authorHandle);
+    const authorId = await resolveNpcHandleUserId(handle);
+    await prisma.forumMember.upsert({
+      where: { userId_forumId: { userId: authorId, forumId } },
+      create: { userId: authorId, forumId, handle, reputation: 10 + Math.floor(Math.random() * 90), postCount: 0,
+        personality: { description: reply.authorPersonality, tone: reply.authorPersonality, topics: [] }, memory: [] },
+      update: {},
+    });
+    await prisma.postReply.create({ data: { postId, authorId, authorHandle: handle, content: reply.content } });
+    await prisma.post.update({ where: { id: postId }, data: { replyCount: { increment: 1 } } });
+  }
+
+  /** A faction forum's sticky from its leader, if it has none. Returns 1 if posted. */
+  private async ensureLeaderSticky(forum: any): Promise<number> {
+    const factionKey = forum.faction
+      ? this.resolveFactionKey(forum.faction.shortName || forum.faction.name)
+      : null;
+    const sticky = factionKey ? LEADER_STICKIES[factionKey] : undefined;
+    if (!sticky) return 0;
+    // The seed already pins each faction forum's own leader post.
+    if (await prisma.post.count({ where: { forumId: forum.id, isSticky: true } })) return 0;
+    const leader = await prisma.aIPersona.findFirst({ where: { type: "faction_leader", faction: { id: forum.factionId } } });
+    if (!leader) return 0;
+    const post = await this.createAIPost(leader.id, forum.id, sticky.title, sticky.content);
+    await prisma.post.update({ where: { id: post.id }, data: { isSticky: true, isPinned: true } });
+    return 1;
   }
 
   /**
    * Generate AI-authored NPC posts for a single forum.
    */
-  private async generateForumPosts(forum: any): Promise<void> {
+  private async generateForumPosts(forum: any): Promise<number> {
     // Lazy-load AIService
     let aiService: any;
     try {
@@ -243,7 +303,8 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
     const { enrichWithTopology } = await import("./worldTopologyContext");
     const enrichedSystemPrompt = await enrichWithTopology(systemPrompt, prisma, this.logger);
 
-    const forumId = forum.id;
+    // SEED1b: no fallback (the pool already ran) and no retry — a retry
+    // posted its batch on top of the fallback's, so a forum got both.
     const posts = await safeAI({
       kind: "forum",
       aiService,
@@ -251,21 +312,10 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
       systemPrompt: enrichedSystemPrompt,
       expectedFormat: '[{"authorHandle": "string", "authorPersonality": "string", "title": "string", "content": "string"}]',
       validate: validateForumPosts,
-      fallback: () => {
-        const fb = fallbackForumPost(factionKey, "anon_user");
-        return fb ? [{ authorHandle: "anon_user", authorPersonality: "Regular forum user", ...fb }] : [];
-      },
+      fallback: [],
       context: "Generate forum posts",
       logger: this.logger,
       jsonType: "array",
-      retry: true,
-      onRetrySuccess: async (retryPosts) => {
-        for (const post of retryPosts.slice(0, 8)) {
-          try {
-            await this.createNPCPost(forumId, post);
-          } catch { /* skip individual post errors */ }
-        }
-      },
     });
 
     // Create each NPC post
@@ -273,47 +323,11 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
       await this.createNPCPost(forum.id, postData);
     }
 
-    // For faction forums, add a sticky post from the faction leader
-    if (forum.factionId) {
-      const leader = await prisma.aIPersona.findFirst({
-        where: { faction: { id: forum.factionId } },
-      });
-      if (leader) {
-        const stickyTitle =
-          factionKey === "garrison"
-            ? "OFFICIAL: Standing Orders & Briefing Protocol"
-            : factionKey === "dothackers"
-              ? "READ FIRST: Assembly Rules & Opsec"
-              : factionKey === "cybercorp"
-                ? "MEMO: Employee Forum Guidelines & Updates"
-                : "Welcome";
-
-        const stickyContent =
-          factionKey === "garrison"
-            ? "All operatives must review current briefings before field deployment. Maintain OPSEC at all times. Report suspicious activity through proper channels. Unauthorized disclosures will be prosecuted under Section 7."
-            : factionKey === "dothackers"
-              ? "Welcome to the Assembly. Rules: 1) No snitches. 2) Encrypt everything. 3) Share knowledge freely. 4) If Garrison or CyberCorp come knocking, you were never here. Stay sharp. Stay free."
-              : factionKey === "cybercorp"
-                ? "Welcome to the CyberCorp Employee Portal. Please keep discussions professional and aligned with company values. All communications are monitored per your employment agreement. Contact HR for policy questions."
-                : "Welcome to this forum.";
-
-        const post = await this.createAIPost(
-          leader.id,
-          forum.id,
-          stickyTitle,
-          stickyContent,
-        );
-        await prisma.post.update({
-          where: { id: post.id },
-          data: { isSticky: true, isPinned: true },
-        });
-      }
-    }
-
     this.logger.info(
       { forumId: forum.id, forumName: forum.name, postCount: posts.length },
       "Forum populated with NPC posts",
     );
+    return posts.length;
   }
 
   /**
@@ -331,10 +345,7 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
       storyRelevant?: boolean;
     },
   ): Promise<Post> {
-    const handle = postData.authorHandle
-      .toLowerCase()
-      .replace(/[^a-z0-9_.-]/g, "_")
-      .slice(0, 30);
+    const handle = npcHandle(postData.authorHandle);
     // Shared resolver. Previously created the account inline with a RANDOM
     // `127.0.x.y` address and no retry, so a collision on the unique homeIp
     // column would surface as a constraint error rather than resolving.
@@ -381,132 +392,6 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
     });
 
     return post;
-  }
-
-  /**
-   * Static fallback posts when AI generation fails.
-   */
-  private async insertFallbackPosts(forum: any): Promise<void> {
-    const factionKey = forum.faction
-      ? this.resolveFactionKey(forum.faction.shortName || forum.faction.name)
-      : null;
-
-    const fallbackPosts = forum.isHoneypot
-      ? [
-          {
-            authorHandle: "toolz_master",
-            authorPersonality: "Overly enthusiastic tool sharer",
-            title: "FREE: Elite Exploit Pack v4.2",
-            content:
-              "Hey everyone! Dropping my personal toolkit here. Includes zero-days for most common firewalls. Download link in my profile. No strings attached! Been using these for months with zero detection. You're welcome.",
-          },
-          {
-            authorHandle: "happy_user_99",
-            authorPersonality: "Suspiciously satisfied customer",
-            title: "These tools actually work!",
-            content:
-              "Just used the exploit pack from toolz_master and wow, got root on three servers in an hour. Totally legit. Everyone should download this. Best community ever!",
-          },
-        ]
-      : factionKey === "garrison"
-        ? [
-            {
-              authorHandle: "sentry_7",
-              authorPersonality: "By-the-book security analyst",
-              title: "Perimeter Alert: Unusual Traffic Patterns",
-              content:
-                "Logging anomalous traffic on subnet 192.168.1.x. Multiple probes against garrison-gw in the last 48 hours. Could be automated scans, could be something more targeted. Recommend heightened monitoring on all gateway nodes. Report anything suspicious.",
-            },
-            {
-              authorHandle: "lt_cipher",
-              authorPersonality: "Exhausted but dedicated officer",
-              title: "Shift Change Protocols — READ THIS",
-              content:
-                "Third time this month someone left their terminal unlocked during shift change. If I catch it again, I'm filing a formal report. Lock your sessions, rotate your keys, and for the love of operational security, stop using 'password123' as your temp credentials.",
-            },
-            {
-              authorHandle: "field_ops_bravo",
-              authorPersonality: "Grizzled field operative",
-              title: "After-Action Report: Sector 7 Sweep",
-              content:
-                "Completed sweep of abandoned infrastructure in Sector 7. Found traces of dotHacker activity — encrypted dead drops, wiped logs, the usual. One thing stood out: a file referencing something called 'The Sword'. Flagging for intel review.",
-            },
-          ]
-        : factionKey === "dothackers"
-          ? [
-              {
-                authorHandle: "fr33_radical",
-                authorPersonality: "Passionate digital activist",
-                title: "CyberCorp's new surveillance patch — we need to talk",
-                content:
-                  "They pushed an update to all corp-managed nodes last night. Hidden telemetry endpoint phones home every 30 seconds. I've got the packet captures. This is bigger than we thought. If Garrison is getting this data too, we're all compromised. Spread the word.",
-              },
-              {
-                authorHandle: "old_skool_hack",
-                authorPersonality: "Veteran hacker, nostalgic",
-                title: "Remember when the net was free?",
-                content:
-                  "Before The Emperor. Before the factions. Before AIDA. There was a time when you could traverse the entire grid without hitting a single firewall. I was there. Most of you weren't. Don't let anyone tell you this is how it's supposed to be.",
-              },
-              {
-                authorHandle: "bit_rebel",
-                authorPersonality: "Energetic script kiddie",
-                title: "First hack!! (help needed)",
-                content:
-                  "OK so I managed to crack a level 3 firewall on my own. Took forever but I'm in! Problem is I don't know what I'm looking at. Found some encrypted files but my crypto skill is trash. Any tips? Also is it normal to feel like someone's watching you after you hack a server?",
-              },
-            ]
-          : factionKey === "cybercorp"
-            ? [
-                {
-                  authorHandle: "q4_analyst",
-                  authorPersonality: "Numbers-obsessed financial analyst",
-                  title: "Q3 Revenue Projections (Internal)",
-                  content:
-                    "Numbers are looking strong. Server infrastructure revenue up 12% QoQ. The new encryption licensing model is printing money. Only concern: R&D costs on Project Nightfall are above forecast. Director Chen wants a full review before the board meeting.",
-                },
-                {
-                  authorHandle: "synergy_steve",
-                  authorPersonality: "Overly corporate middle manager",
-                  title: "Team Building Event Next Thursday!",
-                  content:
-                    "Hi team! Exciting news — we're doing a virtual escape room for team building. Mandatory attendance. Please clear your calendars from 14:00-16:00. Snacks will be provided (digital vouchers). Let's build those cross-departmental synergies!",
-                },
-                {
-                  authorHandle: "intern_404",
-                  authorPersonality: "Confused but eager intern",
-                  title: "Question about access levels?",
-                  content:
-                    "Hey, new intern here. I was poking around the dev server and found a directory called .vault_master_key. Is that supposed to be there? My badge doesn't let me open it. Should I file a ticket or just pretend I didn't see it?",
-                },
-              ]
-            : [
-                {
-                  authorHandle: "netrunner_anon",
-                  authorPersonality: "Cautious independent hacker",
-                  title: "PSA: New scan detection on public nodes",
-                  content:
-                    "Heads up — someone updated the IDS signatures on the public-facing servers. My usual port scan patterns are getting flagged instantly. Recommend switching to slow-scan with randomized intervals. Stay safe out there.",
-                },
-                {
-                  authorHandle: "data_nomad",
-                  authorPersonality: "Wandering information trader",
-                  title: "Trading intel for credits",
-                  content:
-                    "Got access logs from three different networks. Nothing earth-shattering but could be useful for mapping topology. Looking for 500 credits per log set or trade for equivalent intel. DM me. No Garrison affiliates.",
-                },
-                {
-                  authorHandle: "curious_cat",
-                  authorPersonality: "Conspiracy theorist",
-                  title: "Has anyone else noticed the signal?",
-                  content:
-                    "There's a pattern in the background noise on the DarkNet frequency. Every 73 seconds, a burst of encrypted data. It's not random. I've been logging it for weeks. I think... I think something is trying to communicate. Something old. Something that was broken apart a long time ago.",
-                },
-              ];
-
-    for (const post of fallbackPosts) {
-      await this.createNPCPost(forum.id, post);
-    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════

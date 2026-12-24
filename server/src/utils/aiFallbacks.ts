@@ -4,102 +4,10 @@
  * Template-driven content for when AI is unavailable.
  * Uses existing faction voice, employee rosters, and lore data
  * to produce contextually appropriate fallback content.
+ *
+ * Welcome / departure / promotion mail and forum thread starters moved to the
+ * content pools (src/content/, SEED1b).
  */
-
-import { FACTION_MUNDANE_THEMES } from "../lore/worldLore";
-
-// ═══════════════════════════════════════════════════════════════════
-// Persona Message Fallbacks
-// ═══════════════════════════════════════════════════════════════════
-
-const WELCOME_TEMPLATES: Record<string, string[]> = {
-  garrison: [
-    "Welcome aboard, operative. Your clearance has been granted. Report to your section chief for assignment.",
-    "New recruit confirmed. Your service record is clean — keep it that way. Garrison Command expects discipline.",
-    "Operative status: ACTIVE. Access your briefing materials and await deployment. The grid doesn't defend itself.",
-  ],
-  dothackers: [
-    "yo welcome to the mesh. no rules, no masters. just don't snitch and we're good. check the drops for tools.",
-    "new node online. you're one of us now. the corps have their walls — we have truth. explore freely.",
-    "welcome. the net belongs to everyone. the first rule: question everything. second rule: share what you find.",
-  ],
-  cybercorp: [
-    "Welcome to CyberCorp. Your employee profile has been activated. Please review the onboarding documentation.",
-    "New associate confirmed. Your access tier has been provisioned. Quarterly targets will be issued shortly.",
-    "Welcome aboard. CyberCorp values efficiency and discretion. Your first deliverables are due within the cycle.",
-  ],
-  darknet: [
-    "... signal acknowledged. You found us. Or perhaps we found you. The fragments remember.",
-    "New signal detected in the mesh. You are expected. Listen carefully — not everything here is what it seems.",
-    "Welcome to the deep. The surface factions play their games. Down here, we remember what was lost.",
-  ],
-};
-
-const DEPARTURE_TEMPLATES: Record<string, string[]> = {
-  garrison: [
-    "Your discharge has been processed. Your access has been revoked. Garrison Command notes your service.",
-    "Operative status: INACTIVE. Security clearance revoked. We wish you well — the grid is less defended without you.",
-  ],
-  dothackers: [
-    "your call. the mesh is always open if you change your mind. no grudges — that's not our way.",
-    "gone but not forgotten. your contributions to the cause are logged. come back anytime.",
-  ],
-  cybercorp: [
-    "Your access has been terminated. Exit interviews are mandatory. Please return all proprietary materials.",
-    "Associate status: TERMINATED. Non-compete clause remains in effect. CyberCorp thanks you for your service.",
-  ],
-  darknet: [
-    "... the signal fades. But signals can be found again. The fragments will wait.",
-    "You leave the deep. The surface calls. But the memory of what you saw here will linger.",
-  ],
-};
-
-const PROMOTION_TEMPLATES: Record<string, string[]> = {
-  garrison: [
-    "Congratulations on your promotion, operative. Your dedication to the grid has been recognized by Garrison Command.",
-    "Rank advancement confirmed. With higher clearance comes greater responsibility. The grid depends on you.",
-  ],
-  dothackers: [
-    "nice work. you've earned trust in the mesh. more access, more tools, more truth. keep pushing.",
-    "level up in the collective. your actions speak louder than any title. the cause grows stronger.",
-  ],
-  cybercorp: [
-    "Your performance metrics have qualified you for advancement. New responsibilities and compensation await.",
-    "Promotion approved by the board. Your new access tier unlocks strategic initiatives. Deliver results.",
-  ],
-  darknet: [
-    "... your resonance with the signal grows stronger. New pathways reveal themselves. Listen closely.",
-    "The fragments acknowledge your progress. Deeper layers of the mesh open to you. Tread carefully.",
-  ],
-};
-
-function pickRandom<T>(arr: T[]): T {
-  return arr[Math.floor(Math.random() * arr.length)]!;
-}
-
-/**
- * Generate a faction-appropriate welcome message without AI.
- */
-export function fallbackWelcomeMessage(factionShortName: string, playerName: string): string {
-  const templates = WELCOME_TEMPLATES[factionShortName] || WELCOME_TEMPLATES.garrison!;
-  return pickRandom(templates).replace(/operative|recruit|node|associate/i, playerName);
-}
-
-/**
- * Generate a faction-appropriate departure message without AI.
- */
-export function fallbackDepartureMessage(factionShortName: string, _username: string): string {
-  const templates = DEPARTURE_TEMPLATES[factionShortName] || DEPARTURE_TEMPLATES.garrison!;
-  return pickRandom(templates);
-}
-
-/**
- * Generate a faction-appropriate promotion message without AI.
- */
-export function fallbackPromotionMessage(factionShortName: string, _rank: string): string {
-  const templates = PROMOTION_TEMPLATES[factionShortName] || PROMOTION_TEMPLATES.garrison!;
-  return pickRandom(templates);
-}
 
 // ═══════════════════════════════════════════════════════════════════
 // Persona Action Fallbacks
@@ -148,6 +56,10 @@ export function fallbackActionDecision(personaType: string): {
 // Persona Reply Fallbacks
 // ═══════════════════════════════════════════════════════════════════
 
+function pickRandom<T>(arr: T[]): T {
+  return arr[Math.floor(Math.random() * arr.length)]!;
+}
+
 const PERSONA_REPLY_TEMPLATES: Record<string, string[]> = {
   garrison: [
     "Message received. I'll review this intel and respond through proper channels. Stand by.",
@@ -187,45 +99,6 @@ export function fallbackPersonaReply(
     ? (PERSONA_REPLY_TEMPLATES[factionShortName] || PERSONA_REPLY_TEMPLATES.default!)
     : PERSONA_REPLY_TEMPLATES.default!;
   return pickRandom(templates);
-}
-
-// ═══════════════════════════════════════════════════════════════════
-// Forum Post Fallbacks
-// ═══════════════════════════════════════════════════════════════════
-
-/**
- * Generate a template forum post when AI can't create one.
- */
-export function fallbackForumPost(
-  factionShortName: string | null,
-  authorName: string,
-): { title: string; content: string } | null {
-  if (!factionShortName) return null;
-
-  const themes = FACTION_MUNDANE_THEMES[factionShortName as keyof typeof FACTION_MUNDANE_THEMES];
-  if (!themes) return null;
-
-  // Pick a random mundane topic
-  const workFiles = themes.workFiles || [];
-  const gossip = themes.gossip || [];
-
-  if (workFiles.length === 0 && gossip.length === 0) return null;
-
-  const useGossip = Math.random() > 0.5 && gossip.length > 0;
-
-  if (useGossip) {
-    const topic = pickRandom(gossip);
-    return {
-      title: topic.substring(0, 60),
-      content: `${topic}\n\n— ${authorName}`,
-    };
-  }
-
-  const topic = pickRandom(workFiles);
-  return {
-    title: `RE: ${topic.substring(0, 55)}`,
-    content: `Regarding ${topic}:\n\nAnyone else seeing this? Check comms for updates.\n\n— ${authorName}`,
-  };
 }
 
 // ═══════════════════════════════════════════════════════════════════

@@ -50,12 +50,8 @@ import {
   type PlannedFile,
   type ServerContentPlan,
   type NetworkContext,
-  getEmployeeRoster,
-  generateFactionSecrets,
   STATIC_CONTENT,
   DEFAULT_CONTENT,
-  generateRoleContent,
-  generateEncodedFiles,
 } from "./serverContentTemplates";
 import {
   LORE_SYSTEM_PROMPT,
@@ -67,6 +63,8 @@ import {
   buildMissionFilesPrompt,
 } from "./serverContentPrompts";
 import { permanentServerWhere } from "../utils/permanentServers";
+import { TARGET_NAME_POOL, pickTargetName } from "../content/targetNames";
+import { buildStaticPlan, ensureSystemFilesystem, loadNetworkContext, writeContentPlan } from "./staticWorldContent";
 import { sanitizeObjectiveFileName } from "./missionDesign";
 import { encodedTransmission } from "../utils/decodeTransmission";
 
@@ -436,30 +434,11 @@ export class ServerContentService {
       // Build network context for content generation
       const networkCtx = await this.buildNetworkContext(server);
 
-      // Generate static content plan (role-based with real employee names, IPs)
+      // Role content (core + the role pool), faction secrets, encoded files —
+      // the same plan the seed writes (SEED1b: staticWorldContent.ts).
       const staticPlan: ServerContentPlan = networkCtx
-        ? generateRoleContent(networkCtx)
+        ? buildStaticPlan(networkCtx)
         : this.getStaticContentPlan(server.type);
-
-      // Plant faction secrets on the appropriate server role
-      if (networkCtx) {
-        const matchingSecrets = networkCtx.secrets.filter(
-          (s) =>
-            s.targetRole === (server as any).role || s.targetRole === "general",
-        );
-        for (const secret of matchingSecrets) {
-          staticPlan.files.push({
-            path: `/data/${secret.fileName}`,
-            content: secret.content,
-            isHidden: secret.isHidden,
-            isEncrypted: secret.isEncrypted,
-          });
-        }
-
-        // Add encoded content files (decodable by players using `decode` command)
-        const encodedFiles = generateEncodedFiles(networkCtx);
-        staticPlan.files.push(...encodedFiles);
-      }
 
       // Apply Tier 1 content immediately (awaited — player sees files right away)
       await this.applyContentPlan(serverId, server.ownerId || "system", staticPlan);
@@ -629,97 +608,31 @@ export class ServerContentService {
     opts: { withFiles?: boolean; refresh?: boolean } = {},
   ): Promise<NetworkContext | null> {
     try {
-      const role = server.role || "general";
-      const networkId = server.networkId;
-      const factionShortName = server.faction?.shortName || null;
+      const base = await loadNetworkContext(this.prisma, server);
 
-      // Get linked servers via topology
-      const linkedServers: Array<{ name: string; ip: string; role: string }> = [];
-      let allNetworkServers: Array<{ name: string; ip: string; role: string }> =
-        [];
-
-      if (networkId) {
-        const networkServers = await this.prisma.gameServer.findMany({
-          where: { networkId },
-          select: { id: true, name: true, ipAddress: true, role: true },
-        });
-        allNetworkServers = networkServers
-          .filter((s) => s.id !== server.id)
-          .map((s) => ({ name: s.name, ip: s.ipAddress, role: s.role }));
-      }
-
-      // Get directly linked servers
-      const links = await this.prisma.serverLink.findMany({
-        where: {
-          OR: [{ sourceId: server.id }, { targetId: server.id }],
-          isActive: true,
-        },
-        include: { source: true, target: true },
-      });
-
-      const seenIds = new Set<string>();
-      for (const link of links) {
-        const other = link.sourceId === server.id ? link.target : link.source;
-        if (!seenIds.has(other.id)) {
-          seenIds.add(other.id);
-          linkedServers.push({
-            name: other.name,
-            ip: other.ipAddress,
-            role: other.role,
-          });
-        }
-      }
-
-      // Get network info
-      let networkInfo: NetworkContext["network"] = null;
-      if (networkId) {
-        const net = await this.prisma.network.findUnique({
-          where: { id: networkId },
-          select: { name: true, zone: true },
-        });
-        if (net) {
-          networkInfo = {
-            name: net.name,
-            zone: net.zone,
-            factionName: server.faction?.name || null,
-            factionShortName,
-          };
-        }
-      }
-
-      const employeeRoster = getEmployeeRoster(factionShortName);
-      const secrets = generateFactionSecrets(
-        factionShortName,
-        allNetworkServers,
-      );
-
-      // Get existing directory structure so AI can nest files properly
-      const existingNodes = await this.prisma.fileSystemNode.findMany({
-        where: { serverId: server.id, type: "directory" },
-        select: { id: true, name: true, parentId: true },
-      });
-      const nameMap = new Map(existingNodes.map(n => [n.id, n.name]));
-      const parentMap = new Map(existingNodes.map(n => [n.id, n.parentId]));
-      const getPath = (id: string): string => {
-        const parts: string[] = [];
-        let cur: string | null | undefined = id;
-        while (cur && nameMap.has(cur)) {
-          const name = nameMap.get(cur)!;
-          if (name !== "/") parts.unshift(name);
-          cur = parentMap.get(cur);
-        }
-        return "/" + parts.join("/");
-      };
-      const existingDirs = existingNodes
-        .map(n => getPath(n.id))
-        .filter(p => p !== "/")
-        .sort();
-
-      // GEN3b: the files themselves, newest first, for Tier 2 generation —
-      // so new content continues what is there. Excerpts are sanitized:
-      // players can write files on servers they reach.
       let existingFiles: NetworkContext["existingFiles"];
       if (opts.withFiles) {
+        // The directory id -> path map, for the files' paths.
+        const existingNodes = await this.prisma.fileSystemNode.findMany({
+          where: { serverId: server.id, type: "directory" },
+          select: { id: true, name: true, parentId: true },
+        });
+        const nameMap = new Map(existingNodes.map(n => [n.id, n.name]));
+        const parentMap = new Map(existingNodes.map(n => [n.id, n.parentId]));
+        const getPath = (id: string): string => {
+          const parts: string[] = [];
+          let cur: string | null | undefined = id;
+          while (cur && nameMap.has(cur)) {
+            const name = nameMap.get(cur)!;
+            if (name !== "/") parts.unshift(name);
+            cur = parentMap.get(cur);
+          }
+          return "/" + parts.join("/");
+        };
+
+        // GEN3b: the files themselves, newest first, for Tier 2 generation —
+        // so new content continues what is there. Excerpts are sanitized:
+        // players can write files on servers they reach.
         const files = await this.prisma.fileSystemNode.findMany({
           where: { serverId: server.id, type: "file", generatedForUserId: null },
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -738,19 +651,7 @@ export class ServerContentService {
       }
 
       return {
-        server: {
-          name: server.name,
-          ip: server.ipAddress,
-          type: server.type,
-          role,
-          securityLevel: server.securityLevel,
-        },
-        network: networkInfo,
-        linkedServers,
-        allNetworkServers,
-        employeeRoster,
-        secrets,
-        existingDirs,
+        ...base,
         ...(existingFiles ? { existingFiles } : {}),
         ...(opts.refresh ? { refresh: true } : {}),
       };
@@ -1173,63 +1074,8 @@ export class ServerContentService {
     }
 
     // Standalone fallback: create root + standard directories via Prisma
-    // System filesystems have NO owner — see the OWNERSHIP note in
-    // applyContentPlan. This was the second copy of the same `findFirst()`
-    // pick, justified as "a valid user ID for createdBy FK"; the column is
-    // nullable (`onDelete: SetNull`), so null IS valid, and it is what every
-    // existing system node carries.
-    const createdBy = ownerId && ownerId !== "system" ? ownerId : null;
-
-    // ── D7: this is the function that produced the observed duplicate ───────
-    // The `hasRoot` check above is a check-then-create with an await between
-    // it and the writes, so two concurrent provisioning calls both saw no root
-    // and both ran this. That is how the AI-provisioned "Phantom Probe Node"
-    // ended up with TWO `/home` directories created in the same second, each
-    // holding a different child — the violation that motivated the constraint.
-    //
-    // ROOT: `@@unique([serverId, parentId, name])` does NOT cover roots —
-    // `parentId` is null and Postgres treats NULLs as distinct — so an upsert
-    // on that key is impossible (Prisma types the compound's `parentId` as
-    // non-nullable). Instead the root gets a DETERMINISTIC id, which makes the
-    // PRIMARY KEY do the work: a concurrent creator collides there and the
-    // upsert resolves to the existing row. No schema change needed.
-    // The `hasRoot` early-return above still covers servers whose root predates
-    // this and therefore has a cuid.
-    const root = await this.prisma.fileSystemNode.upsert({
-      where: { id: `root_${serverId}` },
-      create: {
-        id: `root_${serverId}`,
-        serverId,
-        name: "/",
-        type: "directory",
-        content: null,
-        permissions: { owner: 15, faction: 5, others: 5 },
-        size: 0,
-        createdBy,
-      },
-      update: {},
-    });
-
-    const baseDirs = ["etc", "home", "var", "tmp", "logs", "data"];
-    for (const dir of baseDirs) {
-      // CHILDREN are covered by the unique, so this is a real upsert.
-      await this.prisma.fileSystemNode.upsert({
-        where: {
-          serverId_parentId_name: { serverId, parentId: root.id, name: dir },
-        },
-        create: {
-          serverId,
-          parentId: root.id,
-          name: dir,
-          type: "directory",
-          content: null,
-          permissions: { owner: 15, faction: 5, others: 5 },
-          size: 0,
-          createdBy,
-        },
-        update: {},
-      });
-    }
+    // SEED1b: shared with the seed (services/staticWorldContent.ts).
+    await ensureSystemFilesystem(this.prisma, serverId, ownerId && ownerId !== "system" ? ownerId : null);
   }
 
   /**
@@ -1325,192 +1171,13 @@ export class ServerContentService {
     /** GEN3b: Tier 2 output — stamped aiGeneratedAt, so it can be rotated. */
     opts: { aiGenerated?: boolean } = {},
   ): Promise<void> {
-    const aiGeneratedAt = opts.aiGenerated ? new Date() : null;
-    // OWNERSHIP. System content has NO owner: `createdBy` is what fileService
-    // grants owner-level access on (canRead returns before the hack-depth
-    // `requiredAccessLevel` gate; canWrite bypasses isProtected at root).
-    // This used to resolve "system" to `user.findFirst()` with no orderBy —
-    // whichever row Postgres returned first, which shifts as rows are
-    // updated — making that user owner of every new system file it wrote.
-    // In the dev DB it happened to be the NPC `sysadmin`; nothing guaranteed
-    // it. null is also what all existing system content already carries.
-    const createdBy = ownerId === "system" ? null : ownerId;
-
-    // Get or find root
-    const root = await this.prisma.fileSystemNode.findFirst({
-      where: { serverId, parentId: null, type: "directory" },
-    });
-    if (!root) return;
-
-    // Build a path→node cache
-    const pathCache = new Map<string, string>();
-    pathCache.set("/", root.id);
-
-    // Load existing nodes
-    const existing = await this.prisma.fileSystemNode.findMany({
-      where: { serverId },
-      select: { id: true, name: true, parentId: true },
-    });
-
-    // Build path map from existing nodes
-    const parentMap = new Map<string, string>();
-    for (const node of existing) {
-      if (node.parentId) parentMap.set(node.id, node.parentId);
-    }
-    const nameMap = new Map<string, string>();
-    for (const node of existing) {
-      nameMap.set(node.id, node.name);
-    }
-
-    const getPath = (nodeId: string): string => {
-      const parts: string[] = [];
-      let current: string | undefined = nodeId;
-      while (current && nameMap.has(current)) {
-        const name = nameMap.get(current)!;
-        if (name !== "/") parts.unshift(name);
-        current = parentMap.get(current);
-      }
-      return "/" + parts.join("/");
-    };
-
-    for (const node of existing) {
-      pathCache.set(getPath(node.id), node.id);
-    }
-
-    // Helper: ensure directory path exists, return its node ID
-    const ensureDir = async (dirPath: string): Promise<string | null> => {
-      if (pathCache.has(dirPath)) return pathCache.get(dirPath)!;
-
-      const parts = dirPath.split("/").filter(Boolean);
-      let currentParentId = root.id;
-      let currentPath = "";
-
-      for (const part of parts) {
-        currentPath += "/" + part;
-        if (pathCache.has(currentPath)) {
-          currentParentId = pathCache.get(currentPath)!;
-          continue;
-        }
-
-        try {
-          // D7: upsert — content provisioning is re-entrant by design
-          // (ContentQueueService retries, and `ensureReady` can be driven by
-          // two players connecting at once), so an intermediate directory that
-          // another run just created is expected, not an error.
-          const node = await this.prisma.fileSystemNode.upsert({
-            where: {
-              serverId_parentId_name: {
-                serverId,
-                parentId: currentParentId,
-                name: part,
-              },
-            },
-            update: {},
-            create: {
-              serverId,
-              parentId: currentParentId,
-              name: part,
-              type: "directory",
-              content: null,
-              permissions: { owner: 15, faction: 5, others: 5 },
-              size: 0,
-              createdBy,
-            },
-          });
-          pathCache.set(currentPath, node.id);
-          currentParentId = node.id;
-        } catch {
-          // Already exists — find it
-          const found = await this.prisma.fileSystemNode.findFirst({
-            where: { serverId, parentId: currentParentId, name: part },
-          });
-          if (found) {
-            pathCache.set(currentPath, found.id);
-            currentParentId = found.id;
-          } else {
-            return null;
-          }
-        }
-      }
-      return currentParentId;
-    };
-
-    // Create directories
-    for (const dir of plan.directories) {
-      await ensureDir(dir.path);
-    }
-
-    // Create files
-    for (const file of plan.files) {
-      try {
-        const fileName = file.path.split("/").pop()!;
-        const dirPath =
-          file.path.substring(0, file.path.length - fileName.length - 1) || "/";
-        const parentId = await ensureDir(dirPath);
-        if (!parentId) continue;
-
-        // D7: the `findFirst` guard this replaces had an await before the
-        // write, so a concurrent provisioning run could slip a file in between.
-        // Provisioned content is authored, not player-owned, so re-running must
-        // leave the existing file alone rather than fail the whole plan.
-        await this.prisma.fileSystemNode.upsert({
-          where: {
-            serverId_parentId_name: { serverId, parentId, name: fileName },
-          },
-          update: {},
-          create: {
-            serverId,
-            parentId,
-            name: fileName,
-            type: "file",
-            content: file.content,
-            permissions: { owner: 15, faction: 5, others: 1 },
-            size: file.content.length,
-            createdBy,
-            isHidden: file.isHidden || false,
-            isEncrypted: file.isEncrypted || false,
-            isProtected: file.isProtected || false,
-            aiGeneratedAt,
-          },
-        });
-      } catch (err) {
-        this.logger.debug(
-          { err, path: file.path },
-          "Error creating file via Prisma",
-        );
-      }
-    }
-
-    // Apply directory flags
-    await this.applyFileFlags(serverId, plan);
+    // SEED1b: shared with the seed (services/staticWorldContent.ts).
+    await writeContentPlan(this.prisma, serverId, ownerId, plan, opts, this.logger);
   }
 
   /**
    * Apply isHidden/isProtected flags to directories after creation.
    */
-  private async applyFileFlags(
-    serverId: string,
-    plan: ServerContentPlan,
-  ): Promise<void> {
-    for (const dir of plan.directories) {
-      if (dir.isHidden || dir.isProtected) {
-        const dirName = dir.path.split("/").pop()!;
-        const node = await this.prisma.fileSystemNode.findFirst({
-          where: { serverId, name: dirName, type: "directory" },
-        });
-        if (node) {
-          await this.prisma.fileSystemNode.update({
-            where: { id: node.id },
-            data: {
-              ...(dir.isHidden ? { isHidden: true } : {}),
-              ...(dir.isProtected ? { isProtected: true } : {}),
-            },
-          });
-        }
-      }
-    }
-  }
-
   // ========================================================================
   // Internal — Mission Infrastructure
   // ========================================================================
@@ -1761,7 +1428,7 @@ export class ServerContentService {
       const result = await growth.materializeServer({
         origin: "mission_target",
         reason: `${mission.type} mission (difficulty ${mission.difficulty})`,
-        ...(mission.targetName ? { name: mission.targetName } : { name: this.generateServerName(serverTypeIn, mission.factionId) }),
+        name: mission.targetName || await this.generateServerName(serverTypeIn),
         type: serverTypeIn,
         role: mission.targetRole ?? missionTargetRole(mission.type),
         factionId: mission.factionId ?? null,
@@ -1804,50 +1471,16 @@ export class ServerContentService {
   }
 
   /**
-   * Generate a thematic server name based on type.
+   * SEED1b: a target name from the zone's pool that no server has yet
+   * (content/targetNames.ts).
    */
-  private generateServerName(serverType: string, _factionId?: string): string {
-    const names: Record<string, string[]> = {
-      corporate: [
-        "DataVault Systems",
-        "NexGen Analytics",
-        "Pinnacle Financial",
-        "Helix Biotech",
-        "Quantum Dynamics R&D",
-        "Sterling Capital",
-        "Apex Logistics",
-        "Meridian Consulting",
-        "Obsidian Technologies",
-        "Prism Data Solutions",
-      ],
-      government: [
-        "GOV-RELAY-ALPHA",
-        "CENTCOM-NODE-7",
-        "Federal Records Archive",
-        "Cyber Defense Station",
-        "Intelligence Hub BRAVO",
-        "DOD-SIGINT-3",
-        "Homeland Security Portal",
-        "Joint Operations Center",
-        "NSA Listening Post",
-        "CERT Response Server",
-      ],
-      underground: [
-        "Shadow Relay",
-        "Ghost Market",
-        "Dead Drop Station",
-        "Null Router",
-        "Zero Day Hub",
-        "Dark Pool Exchange",
-        "Phantom Node",
-        "Whisper Network",
-        "The Crypt",
-        "Black Market Terminal",
-      ],
-    };
-
-    const pool = names[serverType] || names.corporate!;
-    return pool[Math.floor(Math.random() * pool.length)]!;
+  private async generateServerName(serverType: string): Promise<string> {
+    const pool = TARGET_NAME_POOL[serverType as keyof typeof TARGET_NAME_POOL] ?? TARGET_NAME_POOL.corporate;
+    const existing = await this.prisma.gameServer.findMany({
+      where: { OR: pool.map((name) => ({ name: { startsWith: name } })) },
+      select: { name: true },
+    });
+    return pickTargetName(serverType, new Set(existing.map((s) => s.name)));
   }
 
   /**

@@ -3,13 +3,11 @@ import bcrypt from "bcryptjs";
 import { assignNpcOwnership } from "./npcOwnership";
 import { reconcileShopItems } from "./reconcileShopItems";
 import { systemUserCreateData } from "../src/utils/systemUserData";
+import { provisionStaticWorldContent } from "../src/services/staticWorldContent";
 
 const prisma = new PrismaClient();
 
-// ============================================================
-// HELPER: Provision Tier 1 static filesystem content for a server
-// ============================================================
-
+// The servers whose Tier 1 content the seed writes (SECTION 7).
 interface ServerInfo {
   id: string;
   name: string;
@@ -19,372 +17,12 @@ interface ServerInfo {
   factionId: string | null;
 }
 
-interface FileTemplate {
-  path: string; // e.g. "/etc/firewall.conf"
-  type: "file" | "directory";
-  content?: string;
-  isHidden?: boolean;
-  isProtected?: boolean;
-}
-
 const DEFAULT_PERMISSIONS = {
   owner: 15,
   faction: 1,
   others: 1,
   requiredAccessLevel: 0,
 };
-
-function getFilesForRole(
-  server: ServerInfo,
-  factionName: string,
-): FileTemplate[] {
-  const role = server.role || "general";
-  const name = server.name;
-  const ip = server.ipAddress;
-  const faction = factionName || "UNAFFILIATED";
-
-  const templates: Record<string, FileTemplate[]> = {
-    gateway: [
-      {
-        path: "/etc/firewall.conf",
-        type: "file",
-        content: `# ${name} Firewall Configuration
-# Server: ${ip} | Faction: ${faction}
-# Last updated: 2026-01-15
-
-POLICY DEFAULT DROP
-ALLOW TCP 22 FROM 10.0.0.0/8        # Internal SSH
-ALLOW TCP 443 FROM ANY               # HTTPS
-ALLOW TCP 8080 FROM ${ip.split(".").slice(0, 3).join(".")}.0/24  # Local network
-DENY ALL FROM 203.0.113.0/24         # Blocked range
-LOG ALL DENIED TO /var/log/blocked.log`,
-      },
-      {
-        path: "/var/log/connections.log",
-        type: "file",
-        content: `[2026-01-14 23:42:11] CONN ${ip} <- 10.0.0.1 (Internet Exchange) OK
-[2026-01-14 23:44:33] CONN ${ip} <- SCAN_PROBE REJECTED
-[2026-01-15 00:01:02] CONN ${ip} <- 10.0.0.1 (Internet Exchange) OK
-[2026-01-15 00:15:44] AUTH FAILED from 198.51.100.44 (3 attempts)
-[2026-01-15 01:00:00] MAINTENANCE: Connection log rotated`,
-      },
-      {
-        path: "/etc/motd",
-        type: "file",
-        content: `========================================
-  ${name}
-  ${faction} Network Gateway
-  IP: ${ip}
-========================================
-WARNING: Unauthorized access is monitored.
-All connections are logged and traced.`,
-      },
-    ],
-    router: [
-      {
-        path: "/etc/routing.conf",
-        type: "file",
-        content: `# ${name} Routing Table
-# Server: ${ip} | Faction: ${faction}
-
-ROUTE 10.0.0.0/8     via ${ip}     metric 10   # Internal
-ROUTE 172.16.0.0/12  via ${ip}     metric 20   # Corporate
-ROUTE 192.168.0.0/16 via ${ip}     metric 15   # Government
-ROUTE 169.254.0.0/16 via ${ip}     metric 25   # Underground
-ROUTE 0.0.0.0/0      via 10.0.0.1  metric 100  # Default (IX)`,
-      },
-      {
-        path: "/var/log/traffic.log",
-        type: "file",
-        content: `[2026-01-14 22:00:00] ROUTE ${ip} -> 10.0.0.1 | 1.2MB | HTTPS
-[2026-01-14 22:15:33] ROUTE ${ip} -> 10.0.0.1 | 0.4MB | DNS
-[2026-01-14 23:00:01] ROUTE 10.0.0.1 -> ${ip} | 2.8MB | DATA_SYNC
-[2026-01-15 00:00:00] STATS: 847 packets routed, 12 dropped, 3 suspicious
-[2026-01-15 00:00:01] ALERT: Unusual traffic pattern from 198.51.100.0/24`,
-      },
-    ],
-    database: [
-      { path: "/data", type: "directory" },
-      {
-        path: "/data/users.db",
-        type: "file",
-        content: `-- ${name} User Registry
--- Server: ${ip} | Faction: ${faction}
--- Format: ID | Handle | Access Level | Last Active
-
-001 | admin      | 10 | 2026-01-15 00:00:00
-002 | operator   |  5 | 2026-01-14 18:30:00
-003 | readonly   |  1 | 2026-01-13 12:00:00
-
--- Total records: 3
--- Database integrity: VERIFIED`,
-      },
-      { path: "/data/exports", type: "directory" },
-      {
-        path: "/var/log/queries.log",
-        type: "file",
-        content: `[2026-01-14 20:00:00] SELECT * FROM access_log WHERE level > 5 -- admin
-[2026-01-14 21:15:00] INSERT INTO audit_trail (action, user) VALUES ('login', 'operator')
-[2026-01-14 23:30:00] SELECT count(*) FROM connections WHERE status='active'
-[2026-01-15 00:00:00] MAINTENANCE: Index rebuild completed in 2.3s
-[2026-01-15 00:00:01] BACKUP: Snapshot created -> /data/exports/backup_20260115.sql`,
-      },
-    ],
-    email: [
-      { path: "/mail", type: "directory" },
-      { path: "/mail/inbox", type: "directory" },
-      {
-        path: "/mail/inbox/welcome.msg",
-        type: "file",
-        content: `From: sysadmin@${ip}
-To: all@${faction.toLowerCase().replace(/\s/g, "")}
-Subject: Mail Server Online
-Date: 2026-01-10
-
-The ${name} mail server is now operational.
-All ${faction} communications should route through this node.
-
-Standard encryption protocols are active.
-Report any anomalies to your section lead.
-
--- ${faction} Communications Division`,
-      },
-      { path: "/mail/sent", type: "directory" },
-      {
-        path: "/var/log/smtp.log",
-        type: "file",
-        content: `[2026-01-14 10:00:00] SMTP READY on ${ip}:25
-[2026-01-14 12:30:00] MAIL FROM: sysadmin@${ip} TO: all | DELIVERED
-[2026-01-14 18:00:00] MAIL FROM: ops@${ip} TO: admin | DELIVERED
-[2026-01-15 00:00:00] QUEUE: 0 pending, 47 delivered today, 2 bounced
-[2026-01-15 00:00:01] SPAM FILTER: 14 messages quarantined`,
-      },
-    ],
-    workstation: [
-      { path: "/home", type: "directory" },
-      { path: "/home/user", type: "directory" },
-      {
-        path: "/home/user/.bash_history",
-        type: "file",
-        content: `ls -la /etc/
-cat /etc/motd
-ping 10.0.0.1
-nmap -sT ${ip.split(".").slice(0, 3).join(".")}.0/24
-ssh admin@${ip}
-cat /var/log/system.log | tail -20
-whoami`,
-        isHidden: true,
-      },
-      {
-        path: "/home/user/notes.txt",
-        type: "file",
-        content: `Personal notes - ${name}
-========================
-
-TODO:
-- Check firewall rules on the gateway
-- Update access credentials (overdue!)
-- Review last week's traffic anomalies
-- Submit report to ${faction} command
-
-REMEMBER: Default credentials were supposed to be
-rotated last month. Need to follow up with admin.
-
-The network scan from 198.51.100.x is concerning.
-Filing an incident report tomorrow.`,
-      },
-    ],
-    firewall: [
-      {
-        path: "/etc/acl.conf",
-        type: "file",
-        content: `# ${name} Access Control List
-# Server: ${ip} | Faction: ${faction}
-# Security Policy: STRICT
-
-# Whitelist
-ALLOW 10.0.0.1         FULL       # Internet Exchange
-ALLOW ${ip.split(".").slice(0, 3).join(".")}.0/24  INTERNAL   # Local subnet
-ALLOW 10.10.10.0/24    READ_ONLY  # Training network
-
-# Blacklist
-DENY 198.51.100.0/24   ALL        # Known hostile
-DENY 203.0.113.0/24    ALL        # Suspicious range
-
-# Intrusion Detection
-IDS_MODE ACTIVE
-IDS_SENSITIVITY HIGH
-IDS_ALERT_TARGET admin@${ip}`,
-      },
-      {
-        path: "/var/log/blocked.log",
-        type: "file",
-        content: `[2026-01-14 18:22:10] BLOCKED 198.51.100.33 -> ${ip}:22 (SSH brute force)
-[2026-01-14 18:22:11] BLOCKED 198.51.100.33 -> ${ip}:22 (SSH brute force)
-[2026-01-14 18:22:12] BLOCKED 198.51.100.33 -> ${ip}:22 (rate limited)
-[2026-01-14 20:45:00] BLOCKED 203.0.113.99 -> ${ip}:443 (certificate mismatch)
-[2026-01-15 00:00:00] DAILY: 127 connections blocked, 4 IPs added to watchlist`,
-      },
-    ],
-    dns: [
-      { path: "/etc/zones", type: "directory" },
-      {
-        path: "/etc/zones/primary.zone",
-        type: "file",
-        content: `; ${name} DNS Zone File
-; Server: ${ip} | Faction: ${faction}
-; Last modified: 2026-01-15
-
-$TTL 3600
-@    IN  SOA  ns1.${faction.toLowerCase().replace(/\s/g, "")}.net. admin.${faction.toLowerCase().replace(/\s/g, "")}.net. (
-              2026011501 ; Serial
-              3600       ; Refresh
-              900        ; Retry
-              604800     ; Expire
-              86400 )    ; Minimum TTL
-
-@    IN  NS   ns1.${faction.toLowerCase().replace(/\s/g, "")}.net.
-@    IN  A    ${ip}
-gw   IN  A    ${ip.split(".").slice(0, 3).join(".")}.1
-mail IN  A    ${ip.split(".").slice(0, 3).join(".")}.11
-db   IN  A    ${ip.split(".").slice(0, 3).join(".")}.20`,
-      },
-      {
-        path: "/var/log/dns.log",
-        type: "file",
-        content: `[2026-01-14 12:00:00] QUERY A gw.${faction.toLowerCase().replace(/\s/g, "")}.net -> ${ip.split(".").slice(0, 3).join(".")}.1
-[2026-01-14 14:30:00] QUERY MX mail.${faction.toLowerCase().replace(/\s/g, "")}.net -> ${ip.split(".").slice(0, 3).join(".")}.11
-[2026-01-14 16:00:00] QUERY A unknown.darknet -> 203.0.113.50 (UNRESOLVED — FLAGGED)
-[2026-01-15 00:00:00] STATS: 2,847 queries, 2,801 resolved, 46 NXDOMAIN
-[2026-01-15 00:00:01] CACHE: 312 entries, 89% hit rate`,
-      },
-    ],
-    general: [
-      {
-        path: "/etc/motd",
-        type: "file",
-        content: `========================================
-  ${name}
-  ${faction} Server
-  IP: ${ip}
-========================================
-System operational. All activity is logged.`,
-      },
-      {
-        path: "/var/log/system.log",
-        type: "file",
-        content: `[2026-01-14 00:00:00] SYSTEM: ${name} boot sequence complete
-[2026-01-14 00:00:01] NETWORK: Interface eth0 UP at ${ip}
-[2026-01-14 06:00:00] CRON: Daily maintenance tasks started
-[2026-01-14 06:05:23] CRON: Log rotation complete
-[2026-01-15 00:00:00] UPTIME: 24h 0m | LOAD: 0.42 0.38 0.35
-[2026-01-15 00:00:01] HEALTH: All systems nominal`,
-      },
-    ],
-  };
-
-  return templates[role] || templates["general"]!;
-}
-
-/**
- * Creates filesystem nodes for a server based on its role.
- * Builds the directory tree first, then creates files with content.
- */
-async function provisionServerStaticContent(
-  prisma: PrismaClient,
-  server: ServerInfo,
-  factionName: string,
-): Promise<number> {
-  const files = getFilesForRole(server, factionName);
-
-  // Create root directory
-  const root = await prisma.fileSystemNode.create({
-    data: {
-      serverId: server.id,
-      name: "/",
-      type: "directory",
-      permissions: DEFAULT_PERMISSIONS,
-    },
-  });
-
-  // Track created directories by path so we can set parentId correctly
-  const dirMap: Record<string, string> = { "/": root.id };
-  let fileCount = 1; // root counts
-
-  // First pass: ensure all needed directories exist
-  for (const file of files) {
-    const parts = file.path.split("/").filter(Boolean);
-    let currentPath = "";
-    for (let i = 0; i < parts.length - (file.type === "file" ? 1 : 0); i++) {
-      const parentPath = currentPath || "/";
-      currentPath = currentPath + "/" + parts[i];
-      if (!dirMap[currentPath]) {
-        const dir = await prisma.fileSystemNode.create({
-          data: {
-            serverId: server.id,
-            parentId: dirMap[parentPath] ?? null,
-            name: parts[i]!,
-            type: "directory",
-            permissions: DEFAULT_PERMISSIONS,
-          },
-        });
-        dirMap[currentPath] = dir.id;
-        fileCount++;
-      }
-    }
-  }
-
-  // Second pass: create files and explicit directories
-  for (const file of files) {
-    if (file.type === "directory") {
-      // Directory-only entries (like /data/exports/) — already created above if they have a path
-      const parts = file.path.split("/").filter(Boolean);
-      let currentPath = "";
-      for (const part of parts) {
-        const parentPath = currentPath || "/";
-        currentPath = currentPath + "/" + part;
-        if (!dirMap[currentPath]) {
-          const dir = await prisma.fileSystemNode.create({
-            data: {
-              serverId: server.id,
-              parentId: dirMap[parentPath] ?? null,
-              name: part,
-              type: "directory",
-              permissions: DEFAULT_PERMISSIONS as any,
-            },
-          });
-          dirMap[currentPath] = dir.id;
-          fileCount++;
-        }
-      }
-    } else {
-      // File entries
-      const parts = file.path.split("/").filter(Boolean);
-      const fileName = parts[parts.length - 1];
-      const parentPath =
-        "/" + parts.slice(0, parts.length - 1).join("/") || "/";
-      const parentDir =
-        dirMap[parentPath] || dirMap["/" + parts.slice(0, -1).join("/")] || root.id;
-
-      await prisma.fileSystemNode.create({
-        data: {
-          serverId: server.id,
-          parentId: parentDir,
-          name: fileName!,
-          type: "file",
-          content: file.content || "",
-          size: (file.content || "").length,
-          permissions: DEFAULT_PERMISSIONS as any,
-          isHidden: file.isHidden || false,
-          isProtected: file.isProtected || false,
-        },
-      });
-      fileCount++;
-    }
-  }
-
-  return fileCount;
-}
 
 // ============================================================
 // MAIN SEED FUNCTION
@@ -1973,33 +1611,17 @@ expand CyberCorp's market dominance and acquire valuable data.`,
     { ...rogueDropbox, factionId: null },
   ];
 
-  // Build faction name lookup
-  const factionNameMap: Record<string, string> = {
-    [garrison.id]: "The Garrison",
-    [dothackers.id]: "dotHackers",
-    [cybercorp.id]: "CyberCorp",
-    [darknet.id]: "DarkNet",
-  };
-
+  // SEED1b: the SAME Tier 1 content runtime provisioning writes (role core
+  // set + the role's pool + faction secrets + encoded files), through the same
+  // code (src/services/staticWorldContent.ts), stamped staticContentAt. The
+  // seed used to write its own, separate per-role set here.
   let totalFilesCreated = 0;
   for (const server of allGameServers) {
-    // Skip player home servers (provisioned dynamically on registration)
-    if ((server as any).isPlayerHome) continue;
-
-    const factionName = server.factionId
-      ? factionNameMap[server.factionId] || "UNAFFILIATED"
-      : "NEUTRAL";
-
-    const count = await provisionServerStaticContent(
-      prisma,
-      server,
-      factionName,
-    );
-    totalFilesCreated += count;
+    totalFilesCreated += await provisionStaticWorldContent(prisma, server.id);
   }
 
   console.log(
-    `  [OK] Provisioned ${totalFilesCreated} filesystem nodes across ${allGameServers.length} servers`,
+    `  [OK] Provisioned ${totalFilesCreated} Tier 1 files across ${allGameServers.length} servers`,
   );
 
   // --- Classified intel file on Training Archive (for tutorial step 2) ---
@@ -3017,7 +2639,7 @@ and the program is still running.
   console.log("Database seeded successfully!");
   console.log("=".repeat(60));
   console.log("");
-  console.log(`  Servers:      34 (with Tier 1 filesystem content)`);
+  console.log(`  Servers:      ${await prisma.gameServer.count()} (${allGameServers.length} with Tier 1 filesystem content)`);
   console.log(`  Factions:     4 (Garrison, dotHackers, CyberCorp, DarkNet)`);
   console.log(
     `  AI Personas:  5 (Architect, AIDA, Steele, gh0st, Chen)`,
@@ -3025,7 +2647,7 @@ and the program is still running.
   console.log(`  Forums:       6 (with ${postCount} AI posts)`);
   console.log(`  Shop:         from SHOP_CATALOG (synced at server boot)`);
   console.log(`  Fragments:    9`);
-  console.log(`  Files:        ${totalFilesCreated} pre-provisioned`);
+  console.log(`  Files:        ${await prisma.fileSystemNode.count({ where: { type: "file" } })} (${totalFilesCreated} Tier 1, the rest curated)`);
   console.log(`  Censorship:   ${censorshipRules.length} rules`);
   console.log(`  Config:       3 entries (settings, flags, world_state)`);
   console.log("");

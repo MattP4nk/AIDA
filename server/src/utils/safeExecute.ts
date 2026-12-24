@@ -363,9 +363,16 @@ interface SafeAIConfig<TResult> {
   silent?: boolean;
   /** JSON extraction type — "object" (default) or "array" */
   jsonType?: "object" | "array";
-  /** If true, queue the prompt for background retry when AI fails */
+  /**
+   * If true, queue the prompt for background retry when AI fails.
+   *
+   * The caller has ALREADY received and acted on the fallback by the time a
+   * retry succeeds, so `onRetrySuccess` must REPLACE what the fallback made
+   * (update the row it wrote), never add a second one: send-the-fallback +
+   * send-on-retry mailed players twice and double-posted forums (SEED1a/1b).
+   */
   retry?: boolean;
-  /** Callback when retry eventually succeeds (receives validated result) */
+  /** Callback when retry eventually succeeds (receives validated result) — see `retry`. */
   onRetrySuccess?: (result: TResult) => Promise<void>;
 }
 
@@ -377,20 +384,18 @@ interface SafeAIConfig<TResult> {
  * and optionally queues for retry.
  *
  * Usage:
- *   const posts = await safeAI({
+ *   const post = await safeAI({
  *     aiService: this.aiService,
  *     kind: "forum",
  *     prompt: userPrompt,
  *     systemPrompt: persona.systemPrompt,
  *     expectedFormat: '{ "title": "string", "content": "string" }',
- *     validate: validateForumPosts,
- *     fallback: () => [fallbackForumPost(faction, author)],
- *     context: "Generate forum posts",
+ *     validate: validatePost,
+ *     fallback: () => fallbackContestPost(leader, serverName, won),
+ *     context: "Contest reaction post",
  *     logger: this.logger,
- *     jsonType: "array",
- *     retry: true,
- *     onRetrySuccess: async (posts) => { await savePosts(posts); },
  *   });
+ *   await createPost(post);   // the fallback is posted like any result
  */
 export async function safeAI<TResult>(config: SafeAIConfig<TResult>): Promise<TResult> {
   const resolveFallback = (): TResult =>
