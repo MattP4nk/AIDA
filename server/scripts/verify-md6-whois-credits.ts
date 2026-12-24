@@ -243,6 +243,39 @@ async function main() {
     check("attempts run out: the crack ends, resolved", !last.success && /exhausted/.test(last.output) && last.data?.fileAccessResolved === true, last.output);
     const after2 = await run("whois.extract", ["0x000000", "00000000"]);
     check("  and nothing is left to submit to", /No wallet crack/.test(after2.output), after2.output);
+    // Phase 8 review: a crack that timed out is dead. The "already running"
+    // refusal read the map without the expiry, so a player who let one lapse
+    // was locked out until the 30s prune sweep.
+    const opened = await run("whois.crack", [target.username]);
+    check("PRECONDITION: a crack is open", opened.success && !!opened.data?.fileAccessSessionId, opened.output);
+    const realNow = Date.now;
+    let lapsed: any;
+    try {
+      const skew = 30 * 60_000;
+      Date.now = () => realNow() + skew;
+      lapsed = await run("whois.crack", [target.username]);
+    } finally { Date.now = realNow; }
+    check("a crack that timed out does not block a new one", lapsed?.success && !!lapsed?.data?.fileAccessSessionId && !/already running/.test(lapsed?.output ?? ""), lapsed?.output);
+    await run("whois.extract", ["0x000000", "00000000"]);
+    await run("whois.extract", ["0x000000", "00000000"]); // exhaust it: nothing left open
+
+    console.log("\nW-7 — the credits leaderboard goes through the same gate (Phase 8 review)");
+    // It printed every top balance to anyone, past the wallet MD6 sells.
+    const TOP = 1_999_999_999; // rank 1, whatever the dev DB holds
+    await prisma.playerProgress.update({ where: { userId: target.id }, data: { credits: TOP } });
+    const row = (out: string) => out.split("\n").find((l) => l.includes(target.username)) ?? "";
+    await setCrypto(45); // crackable for this viewer
+    let board = await run("leaderboard", ["credits"]);
+    check("crackable: the target's row is [ENCRYPTED], the number nowhere",
+      board.success && row(board.output).includes("[ENCRYPTED]") && !board.output.includes(String(TOP)), row(board.output).trim());
+    await setCrypto(35); // clear for this viewer
+    board = await run("leaderboard", ["credits"]);
+    check("clear: the balance is shown", row(board.output).includes(String(TOP)) && !row(board.output).includes("[ENCRYPTED]"), row(board.output).trim());
+    const asTargetBoard = await mod.execute({ command: "leaderboard", args: ["credits"], terminalId: "md6" }, { ...ctx(), userId: target.id });
+    check("your own balance is always shown", row(asTargetBoard.output).includes(String(TOP)), row(asTargetBoard.output).trim());
+    await setCrypto(45);
+    board = await run("leaderboard", ["level"]);
+    check("other categories are untouched", board.success && !board.output.includes("[ENCRYPTED]"));
 
     console.log("\nW-6 — the wallet app (maintainer: minimal security the player can improve)");
     const stock = walletDefence(5, 1), top = walletDefence(5, 4);
@@ -278,6 +311,21 @@ async function main() {
     check("buying the same level again is refused and charges nothing", !rebuy.success && p2.credits === p1.credits, rebuy.output);
     const bad = [await asTarget("upgrade", ["wallet", "1"]), await asTarget("upgrade", ["wallet", "5"])];
     check("level 1 (stock) and level 5 are refused", bad.every((r: any) => !r.success && /Usage: upgrade wallet/.test(r.output)));
+    // Phase 8 review: parseInt("two") is NaN, which no range check rejects —
+    // the price lookup came back undefined and the purchase threw.
+    const junk: Array<[string, string, RegExp]> = [
+      ["wallet", "two", /Usage: upgrade wallet/], ["wallet", "3x", /Usage: upgrade wallet/],
+      ["firewall", "abc", /Usage: upgrade firewall/], ["vault", "one", /Usage: upgrade vault/], ["ids", "2.5", /Usage: upgrade ids/],
+    ];
+    const junkOut: string[] = [];
+    for (const [d, lv, usage] of junk) {
+      let r: any;
+      try { r = await asTarget("upgrade", [d, lv]); } catch (e) { r = { success: false, output: `THREW ${e instanceof Error ? e.message : e}` }; }
+      if (r.success || !usage.test(r.output)) junkOut.push(`${d} ${lv}: ${String(r.output).split("\n")[0]}`);
+    }
+    const pJunk = (await progressOf())!;
+    check("a level that is not a number is the usage text, on every branch, and charges nothing",
+      junkOut.length === 0 && pJunk.credits === p1.credits && pJunk.homeWallet === 2, junkOut.join(" | "));
     await prisma.playerProgress.update({ where: { userId: target.id }, data: { credits: 100 } });
     const poor = await asTarget("upgrade", ["wallet", "3"]);
     const p3 = (await progressOf())!;

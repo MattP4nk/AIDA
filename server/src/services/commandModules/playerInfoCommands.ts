@@ -706,7 +706,10 @@ export class PlayerInfoCommandsModule implements CommandModule {
   private async handleWhoisCrack(command: Command, context: CommandContext): Promise<CommandResult> {
     const targetName = command.args?.[0];
     if (!targetName) return errorResult("Usage: whois.crack <username>");
-    if (activeWalletCracks.has(context.userId)) {
+    // A timed-out crack is dead, not running: the prune sweep only runs every
+    // 30s, and refusing on a stale entry locked the player out until it did.
+    const running = activeWalletCracks.get(context.userId);
+    if (running && Date.now() <= running.expiresAt) {
       return errorResult("A wallet crack is already running. Submit with 'whois.extract <address> <hex_token>'.");
     }
     const player = presence().findPlayerByUsername(targetName);
@@ -1084,6 +1087,15 @@ export class PlayerInfoCommandsModule implements CommandModule {
 
     const W = 60;
     const entries = await service.getLeaderboard(category, 15);
+    // MD6: another player's balance is shown only where `whois` would show it
+    // (getCreditIntel: your social engineering against their wallet). The
+    // board printed every top balance to anyone, past a wallet they paid for.
+    // The ORDER stays — "richer than" is not the number.
+    const shown = new Map<string, string>();
+    if (category === "credits") {
+      const intel = await Promise.all(entries.map((e) => presence().getCreditIntel(context.userId, e.userId)));
+      entries.forEach((e, i) => shown.set(e.userId, intel[i]!.band === "clear" ? String(e.value) : "[ENCRYPTED]"));
+    }
     const lines: string[] = [];
 
     lines.push(boxTop(W));
@@ -1115,7 +1127,7 @@ export class PlayerInfoCommandsModule implements CommandModule {
         const marker = isMe ? " <-YOU" : "";
         lines.push(
           boxRow(
-            ` ${medal.padEnd(6)}${e.username.padEnd(20)}${String(e.value).padStart(10)}${detail}${marker}`,
+            ` ${medal.padEnd(6)}${e.username.padEnd(20)}${(shown.get(e.userId) ?? String(e.value)).padStart(10)}${detail}${marker}`,
             W,
           ),
         );

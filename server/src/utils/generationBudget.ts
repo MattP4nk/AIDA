@@ -86,9 +86,15 @@ export class GenerationBudget {
     return true;
   }
 
-  /** Give back a unit spent on a request that never reached the model. */
-  refund(kind: GenerationKind): void {
-    this.spent.get(kind)?.pop();
+  /**
+   * Give back a unit spent on a request the model never answered — the one
+   * taken at `spentAt`, not the newest: a concurrent request may have spent
+   * since, and dropping ITS timestamp would age this one out an hour late.
+   */
+  refund(kind: GenerationKind, spentAt: number): void {
+    const list = this.spent.get(kind);
+    const i = list ? list.indexOf(spentAt) : -1;
+    if (i >= 0) list!.splice(i, 1);
   }
 
   /** Count a refusal made without calling take (the early check). */

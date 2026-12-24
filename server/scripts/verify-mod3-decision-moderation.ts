@@ -142,13 +142,13 @@ async function main() {
   let n = 0;
   /** Unique, and triaged SUSPICIOUS (a link), so it reaches the model. */
   const text = (markers: string) => `${markers} see www.mod3-fixture-${++n}-${Date.now()}.example`;
-  type Esc = { reason: string; opts?: { holdsContent?: boolean } };
+  type Esc = { reason: string; opts?: { holdsContent?: boolean; heldAfterPublish?: boolean } };
   const spies = () => {
     const hides: string[] = [], escs: Esc[] = [];
     return {
       hides, escs,
       hide: async (r: string) => { hides.push(r); },
-      esc: async (reason: string, opts?: { holdsContent?: boolean }) => { escs.push({ reason, ...(opts ? { opts } : {}) }); },
+      esc: async (reason: string, opts?: { holdsContent?: boolean; heldAfterPublish?: boolean }) => { escs.push({ reason, ...(opts ? { opts } : {}) }); },
     };
   };
 
@@ -208,6 +208,8 @@ async function main() {
       check("filed once, as a HOLD, with the reason for the admin",
         s.escs.length === 1 && s.escs[0]!.opts?.holdsContent === true && /held for review: possible spam/.test(s.escs[0]!.reason),
         JSON.stringify(s.escs));
+      check("…held BEFORE it went out, so a release publishes it (not marked heldAfterPublish)",
+        s.escs[0]?.opts?.heldAfterPublish !== true, JSON.stringify(s.escs[0]?.opts));
 
       const f = spies();
       const rf = await moderateBeforePublish(text("P:spam=0.40"), quietLogger,
@@ -266,6 +268,8 @@ async function main() {
       check("a review re-check HOLDS the published content", s.hides.length === 1 && s.hides[0] === MODERATION_HELD_REASON,
         JSON.stringify(s.hides));
       check("and files it as a hold", s.escs.length === 1 && s.escs[0]!.opts?.holdsContent === true, JSON.stringify(s.escs));
+      check("…marked heldAfterPublish: it was published while the verdict was pending",
+        s.escs[0]?.opts?.heldAfterPublish === true, JSON.stringify(s.escs[0]?.opts));
       check("the queue is empty afterwards", ai.retryQueue.length === 0, `${ai.retryQueue.length}`);
 
       // A chat model's `review` key is not honoured: it cannot soften its own "unsafe".
@@ -293,6 +297,8 @@ async function main() {
       check("a review on an audit holds the content", s.hides.length === 1 && s.hides[0] === MODERATION_HELD_REASON,
         JSON.stringify(s.hides));
       check("files it as a hold", s.escs.length === 1 && s.escs[0]!.opts?.holdsContent === true, JSON.stringify(s.escs));
+      check("…marked heldAfterPublish: triage had already published it",
+        s.escs[0]?.opts?.heldAfterPublish === true, JSON.stringify(s.escs[0]?.opts));
       check("and counts it as a triage miss", ai.getMetrics().moderationTriageMisses === misses + 1);
     }
 
@@ -398,6 +404,33 @@ async function main() {
         const row4 = await prisma.message.findUnique({ where: { id: r4.data.messageId } });
         check("a hold dismissed AFTER another report actioned the message does not release it",
           row4?.isHidden === true && toB("message:received").length === 0 && !/released/.test(res4.message), res4.message);
+
+        // Phase 8 review: a LATE hold — triage passed it, it was delivered,
+        // then the audit held it. Dismissing used to deliver it a second time.
+        emits.length = 0;
+        const creditsBefore = credits.length;
+        ai.triageAuditRate = 1;
+        let late: any;
+        try { late = await send(`P:spam=0.40 late fixture ${++n} meet at the relay`, "late hold"); } finally { ai.triageAuditRate = 0; }
+        const lateId: string = late?.data?.messageId;
+        let lateHold: any = null;
+        for (let w = Date.now(); !lateHold && Date.now() - w < 5_000; ) {
+          lateHold = await prisma.messageReport.findFirst({ where: { messageId: lateId } });
+          if (!lateHold) await sleep(25);
+        }
+        check("PRECONDITION: triage passed it and it was delivered, once",
+          late?.success === true && toB("message:received").length === 1 && credits.length === creditsBefore + 1,
+          `${late?.message ?? ""} received=${toB("message:received").length}`);
+        check("the audit held it afterwards: hidden, filed as a hold marked heldAfterPublish",
+          !!lateHold && lateHold.holdsContent && lateHold.heldAfterPublish && (await prisma.message.findUnique({ where: { id: lateId } }))?.isHidden === true,
+          JSON.stringify(lateHold && { holds: lateHold.holdsContent, after: lateHold.heldAfterPublish }));
+        emits.length = 0;
+        const resLate = lateHold ? await messages.resolveMessageReport(admin.id, lateHold.id, "dismiss") : null;
+        const rowLate = await prisma.message.findUnique({ where: { id: lateId } });
+        check("dismissing a LATE hold un-hides it and delivers NOTHING again (no push, no new-mail, no credit)",
+          !!resLate?.success && rowLate?.isHidden === false && toB("message:received").length === 0 &&
+            toB("message:new_mail").length === 0 && credits.length === creditsBefore + 1,
+          `${resLate?.message} hidden=${rowLate?.isHidden} received=${toB("message:received").length} credits=${credits.length - creditsBefore}`);
       } finally {
         messages.io = realIo;
         messages.missionIntegration = realMI;
@@ -456,6 +489,30 @@ async function main() {
         try { await forums.resolveReport(admin.id, forum.id, hold!.id, "dismiss"); } catch (e) { threw = String(e); }
         check("a second dismissal is refused and publishes nothing",
           /already resolved/.test(threw) && room("forum:new-post").length === 1 && credits.length === 1, threw);
+
+        // Phase 8 review: a LATE hold on a post. Triage published it (broadcast,
+        // credit); the audit held it; dismissing published it AGAIN.
+        emits.length = 0;
+        credits.length = 0;
+        ai.triageAuditRate = 1;
+        let lp: any;
+        try { lp = await forums.createPost(a.id, forum.id, "late fixture", `P:spam=0.40 late post ${++n} meet at the relay`); } finally { ai.triageAuditRate = 0; }
+        let lpHold: any = null;
+        for (let w = Date.now(); !lpHold && Date.now() - w < 5_000; ) {
+          lpHold = await prisma.postReport.findFirst({ where: { postId: lp.id } });
+          if (!lpHold) await sleep(25);
+        }
+        check("PRECONDITION: triage published it once (broadcast, credit), then the audit held it, marked heldAfterPublish",
+          room("forum:new-post").length === 1 && credits.join() === "post" && !!lpHold && lpHold.holdsContent && lpHold.heldAfterPublish,
+          `${room("forum:new-post").length} broadcast, ${JSON.stringify(credits)}, hold=${JSON.stringify(lpHold && { h: lpHold.holdsContent, a: lpHold.heldAfterPublish })}`);
+        emits.length = 0;
+        const createdBefore = created.filter((x) => x === lp.id).length;
+        const lpRes = lpHold ? await forums.resolveReport(admin.id, forum.id, lpHold.id, "dismiss") : null;
+        const lpRow = await prisma.post.findUnique({ where: { id: lp.id } });
+        check("dismissing a LATE hold un-hides the post and publishes NOTHING again",
+          lpRes?.released === true && lpRow?.isHidden === false && room("forum:new-post").length === 0 &&
+            credits.join() === "post" && created.filter((x) => x === lp.id).length === createdBefore,
+          `released=${lpRes?.released} hidden=${lpRow?.isHidden} broadcast=${room("forum:new-post").length} ${JSON.stringify(credits)}`);
 
         // A held reply.
         credits.length = 0; emits.length = 0;

@@ -52,6 +52,7 @@ model User {
   storyProgress    StoryProgress?
   intelligence     IntelligenceReport[]
   postReplies      PostReply[]
+  postReads        PostRead[]
   postVotes        PostVote[]
   reportsMade            PostReport[]      @relation("ReportCreator")
   reportsResolved        PostReport[]      @relation("ReportResolver")
@@ -425,6 +426,9 @@ model MessageReport {
   /// Moderation HELD this message pending review (borderline verdict). Dismissing
   /// the report releases it; only a held report may un-hide content.
   holdsContent Boolean @default(false) @map("holds_content")
+  /// The hold came AFTER the message was delivered/published (triage audit,
+  /// background re-check). Releasing it only un-hides: doing it again would mail it twice.
+  heldAfterPublish Boolean @default(false) @map("held_after_publish")
   createdAt  DateTime  @default(now()) @map("created_at")
   resolvedAt DateTime? @map("resolved_at")
   resolvedBy String?   @map("resolved_by")
@@ -549,11 +553,28 @@ model Post {
   replies   PostReply[]
   postVotes PostVote[]
   reports   PostReport[]
+  reads     PostRead[]
 
   @@index([forumId])
   @@index([authorId])
   @@index([storyRelevant])
   @@map("posts")
+}
+
+/// A player has read this post. Only the FIRST read is forum activity
+/// (`forum_interaction` objectives): re-reading the same post, or paging its
+/// replies, earns nothing more.
+model PostRead {
+  userId String   @map("user_id")
+  postId String   @map("post_id")
+  readAt DateTime @default(now()) @map("read_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  post Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@id([userId, postId])
+  @@index([postId])
+  @@map("post_reads")
 }
 
 model ForumMember {
@@ -660,6 +681,9 @@ model PostReport {
   /// Moderation HELD this post/reply pending review (borderline verdict). Dismissing
   /// the report releases it; only a held report may un-hide content.
   holdsContent Boolean @default(false) @map("holds_content")
+  /// The hold came AFTER the post/reply was delivered/published (triage audit,
+  /// background re-check). Releasing it only un-hides: doing it again would pay twice.
+  heldAfterPublish Boolean @default(false) @map("held_after_publish")
   createdAt  DateTime  @default(now()) @map("created_at")
   resolvedAt DateTime? @map("resolved_at")
   resolvedBy String?   @map("resolved_by")

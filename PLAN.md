@@ -5766,6 +5766,51 @@ UI, copy, and data already exist — only the behaviour is missing.
          the loser with the two choices (quit / follow up). The rival's real name is earned through
          evidence — the same rule as MD3 (attacker named only on high evidence).
 
+### End-of-Phase-8 code review (2026-12-24, `caa4b5f..a852d34`) — 7 findings, all this phase's
+
+Range: everything after the Phase 7 review fixes (17 commits, 156 files). All 7 fixed, each
+negative-controlled (13 controls, reverted → red → restored byte-identical). One of them (#4) was
+in my own SEED3 code.
+1. **A dismissed LATE hold published content a second time.** Content that triage passes (or that
+   gets `unavailable`) is published at once; the MOD1 triage audit or the S7 background re-check
+   can then hold it (`holdsContent` report). Dismissing that report ran `publishPost`/
+   `publishReply` or `releaseHeldMessage`'s delivery again — reputation, objective credit, the
+   broadcast, the NPC answer, the mail push, the sent-hooks, all twice. **Fix:** new column
+   `heldAfterPublish` on `post_reports` and `message_reports`; `EscalationOpts` (aiService) carries
+   it; the audit and the re-check set it; a release of such a hold only un-hides
+   (`ForumService.resolveReport` returns early, `releaseHeldMessage(id, deliver=false)`). A hold
+   at creation still publishes on release (unchanged, re-asserted). MOD3 now drives both late
+   holds for real (audit rate forced to 1): mail delivered once, post broadcast once.
+2. **`leaderboard credits` printed every top balance**, past MD6's wallet gate (`whois` shows
+   `[ENCRYPTED]`; the wallet upgrade is sold to hide it). **Maintainer's call: mask.** Each row runs
+   through `getCreditIntel(viewer, row)`: not `clear` → `[ENCRYPTED]`; your own row always shows.
+   The ORDER stays (rank is not the number).
+3. **Failed AI calls spent the hourly generation budget.** `take()` ran before the call;
+   `GenerationBudget.refund` had zero callers. **Fix:** refunded when the model never answered
+   (refused / timeout / non-OK); kept when it answered with unusable content (it did the work).
+   `refund(kind, spentAt)` now removes THAT unit — the old `pop()` dropped the newest, which may be
+   another request's, aging this one out late.
+4. **The per-player NPC answer caps could be raced** (`answerPlayer`, `answerAsLeader`,
+   `answerDirectMessage`): check → multi-second AI call → `set([...recent, now])`. A burst all
+   passed, and each write dropped the others' stamps. **Fix:** `reserveHourly` reserves the unit
+   before the call and returns a release for the skip paths (a throw keeps the unit: errs toward
+   fewer answers). Burst checks: 12 posts → 6, 15 DMs → 10, each counted.
+5. **Re-reading one post farmed `forum_interaction`** (SEED2 made every read count; `forum read`
+   re-reads to page). **Fix:** new table `post_reads` (PK user+post, cascades); only the first read
+   reports activity.
+6. **A timed-out `whois.crack` blocked a new one** until the 30s prune — the refusal ignored
+   `expiresAt`. Fixed.
+7. **`upgrade <defense> two` threw** (NaN passes `<`/`>` checks; price lookup undefined;
+   `spendCredits` threw) and `2x` parsed as 2. **Fix:** `levelArg` (digits only) on all four
+   branches.
+
+Harnesses extended (no new files): MOD3 (+7), MD6 (+6), GEN1 (+5, B-8), SEED2 (+1), SEED3 answers
+(+1), SEED3 DMs (+2).
+Schema: `npm run db:push` (additive: one column on each report table, one new table).
+Suite **117 ok / 0 fail, 2338 checks**; golden **23/0**. The first suite run caught one of mine:
+`verify-doc-attachment` — the new `EscalationOpts` doc comment was stacked under `EscalateFn`'s,
+detaching it; reattached.
+
 ---
 
 ## Go live — deploy, Docker, migrations (not before it is needed)

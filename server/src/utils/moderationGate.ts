@@ -72,7 +72,7 @@
  * string, so a new withholding verdict cannot slip past one of them.
  */
 import type { Logger } from "pino";
-import type { AIService, EscalateFn } from "../services/aiService";
+import type { AIService, EscalateFn, EscalationOpts } from "../services/aiService";
 import { MODERATION_HELD_REASON } from "../services/aiService";
 import { AI_SERVICE } from "../di/tokens";
 import { triageForModeration, type ModerationSurface } from "./moderationTriage";
@@ -94,7 +94,7 @@ export async function moderateBeforePublish(
    * it is the backstop for every path where automated moderation could not
    * finish on content that is already out.
    */
-  escalate: (reason: string, opts?: { holdsContent?: boolean }) => Promise<void>,
+  escalate: (reason: string, opts?: EscalationOpts) => Promise<void>,
   /** Where the content is going; forum posts get the lower triage bar. */
   surface: ModerationSurface,
 ): Promise<{
@@ -153,7 +153,7 @@ export async function moderateBeforePublish(
   }
 
   // Through aiService.escalate: it never throws, and it COUNTS a failure.
-  const fileForReview = (reason: string, opts?: { holdsContent?: boolean }): Promise<void> =>
+  const fileForReview = (reason: string, opts?: EscalationOpts): Promise<void> =>
     ai.escalate(escalate as EscalateFn, reason, opts);
 
   const result = await aiService.moderateForDelivery(content);
@@ -223,7 +223,8 @@ export async function moderateBeforePublish(
         }
         await applyUnsafe(MODERATION_HELD_REASON);
         logger.warn({ reason: recheck.reason }, "S7: content held for review by background re-check");
-        await ai.escalate(escalate as EscalateFn, `held for review: ${recheck.reason}`, { holdsContent: true });
+        // Published while the verdict was pending: a release only un-hides.
+        await ai.escalate(escalate as EscalateFn, `held for review: ${recheck.reason}`, { holdsContent: true, heldAfterPublish: true });
       },
       // The queue wraps this in aiService.escalate — let it throw.
       (why, opts) =>

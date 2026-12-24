@@ -107,8 +107,16 @@ export type ModerationResult =
 /** What the AUTHOR is told when their content is held for review. */
 export const MODERATION_HELD_REASON = "held for moderator review";
 
+/**
+ * Options for filing an escalation. `holdsContent`: the content is hidden pending
+ * review, and dismissing the report releases it. `heldAfterPublish`: it was
+ * hidden only AFTER it went out (triage audit, background re-check), so a
+ * release must only un-hide it — publishing or delivering it again would pay
+ * its rewards and fire its hooks a second time.
+ */
+export interface EscalationOpts { holdsContent?: boolean; heldAfterPublish?: boolean }
 /** How an abandoned or held item is filed for human review. */
-export type EscalateFn = (reason: string, opts?: { holdsContent?: boolean }) => void | Promise<void>;
+export type EscalateFn = (reason: string, opts?: EscalationOpts) => void | Promise<void>;
 
 /**
  * Read a model's `safe` field. Returns null when it cannot be read.
@@ -353,7 +361,7 @@ export class AIService {
   public async escalate(
     onAbandoned: QueuedRequest["onAbandoned"],
     reason: string,
-    opts?: { holdsContent?: boolean },
+    opts?: EscalationOpts,
   ): Promise<void> {
     if (!onAbandoned) {
       this.metrics.moderationEscalationsFailed++;
@@ -684,14 +692,20 @@ export class AIService {
     // and retries. Moderation has one class: every verdict gates a delivery.
     const rank = lane === "generation" ? AI_PRIORITY_RANK[currentAiPriority()] : 0;
     let acquired = false;
+    // Set when the spent unit is NOT refunded on failure: the model answered
+    // (HTTP OK) at least once, so it did the work the budget meters.
+    let spentAt: number | null = null;
+    let modelAnswered = false;
     try {
       await pool.acquire(rank);
       acquired = true;
       // Spent here, not at the check: others of this kind may have spent the
       // last unit while this request waited for its slot.
-      if (kind && !this.budget.take(kind)) {
+      const now = Date.now();
+      if (kind && !this.budget.take(kind, now)) {
         return { success: false, response: "", error: `AI budget for ${kind} is spent for this hour` };
       }
+      if (kind) spentAt = now;
       const result = await this.retryOperation(async (attemptTimeoutMs) => {
         const messages: OllamaChatMessage[] = [];
 
@@ -728,6 +742,7 @@ export class AIService {
           if (!response.ok) {
             throw new Error(`Ollama API error: ${response.statusText}`);
           }
+          modelAnswered = true;
 
           const data = (await response.json()) as OllamaChatResponse;
 
@@ -757,6 +772,10 @@ export class AIService {
       return successResult;
     } catch (error) {
       this.metrics.failedRequests++;
+      // A request the model never answered (host down, timeout, 5xx) generated
+      // nothing: give its unit back. Kept, an outage spent the hour's budget
+      // with nothing to show, and the world ran on static content after it.
+      if (kind && spentAt !== null && !modelAnswered) this.budget.refund(kind, spentAt);
       const errMsg = error instanceof Error ? error.message : "Unknown AI error";
       this.logger.error({ err: error }, "Error generating AI response");
       return {
@@ -1372,7 +1391,8 @@ export class AIService {
       );
       return;
     }
-    if (held) await this.escalate(escalate, `held for review: ${result.reason}`, { holdsContent: true });
+    // Triage passed it, so it is already published: a release only un-hides.
+    if (held) await this.escalate(escalate, `held for review: ${result.reason}`, { holdsContent: true, heldAfterPublish: true });
   }
 
   /**

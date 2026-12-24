@@ -53,9 +53,11 @@ async function main() {
   let mode: "answer" | "down" = "answer";
   const prompts: string[] = [], systems: string[] = [];
   let n = 0;
+  let delayMs = 0; // a slow model, for the concurrency check
   ai.generateOrThrow = async (prompt: string, system: string) => {
     prompts.push(prompt);
     systems.push(system);
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     if (mode === "down") throw new Error("stub: AI down");
     return { response: JSON.stringify({ reply: `stub dm ${++n}: try the gateway first.`, memoryEntry: null }) };
   };
@@ -137,6 +139,26 @@ async function main() {
     const got = capped.filter((r) => r.replyId).length;
     check(`at most ${NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR} DM answers per player per hour`,
       got === NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR && capped.at(-1)?.skipped === "player answered enough this hour", `${got} answered`);
+    // Phase 8 review: check, slow AI call, then write — a burst all passed.
+    content.dmAnsweredAt.clear();
+    delayMs = 150;
+    let burst: any[] = [];
+    try {
+      burst = await Promise.all(Array.from({ length: NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR + 5 }, (_, i) => dm(npcs[i % npcs.length]!.userId, `burst ${i}`)));
+    } finally { delayMs = 0; }
+    const burstGot = burst.filter((r) => r.replyId).length;
+    const stamps = content.dmAnsweredAt.get(a.id)?.length ?? 0;
+    check(`a burst of ${burst.length} DMs at once still gets at most ${NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR} answers, and every one is counted`,
+      burstGot === NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR && stamps === NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR, `${burstGot} answered, ${stamps} counted`);
+    // A path that sends nothing gives its unit back.
+    content.dmAnsweredAt.clear();
+    mode = "down";
+    const q1 = await dm(npc2.userId, "pool please");
+    const q2 = await dm(npc2.userId, "again?");
+    mode = "answer";
+    const units = content.dmAnsweredAt.get(a.id)?.length ?? 0;
+    check("a DM that is skipped (the pool already answered) spends no unit",
+      [q1, q2].filter((r) => r.replyId).length === units && q2.skipped === "pool already answered this player", `${units} unit(s); ${JSON.stringify(q1.skipped ?? q1.source)} · ${JSON.stringify(q2.skipped ?? q2.source)}`);
 
     // ── M4 ──
     console.log("\nM4 — the hooks get plaintext, and a released message runs them");

@@ -32,7 +32,7 @@ import type PlayerProgressRepository from "../repositories/playerProgressReposit
 import { safeExecute } from "../utils/safeExecute";
 import type { MessageEncryptionService } from "./messageEncryptionService";
 import type MissionIntegrationService from "./missionIntegration";
-import type { AIService } from "./aiService";
+import type { AIService, EscalationOpts } from "./aiService";
 import {
   findPersonaToken,
   type PersonaTokenInfo,
@@ -1514,11 +1514,14 @@ export class MessageService {
   async fileModerationEscalation(
     messageId: string,
     reason: string,
-    opts?: { holdsContent?: boolean },
+    opts?: EscalationOpts,
   ): Promise<void> {
     const reporterId = await getSystemUserId();
     const report = await prisma.messageReport.create({
-      data: { reporterId, messageId, reason: `[auto-moderation] ${reason}`, holdsContent: opts?.holdsContent === true },
+      data: {
+        reporterId, messageId, reason: `[auto-moderation] ${reason}`,
+        holdsContent: opts?.holdsContent === true, heldAfterPublish: opts?.heldAfterPublish === true,
+      },
     });
     this.logger.warn({ messageId, reportId: report.id, reason }, "S7: message escalated to admin review");
   }
@@ -1640,7 +1643,7 @@ export class MessageService {
       const claimed = await prisma.messageReport.updateMany({ where: { id: report.id, status: "pending" }, data: resolution });
       if (claimed.count === 0) return { success: false, message: "This hold was already resolved" };
     }
-    const released = releasing ? await this.releaseHeldMessage(report.messageId) : false;
+    const released = releasing ? await this.releaseHeldMessage(report.messageId, !report.heldAfterPublish) : false;
     const updated = releasing
       ? await prisma.messageReport.findUniqueOrThrow({ where: { id: report.id } })
       : await prisma.messageReport.update({ where: { id: report.id }, data: resolution });
@@ -1656,7 +1659,7 @@ export class MessageService {
    * for mail, mission credit). Refuses a message an admin has actioned under
    * another report — a dismissal must not undo a removal.
    */
-  private async releaseHeldMessage(messageId: string): Promise<boolean> {
+  private async releaseHeldMessage(messageId: string, deliver: boolean): Promise<boolean> {
     const message = await prisma.message.findUnique({
       where: { id: messageId },
       include: { sender: { select: { username: true } } },
@@ -1667,6 +1670,12 @@ export class MessageService {
 
     const unhidden = await prisma.message.updateMany({ where: { id: messageId, isHidden: true }, data: { isHidden: false } });
     if (unhidden.count !== 1) return false;
+    // Held only after it was delivered: the recipient has it and its hooks
+    // ran. Un-hiding is the whole release — delivering again mailed it twice.
+    if (!deliver) {
+      this.logger.info({ messageId }, "Held message released by admin review (was delivered before the hold)");
+      return true;
+    }
     const delivered = await this.deliverMessageRealtime(message.id, message.recipientId);
     if (!delivered) this.queueMessage(message.recipientId, { messageId: message.id, timestamp: new Date() });
     if (message.subject !== "") {

@@ -16,6 +16,7 @@ import { activeMuteMessage } from "../utils/mute";
 import type { ForumAccessService } from "./forumAccessService";
 import type { ForumModerationService } from "./forumModerationService";
 import type { ForumContentService } from "./forumContentService";
+import type { EscalationOpts } from "./aiService";
 /**
  * ForumService - Underground forum networks and darkweb system
  *
@@ -151,7 +152,13 @@ export class ForumService extends EventEmitter {
       // activity"; the tutorial's "Browse or post on a forum") was credited
       // only by posting and replying, so a player who browsed, as told, was
       // stuck on tutorial step 6.
-      if (this.missionIntegration) await this.missionIntegration.onForumActivity(userId, "read", forumId, postId);
+      // Only the FIRST read of a post counts: every read used to, so re-running
+      // `forum read` (it re-reads to page replies, too) completed a "10 forum
+      // activities" objective on one post. PostRead's key is (user, post).
+      const firstRead = await prisma.postRead.createMany({ data: [{ userId, postId }], skipDuplicates: true });
+      if (firstRead.count === 1 && this.missionIntegration) {
+        await this.missionIntegration.onForumActivity(userId, "read", forumId, postId);
+      }
 
       return post;
     } catch (error) {
@@ -388,8 +395,11 @@ export class ForumService extends EventEmitter {
     reportId: string,
     action: "dismiss" | "action",
   ): Promise<{ released: boolean }> {
-    const { released } = await this.moderation.resolveReport(userId, forumId, reportId, action);
+    const { released, heldAfterPublish } = await this.moderation.resolveReport(userId, forumId, reportId, action);
     if (!released) return { released: false };
+    // Held after it was published: it already paid out and was announced, so
+    // un-hiding (done) is the whole release. Publishing again paid twice.
+    if (heldAfterPublish) return { released: true };
     if ("postId" in released) {
       const post = await prisma.post.findUnique({ where: { id: released.postId } });
       if (post) await this.publishPost(post, post.authorHandle);
@@ -903,7 +913,7 @@ export class ForumService extends EventEmitter {
   public async fileModerationEscalation(
     target: { forumId: string; postId?: string; replyId?: string },
     reason: string,
-    opts?: { holdsContent?: boolean },
+    opts?: EscalationOpts,
   ): Promise<void> {
     const reporterId = await getSystemUserId();
     const report = await prisma.postReport.create({
@@ -914,6 +924,7 @@ export class ForumService extends EventEmitter {
         ...(target.replyId ? { replyId: target.replyId } : {}),
         reason: `[auto-moderation] ${reason}`,
         holdsContent: opts?.holdsContent === true,
+        heldAfterPublish: opts?.heldAfterPublish === true,
       },
     });
     this.logger.warn({ ...target, reportId: report.id, reason }, "S7: forum content escalated to admin review");

@@ -15,6 +15,15 @@ import { missionIntegration, users } from "./deps";
 import logger from "../../logger";
 
 /**
+ * An upgrade level argument: digits only, else NaN. parseInt read "two" as
+ * NaN — which no `<`/`>` range check rejects, so the price lookup came back
+ * undefined and the purchase threw — and read "2x" as 2.
+ */
+function levelArg(arg: string | undefined): number {
+  return /^\d+$/.test(arg ?? "") ? Number(arg) : NaN;
+}
+
+/**
  * DefenseCommandsModule — Player home server defense management.
  *
  * Commands:
@@ -431,8 +440,8 @@ export class DefenseCommandsModule implements CommandModule {
     const HONEYPOT_PRICE = 5000;
 
     if (defense === "firewall") {
-      const level = parseInt(levelStr || "0");
-      if (level < 1 || level > 3) {
+      const level = levelArg(levelStr);
+      if (!Number.isInteger(level) || level < 1 || level > 3) {
         return errorResult("Usage: upgrade firewall <1|2|3>");
       }
       if (progress.homeFirewall >= level) {
@@ -449,8 +458,8 @@ export class DefenseCommandsModule implements CommandModule {
     }
 
     if (defense === "vault") {
-      const level = parseInt(levelStr || "0");
-      if (level < 1 || level > 3) {
+      const level = levelArg(levelStr);
+      if (!Number.isInteger(level) || level < 1 || level > 3) {
         return errorResult("Usage: upgrade vault <1|2|3>");
       }
       if (progress.homeVault >= level) {
@@ -477,8 +486,8 @@ export class DefenseCommandsModule implements CommandModule {
     }
 
     if (defense === "ids") {
-      const level = parseInt(levelStr || "0");
-      if (level < 1 || level > 3) {
+      const level = levelArg(levelStr);
+      if (!Number.isInteger(level) || level < 1 || level > 3) {
         return errorResult("Usage: upgrade ids <1|2|3>");
       }
       if (progress.homeIds >= level) {
@@ -509,8 +518,8 @@ export class DefenseCommandsModule implements CommandModule {
     }
 
     if (defense === "wallet") {
-      const level = parseInt(levelStr || "0");
-      if (level < 2 || level > WALLET_MAX_LEVEL) {
+      const level = levelArg(levelStr);
+      if (!Number.isInteger(level) || level < 2 || level > WALLET_MAX_LEVEL) {
         return errorResult(`Usage: upgrade wallet <2|3|4> — level 1 is the stock app you already have.`);
       }
       if (progress.homeWallet >= level) {

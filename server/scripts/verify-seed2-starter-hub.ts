@@ -112,11 +112,18 @@ async function main() {
     const kinds: string[] = [];
     const realMI = forums.missionIntegration;
     forums.missionIntegration = { onForumActivity: async (_u: string, kind: string) => { kinds.push(kind); } };
+    let readRows = -1;
     try {
       const anyPost = await prisma.post.findFirstOrThrow({ where: { forumId: fixture.id } });
       await forums.readPost(u.id, fixture.id, anyPost.id);
+      // Phase 8 review: every read counted, so re-reading one post (`forum read`
+      // re-reads it to page replies, too) farmed "N forum activities".
+      await forums.readPost(u.id, fixture.id, anyPost.id);
+      await forums.readPost(u.id, fixture.id, anyPost.id);
+      readRows = await prisma.postRead.count({ where: { userId: u.id, postId: anyPost.id } });
     } finally { forums.missionIntegration = realMI; }
-    check("reading a post reports forum activity of kind \"read\"", kinds.length === 1 && kinds[0] === "read", kinds.join(","));
+    check("reading a post reports forum activity of kind \"read\"", kinds[0] === "read", kinds.join(","));
+    check("…ONCE per post: reading it twice more reports nothing", kinds.length === 1 && readRows === 1, `${kinds.length} report(s), ${readRows} read row(s)`);
     const credited: string[] = [];
     const realMS = integration.missionService;
     integration.missionService = {

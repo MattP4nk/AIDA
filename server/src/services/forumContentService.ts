@@ -45,6 +45,28 @@ const LEADER_STICKIES: Record<string, { title: string; content: string }> = {
   },
 };
 
+/**
+ * Reserve one of a player's hourly NPC answers BEFORE the slow AI call, so a
+ * burst of posts or DMs cannot all pass the cap while the first is still
+ * waiting on the model. (Checking first and writing `[...recent, now]` after
+ * the call let 15 quick replies through a cap of 6, and each write dropped
+ * the others' timestamps.) Returns the release for a path that ends up
+ * sending nothing, or null when the cap is reached. A path that throws keeps
+ * its unit: the cap errs toward fewer answers, never more.
+ */
+function reserveHourly(log: Map<string, number[]>, playerId: string, cap: number): (() => void) | null {
+  const now = Date.now();
+  const recent = (log.get(playerId) ?? []).filter((t) => now - t < 3_600_000);
+  log.set(playerId, recent);
+  if (recent.length >= cap) return null;
+  recent.push(now);
+  return () => {
+    const live = log.get(playerId);
+    const i = live ? live.indexOf(now) : -1;
+    if (i >= 0) live!.splice(i, 1);
+  };
+}
+
 @injectable()
 export class ForumContentService {
   private io: GameIO;
@@ -478,9 +500,8 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
     const npc = isReply ? await this.threadNpc(post, input.playerId) : await this.forumRegular(post.forumId, input.playerId);
     if (!npc) return { skipped: isReply ? "no NPC in this thread" : "no NPC regular on this forum" };
 
-    const now = Date.now();
-    const recent = (this.answeredAt.get(input.playerId) ?? []).filter((t) => now - t < 3_600_000);
-    if (recent.length >= NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR) return { skipped: "player answered enough this hour" };
+    const release = reserveHourly(this.answeredAt, input.playerId, NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR);
+    if (!release) return { skipped: "player answered enough this hour" };
 
     const playerHandle = (await prisma.forumMember.findUnique({
       where: { userId_forumId: { userId: input.playerId, forumId: post.forumId } }, select: { handle: true },
@@ -493,9 +514,10 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
     const parsed = await this.npcVoice(npc, post, playerHandle, input.content, isReply, fallback);
     const fromPool = parsed === fallback;
     const declined = parsed.reply.trim().toUpperCase() === "PASS";
-    if (declined && isReply) return { skipped: "NPC passed" };
+    if (declined && isReply) { release(); return { skipped: "NPC passed" }; }
     let text = declined ? poolLine : parsed.reply.trim();
     if ((fromPool || declined) && isReply && (await this.poolLineAlreadyHere(npc.userId, post.id, input.playerId, pool.map((l) => l.replace(/\{player\}/g, playerHandle))))) {
+      release();
       return { skipped: "pool already answered this player here" };
     }
     text = text.slice(0, 1000);
@@ -521,7 +543,6 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
       where: { userId_forumId: { userId: npc.userId, forumId: post.forumId } },
       data: { postCount: { increment: 1 } },
     });
-    this.answeredAt.set(input.playerId, [...recent, now]);
     this.io?.to(`forum:${post.forumId}`).emit("forum:new-reply", { postId: post.id, replyId: reply.id, author: npc.handle, isNPC: true });
     this.logger.info({ npc: npc.handle, postId: post.id, player: player.username, source: fromPool || declined ? "pool" : "ai" }, "NPC answered a player");
     return { replyId: reply.id, by: npc.handle, source: fromPool || declined ? "pool" : "ai" };
@@ -553,9 +574,8 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
     const key = leader?.faction?.shortName;
     if (!leader || !key || !LEADER_RECRUIT_ANSWERS[key]) return null;
 
-    const now = Date.now();
-    const recent = (this.answeredAt.get(input.playerId) ?? []).filter((t) => now - t < 3_600_000);
-    if (recent.length >= NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR) return { skipped: "player answered enough this hour" };
+    const release = reserveHourly(this.answeredAt, input.playerId, NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR);
+    if (!release) return { skipped: "player answered enough this hour" };
     const playerHandle = (await prisma.forumMember.findUnique({
       where: { userId_forumId: { userId: input.playerId, forumId: post.forumId } }, select: { handle: true },
     }))?.handle ?? username;
@@ -585,13 +605,13 @@ Return ONLY valid JSON: {"reply": "your answer", "memoryEntry": null}`,
     const fromPool = parsed === fallback || parsed.reply.trim().toUpperCase() === "PASS";
     const leaderUserId = await resolveAiPersonaUserId(leader.id, leader.name);
     if (fromPool && isReply && (await this.poolLineAlreadyHere(leaderUserId, post.id, input.playerId, lines.map((l) => l.replace(/\{player\}/g, playerHandle))))) {
+      release();
       return { skipped: "pool already answered this player here" };
     }
     let text = (fromPool ? fallback.reply : parsed.reply.trim()).slice(0, 1000);
     // Every leader's answer ends with the way in.
     if (!text.includes(`faction join ${key}`)) text = `${text}\n\nfaction join ${key}`;
     const reply = await this.createAIReply(leader.id, post.forumId, post.id, text);
-    this.answeredAt.set(input.playerId, [...recent, now]);
     this.logger.info({ leader: leader.name, postId: post.id, player: username, source: fromPool ? "pool" : "ai" }, "Faction leader answered a recruit");
     return { replyId: reply.id, by: leader.name, source: fromPool ? "pool" : "ai" };
   }
@@ -648,9 +668,8 @@ ${open.map((f) => `- ${f.name}: forum access ${forumHandle(f)}`).join("\n")}
     });
     if (!voice) return { skipped: "recipient has no forum voice" };
 
-    const now = Date.now();
-    const recent = (this.dmAnsweredAt.get(input.senderId) ?? []).filter((t) => now - t < 3_600_000);
-    if (recent.length >= NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR) return { skipped: "player answered enough this hour" };
+    const release = reserveHourly(this.dmAnsweredAt, input.senderId, NPC_DM_ANSWERS_PER_PLAYER_PER_HOUR);
+    if (!release) return { skipped: "player answered enough this hour" };
 
     const poolLines = NPC_DM_POOL.map((l) => l.replace(/\{player\}/g, sender.username));
     const fallback: ValidatedForumReply = { reply: poolLines[Math.floor(Math.random() * poolLines.length)]!, memoryEntry: null };
@@ -704,13 +723,13 @@ Return ONLY valid JSON: {"reply": "your message", "memoryEntry": null}`,
     // The NPC's own last word to this player: a pool line already? Then wait.
     const lastFromNpc = history.find((m) => m.senderId === npcUser.id);
     if (fromPool && lastFromNpc && poolLines.includes(lastFromNpc.content)) {
+      release();
       return { skipped: "pool already answered this player" };
     }
     const text = (fromPool ? fallback.reply : parsed.reply.trim()).slice(0, 600);
     const { getService } = await import("../di/container");
     const messageId = await getService<{ sendNpcMessage(a: string, b: string, c: string, d: string): Promise<string> }>(MESSAGE_SERVICE)
       .sendNpcMessage(npcUser.id, input.senderId, input.subject ? `Re: ${input.subject}`.slice(0, 200) : "", text);
-    this.dmAnsweredAt.set(input.senderId, [...recent, now]);
     this.logger.info({ npc: voice.handle, player: sender.username, source: fromPool ? "pool" : "ai" }, "Forum NPC answered a DM");
     return { replyId: messageId, by: voice.handle, source: fromPool ? "pool" : "ai" };
   }

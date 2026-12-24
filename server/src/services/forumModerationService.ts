@@ -294,7 +294,7 @@ export class ForumModerationService {
     forumId: string,
     reportId: string,
     action: "dismiss" | "action",
-  ): Promise<{ report: PostReport; released: { postId: string } | { replyId: string } | null }> {
+  ): Promise<{ report: PostReport; released: { postId: string } | { replyId: string } | null; heldAfterPublish: boolean }> {
     try {
       // Admin check
       await this.checkAdmin(userId, forumId);
@@ -362,7 +362,7 @@ export class ForumModerationService {
         "Report resolved",
       );
 
-      return { report: updatedReport, released };
+      return { report: updatedReport, released, heldAfterPublish: report.heldAfterPublish };
     } catch (error) {
       this.logger.error({ err: error }, "Error resolving report");
       throw error;

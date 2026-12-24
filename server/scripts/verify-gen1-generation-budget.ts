@@ -78,6 +78,9 @@ async function main() {
   const { safeAI } = await import("../src/utils/safeExecute");
   const arrived: Array<{ label: string; kind: string }> = [];
   let hold = false;
+  /** How the fake model fails: refused connection, an HTTP error, or an OK with no content. */
+  type FailMode = "refused" | "5xx" | "junk";
+  let failMode = null as FailMode | null;
   const held: Array<() => void> = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async (url: string, init?: { body?: string }) => {
@@ -85,6 +88,9 @@ async function main() {
     const body = JSON.parse(init.body);
     const user: string = body.messages.find((m: any) => m.role === "user")?.content ?? "";
     arrived.push({ label: user.split(" ")[0]!, kind: currentAiKind() });
+    if (failMode === "refused") throw new TypeError("fetch failed (harness: connection refused)");
+    if (failMode === "5xx") return { ok: false, statusText: "Bad Gateway", json: async () => ({}) };
+    if (failMode === "junk") return { ok: true, statusText: "OK", json: async () => ({ message: { role: "assistant", content: "" }, done: true }) };
     if (hold) await new Promise<void>((r) => held.push(r));
     return { ok: true, statusText: "OK", json: async () => ({ message: { role: "assistant", content: '{"ok":true}' }, done: true }) };
   }) as any;
@@ -182,6 +188,40 @@ async function main() {
       ai.budget = new GenerationBudget(caps({}));
       await ai.processRetryLane("generation");
       check("then runs once the kind has budget again", done.join() === "dungeon,forum" && ai.retryQueue.length === 0, done.join());
+    }
+
+    console.log("\nB-8 — a request the model never answered is not spent (Phase 8 review)");
+    {
+      // It was: take() before the call, no refund on failure, so an outage
+      // spent the hour's budget with nothing generated. Each case retries
+      // (fast errors back off 1s + 2s), so this block takes ~10s.
+      while (held.length) held.shift()!();
+      hold = false;
+      ai.budget = new GenerationBudget(caps({ forum: 3 }));
+      const used = () => ai.budget.snapshot().forum.used;
+      const cases: Array<[FailMode, number]> = [["refused", 0], ["5xx", 0], ["junk", 1]];
+      for (const [mode, kept] of cases) {
+        const before = used();
+        failMode = mode;
+        let r: any;
+        try { r = await withAiKind("forum", () => gen(`fail${mode}`)); } finally { failMode = null; }
+        check(mode === "junk"
+            ? "the model ANSWERED (HTTP OK, unusable content): the unit stays spent — it did the work"
+            : `${mode}: success:false, and the unit is given back`,
+          r?.success === false && used() - before === kept && reached(`fail${mode}`) >= 1,
+          `${mode}: used ${before} -> ${used()}, ${reached(`fail${mode}`)} attempt(s)`);
+      }
+      // The refund removes THIS request's unit, not the newest: with another
+      // spent after it, the survivor is the other one.
+      ai.budget = new GenerationBudget(caps({ forum: 5 }));
+      const t0 = 1_000_000, t1 = 1_000_500;
+      ai.budget.take("forum", t0);
+      ai.budget.take("forum", t1);
+      ai.budget.refund("forum", t0);
+      const left = ai.budget.spent.get("forum");
+      check("refund drops the unit taken at that time, not the newest", JSON.stringify(left) === JSON.stringify([t1]), JSON.stringify(left));
+      ai.budget.refund("forum", 42);
+      check("…and a refund for a unit not held changes nothing", ai.budget.spent.get("forum").length === 1);
     }
 
     console.log("\nB-6 — unclassified");

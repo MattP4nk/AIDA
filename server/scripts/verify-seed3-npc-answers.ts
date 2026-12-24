@@ -62,9 +62,11 @@ async function main() {
   let mode: "answer" | "pass" | "down" = "answer";
   let calls = 0;
   let lastSystem = "";
+  let delayMs = 0; // a slow model, for the concurrency check
   ai.generateOrThrow = async (_p: string, system: string) => {
     calls++;
     lastSystem = system;
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     if (mode === "down") throw new Error("stub: AI down");
     return { response: JSON.stringify(mode === "pass"
       ? { reply: "PASS", memoryEntry: null }
@@ -181,6 +183,19 @@ async function main() {
     const answered = capped.filter((r) => r.replyId).length;
     check(`a player gets at most ${NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR} answers an hour`,
       answered === NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR && capped.at(-1)?.skipped === "player answered enough this hour", `${answered} answered`);
+    // Phase 8 review: the cap was checked, then the slow AI call awaited, then
+    // `[...recent, now]` written — so a burst all passed the check, and each
+    // write dropped the others' stamps. A burst now gets exactly the cap.
+    const c = await mkPlayer("c");
+    const burstThreads = [];
+    for (let i = 0; i < NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR + 6; i++) burstThreads.push(await mkThread(c.id, `${tag} burst${i}`));
+    delayMs = 150;
+    let burst: any[] = [];
+    try { burst = await Promise.all(burstThreads.map((t) => answer(t.id, c.id))); } finally { delayMs = 0; }
+    const burstAnswered = burst.filter((r) => r.replyId).length;
+    const stamps = content.answeredAt.get(c.id)?.length ?? 0;
+    check(`a burst of ${burstThreads.length} posts at once still gets at most ${NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR} answers, and every one is counted`,
+      burstAnswered === NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR && stamps === NPC_FORUM_ANSWERS_PER_PLAYER_PER_HOUR, `${burstAnswered} answered, ${stamps} counted`);
 
     // ── N5 ──
     console.log("\nN5 — wiring");
