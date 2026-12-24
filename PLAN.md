@@ -5856,7 +5856,10 @@ machinery that exists rather than building new systems.
 
 ### The reframe: your injection blocklist is blocking your own best feature
 
-`validators.ts:244` `validateCommand` rejects `|`, `;[\s]*rm`, `$(`, and backticks as "command
+> **Resolved 2026-12-22:** the blocklist below is DELETED (end-of-Phase-7 review; the note
+> sits in `validateCommand`, `utils/validators.ts`). The paragraph is kept as the reasoning.
+
+`validators.ts:244` `validateCommand` rejected `|`, `;[\s]*rm`, `$(`, and backticks as "command
 injection." **There is no shell anywhere in this codebase** — verified: zero `child_process`,
 `exec`, `execSync`, or `spawn` in all of `server/src`. Commands are dispatched through a registry
 to TypeScript methods operating on a virtual filesystem in Postgres.
@@ -5868,13 +5871,17 @@ a shell, because nothing is ever handed to a shell.
 
 ### Tier 1 — the "this feels fake" tells
 
-- [ ] **Path and argument tab completion.** Today `Tab` completes only command *names*, from a
-      hardcoded `KNOWN_COMMANDS` array in `Terminal.svelte` (client-side). It never completes a
+- [x] **Path and argument tab completion — DONE 2026-12-24** (SHELL_DESIGN §11 step 3; entry
+      "Phase 9 step 3" below). Before this, `Tab` completed only command *names*, from a
+      hardcoded `KNOWN_COMMANDS` array in `Terminal.svelte` (client-side). It never completed a
       path. `cd doc<Tab>` is the single most ingrained shell reflex there is, and it does nothing.
       Needs a server-side completion endpoint (socket event) returning candidates for the current
       cwd, plus **context-aware** completion: `connect <Tab>` → known IPs, `cat <Tab>` → files in
       cwd, `buy <Tab>` → shop item IDs, `kill <Tab>` → live PIDs. Highest-impact item in this phase.
-- [ ] **A real tokenizer: quoting and escaping.** `commandProcessor.ts:311` is
+- [x] **A real tokenizer: quoting and escaping — DONE 2026-08-30** (G8, decision 7:
+      `shared/shell/` lexer + parser + argv; `tryShellParse` in `commandProcessor.ts` falls back
+      to the old split only for non-simple lines and parse errors, e.g. a lone apostrophe in chat
+      text). What follows is the original problem statement: `commandProcessor.ts:311` was
       `trimmed.split(/\s+/)`. Any filename containing a space is permanently unreachable —
       `cat "system logs.txt"` cannot be expressed. Replace with a proper lexer handling `'…'`,
       `"…"`, `\` escapes, and `--` end-of-options. **This is a prerequisite for everything else in
@@ -5976,6 +5983,84 @@ recognizing as part of this theme:
 Tokenizer → completion → text utilities → pipes/redirection → streaming → job control →
 readline/keys → man/paging → env/rc/scripting. The tokenizer genuinely gates the rest; almost
 everything else composes once it exists.
+
+Done so far: tokenizer (2026-08-30), completion (2026-12-24). **Next: text utilities.**
+
+### Phase 9 step 3 — argument tab completion (2026-12-24)
+
+`cd doc<Tab>` now completes. Command NAMES still complete on the client (it holds the list);
+everything after the command word asks the server over a new socket event, `shell:complete`
+(`{line, cursor}` → ack `CompletionReply {from, to, openQuote, candidates, truncated?}`). Not
+`command:complete`: SHELL_DESIGN reserves that name for streaming.
+
+- **`shared/shell/cursor.ts`** — `cursorContext(line, cursor)`: the word under the cursor (span,
+  text with quotes/escapes removed, any quote left open), the command of the simple command the
+  cursor is in (after the last `|`, `&&`, `||`, `;`, `&`), which positional it is (flags, `--` and
+  redirection targets skipped), and whether it is a `>`/`>>`/`<` target. Built on the lexer, so
+  quoting means what it means when the line runs. `quoteWord` writes a value back (escaped, or
+  inside the open quote).
+- **`shared/shell/complete.ts`** — the client's half, shared so a harness can run it:
+  `tabTarget` (server / local / none — **a flag gets nothing**; first draft handed it to the
+  command-name list, which rewrote `ls -l` into a command), `applyCompletion` (one file: written
+  out, quote closed, space; one directory: left open for the next Tab; several: extended to the
+  common prefix and listed in the hint; none: `(no matches)`).
+- **`services/shellCompletion.ts`** — `ARG_KINDS` per command (path / dir / ip / pid / shop_item /
+  owned_item, by position where it matters — `renice`'s PID is the 2nd), `completeLine`, cap 200.
+  **Rule: only what the obvious command would show.** Paths go through the same
+  `listDirectory` call `ls` makes (permissions, hidden only when the word starts with a dot,
+  revealed files); hosts through the new `NetworkTopologyService.knownServerIps` (both ends of
+  discovered links, servers once connected to, home — never one hop further); PIDs from
+  `getGameProcesses`; `buy` from the shop list, `sell`/`use`/`equip`/`unequip` from the inventory.
+- **`sockets/handlers.ts`** — `shell:complete`, own limiter (30 / 10s), line ≤ 1000, integer
+  cursor inside the line; any refusal or error acks an empty reply (logged on error).
+- **Client** — `socketService.complete` (null after 3s or when disconnected); Terminal's Tab
+  routes by `tabTarget`, drops an answer if the line changed while it was in flight, places the
+  caret after the insertion.
+
+Harness `verify-phase9-tab-completion.ts`, 35 checks: 17 cursor cases, quoting round-trips,
+`completeLine` on fakes (each kind, dirs-only, hidden, dir part kept, cap), every `ARG_KINDS`
+command is registered, `knownServerIps` on a private topology (the undiscovered hop absent), end
+to end on the dev server (`cd <Tab>` == what `ls` lists; refused payloads, with `"cd "` so an
+empty answer cannot be a vacuous match), and the client functions run. **14 controls, all RED.**
+Browser-checked on the 8080 client (`cd d` → `cd data/`, `ls ` lists 7 dirs, `connect h` →
+`connect home `, `ls -l` untouched, `cat > d` → `cat > data/`).
+
+What the browser caught that the first harness did not: a structural check on Terminal.svelte
+stayed GREEN with the server path disabled by `&& false`. The routing and line edit moved into
+`shared/shell/complete.ts` so they run, and the Terminal check now matches the exact branch.
+Also found: the control runner only waited for a `tsx watch` restart after `src/` edits; a
+`shared/` edit restarts it too, so two controls crashed on ECONNREFUSED rather than reporting.
+
+**Review (same day, /code-review high): 6 findings, all fixed.**
+1. A refusal (rate limit, bad payload, error) acked `{from:0,to:0}`, and the client put the caret
+   there — column 0, so the next keystroke landed before the command. Refusals now ack at the
+   (clamped) cursor with `refused: true`; `applyCompletion` returns `caret: null` for no
+   candidates and refusals, and the Terminal leaves the caret alone on null. A refusal shows no
+   hint (it is not "(no matches)").
+2. `renice -10 <Tab>` — the help's own example — read `-10` as a flag, so the PID slot was arg 0.
+   `isFlag` now matches `parseArgs`: `-<digits>` is a value.
+3. A command-name cycle broke on its second Tab when the line had arguments: the old local
+   branch left the caret at the end, the next Tab routed to the server. A running cycle now keeps
+   cycling (any other key ends it), and the caret goes after the name.
+4. (Pre-existing) command names after `|` / `;` / `&&` completed the line's FIRST word.
+   `commandWordSpan` (shared/shell/complete.ts) takes the word under the cursor;
+   `fillCommandWord` replaces exactly it.
+5. A trailing backslash (`cat my\<Tab>`) became an escaped quote via the open-quote retry.
+   `cursorContext` returns null when the lexer reports the backslash itself.
+6. An answer arriving after the caret moved still applied at the old span; now dropped.
+7. **Found by the browser while checking 3:** after Ctrl+U every later Tab went on cycling the old
+   list. Ctrl+U, Ctrl+C, Enter and history all `return` before the "any other key" reset (true
+   before too: the old code reused `tabOriginalInput` while matches remained). The cycle now
+   continues only while the line is exactly the one it last wrote (`tabCycleLine`).
+8. The same early returns left the old hint on screen after Ctrl+U / history. The reset is now
+   `resetTabState()`, called FIRST in `handleKeyDown` for any key but Tab/Shift.
+Harness 43 checks; 28 controls RED across all rounds. The first round's structural Terminal check
+stayed GREEN with `tabMatches = []` slipped in front of the cycle test — tightened to require the
+test directly after the suggested-command block and a single write to `tabMatches`.
+
+Paths complete on whichever server the session is on (`currentServerId`, else home), so they
+follow `connect`. Not done: flags, and globs (step 7). Commands not in `ARG_KINDS` complete
+nothing on purpose — better silence than a wrong guess.
 
 ---
 

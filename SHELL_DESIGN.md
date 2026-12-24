@@ -406,8 +406,8 @@ to `table()`, so the width is available today.
    unfamiliar filesystems is the core loop; seeing structure without a dozen round-trips is a
    large quality-of-life win. Cap depth and node count.
 8. **`find` / `grep -r`** — the hacker verbs, and the payoff for the pipe work.
-9. **Path tab completion** (§11 step 3) — the largest single fix, listed last only because it
-   depends on the tokenizer.
+9. **Path tab completion** (§11 step 3) — ✅ DONE 2026-12-24. The largest single fix, listed
+   last only because it depended on the tokenizer.
 
 ### Game-specific affordances worth considering
 
@@ -439,7 +439,7 @@ touching the entry point of every command.
 |---|---|---|
 | 1 | ✅ **DONE 2026-08-30** — lexer + parser + argv parsing in `shared/shell/` | quoting/escaping fixed G8 at the root; `ls -l`/`-a`, `rm -r`, `cp -r` work; `cat "a b.txt"` works |
 | 2 | ✅ **DONE (compatibility form)** — `tryShellParse()` in `commandProcessor`, single-command path only | Rather than a `SHELL_V2` flag, the rollout is **fallback-based**: non-simple ASTs and parse errors degrade to the legacy split, so no input can regress. Becomes a real executor at step 5. |
-| 3 | Tab completion using the shared lexer for cursor context | highest UX win; needs only step 1 |
+| 3 | ✅ **DONE 2026-12-24** — tab completion using the shared lexer for cursor context | `shared/shell/cursor.ts` + `complete.ts`; server `services/shellCompletion.ts` over `shell:complete`. Argument kinds: path, dir, ip, pid, shop/owned item. PLAN "Phase 9 step 3". |
 | 4 | Text utilities (`grep`, `wc`, `head`, `tail`, `sort`, `uniq`, `find`) | stream-aware from birth |
 | 5 | Pipes + redirection | now worth having, because step 4 exists |
 | 6 | Exit codes, `$?`, `&&` / `\|\|` | |

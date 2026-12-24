@@ -31,3 +31,15 @@ export {
 } from "./parser";
 
 export { parseArgs, hasFlag, type ParsedArgs, type ArgSpec } from "./args";
+
+export { cursorContext, quoteWord, type CursorContext, type CursorWord, type OpenQuote } from "./cursor";
+
+export {
+  tabTarget,
+  applyCompletion,
+  commonPrefix,
+  commandWordSpan,
+  fillCommandWord,
+  type AppliedCompletion,
+  type CommandWordSpan,
+} from "./complete";

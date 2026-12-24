@@ -569,6 +569,36 @@ export class NetworkTopologyService {
     }
   }
 
+  /**
+   * Phase 9 (tab completion): the IPs this player KNOWS — both ends of every
+   * link they have discovered (scan, probe, traceroute, …), every server they
+   * have been connected to or admitted to (ServerConnection, active or not),
+   * and their home. Nothing they have not seen: completing `connect <Tab>`
+   * must not be a free scan.
+   */
+  async knownServerIps(userId: string): Promise<string[]> {
+    const [links, connections, user] = await Promise.all([
+      this.prisma.discoveredLink.findMany({
+        where: { userId },
+        select: { link: { select: { source: { select: { ipAddress: true } }, target: { select: { ipAddress: true } } } } },
+      }),
+      this.prisma.serverConnection.findMany({
+        where: { userId },
+        select: { server: { select: { ipAddress: true } } },
+        distinct: ["serverId"],
+      }),
+      this.prisma.user.findUnique({ where: { id: userId }, select: { homeServerId: true } }),
+    ]);
+    const ips = new Set<string>();
+    for (const d of links) { ips.add(d.link.source.ipAddress); ips.add(d.link.target.ipAddress); }
+    for (const c of connections) ips.add(c.server.ipAddress);
+    if (user?.homeServerId) {
+      const home = await this.prisma.gameServer.findUnique({ where: { id: user.homeServerId }, select: { ipAddress: true } });
+      if (home) ips.add(home.ipAddress);
+    }
+    return [...ips];
+  }
+
   // ═══════════════════════════════════════════════════════════════════════
   // Player Topology View
   // ═══════════════════════════════════════════════════════════════════════

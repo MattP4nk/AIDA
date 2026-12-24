@@ -24,6 +24,30 @@ import type { StateDelta } from "./socket";
 import type { NotificationCategory, NotificationPriority } from "./notification";
 import type { MissionObjective } from "./mission";
 
+/** One tab-completion candidate: the completed word, unquoted. */
+export interface CompletionCandidate {
+  value: string;
+  /** A directory: the word is not ended, so Tab can go deeper. */
+  dir?: boolean;
+}
+
+/** The answer to `shell:complete`: what replaces the span [from, to) of the line. */
+export interface CompletionReply {
+  from: number;
+  to: number;
+  /** The quote the word left open (`"` or `'`); the client keeps it. */
+  openQuote: '"' | "'" | null;
+  candidates: CompletionCandidate[];
+  /** More matched than were sent (MAX_CANDIDATES). */
+  truncated?: boolean;
+  /**
+   * The server did not complete (rate limit, malformed request, an error).
+   * from/to still sit at the cursor, so a client that ignores this field
+   * leaves the line and the caret where they were.
+   */
+  refused?: true;
+}
+
 /** A Date on the server, an ISO string by the time the client sees it. */
 export type Stamp = Date | string;
 
@@ -312,6 +336,16 @@ export interface ClientToServerEvents {
   "command:execute": (
     data: { command: string; args?: string[]; serverId?: string; terminalId?: string; terminalCols?: number },
     ack: (reply: CommandReply) => void,
+  ) => void;
+
+  /**
+   * Phase 9: complete the ARGUMENT under the cursor (paths, known hosts, PIDs,
+   * items) — server/src/services/shellCompletion.ts. Command names complete on
+   * the client. Answered through the ack only; rate limited.
+   */
+  "shell:complete": (
+    data: { line: string; cursor: number },
+    ack: (reply: CompletionReply) => void,
   ) => void;
 
   /**

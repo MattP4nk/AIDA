@@ -39,8 +39,8 @@ makes ~100 `/api` requests (measured 2026-10-09: 102, 62 of them registrations),
 limit of 100 **not even one run fits** — the last harnesses fail with 429. For suite runs
 start the dev server with the limit raised in its environment (dotenv does not override
 it): `RATE_LIMIT_MAX_REQUESTS=1000 npm run dev`. `npm run verify` names 429s and
-ECONNREFUSED from the logs. Editing `src/` mid-run also restarts `tsx watch` under them;
-that has produced a phantom failure before.
+ECONNREFUSED from the logs. Editing `src/` — or `shared/`, which the server imports — mid-run also
+restarts `tsx watch` under them; that has produced phantom failures before.
 
 **Harness accounts are deleted.** Register fixture players through the API and import
 `scripts/lib/fixture-users.ts` (it records every registration; an in-process

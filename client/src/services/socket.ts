@@ -1,5 +1,5 @@
 import { io, type Socket } from "socket.io-client";
-import type { AuthAck, ClientToServerEvents, ServerToClientEvents } from "../../../shared/types/socketEvents";
+import type { AuthAck, ClientToServerEvents, CompletionReply, ServerToClientEvents } from "../../../shared/types/socketEvents";
 import type { MissionInfo } from "../../../shared/types/mission";
 import {
   toNotificationCategory,
@@ -1334,6 +1334,23 @@ class SocketService {
           resolve(reply);
         },
       );
+    });
+  }
+
+  /**
+   * Phase 9: ask the server to complete the ARGUMENT under the cursor.
+   * Null when there is no answer (not connected, or none within 3s) — Tab
+   * then just does nothing, which is what a shell does with no candidates.
+   */
+  public complete(line: string, cursor: number): Promise<CompletionReply | null> {
+    const socket = this.socket;
+    if (!socket?.connected) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 3000);
+      socket.emit("shell:complete", { line, cursor }, (reply: CompletionReply) => {
+        clearTimeout(timer);
+        resolve(reply);
+      });
     });
   }
 

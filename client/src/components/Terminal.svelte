@@ -20,6 +20,7 @@
     import CommandPalette from "./CommandPalette.svelte";
     // Socket service for real-time notifications
     import { liveMessages, socketService, activeProcesses, fragmentAccess, pushedSuggestion } from "../services/socket";
+    import { applyCompletion, commandWordSpan, fillCommandWord, tabTarget, type CommandWordSpan } from "../../../shared/shell";
     import {
         resolveDialogCommand,
         chatFocusFromCommand,
@@ -196,7 +197,8 @@
     ];
     let tabMatches: string[] = [];
     let tabIndex: number = -1;
-    let lastTabPrefix: string = "";
+    let tabSpan: CommandWordSpan | null = null; // the command word being cycled, in tabOriginalInput
+    let tabCycleLine: string = ""; // the line as the cycle last wrote it
     let tabHint: string = ""; // Temporary hint showing matches, cleared on non-Tab key
     let tabOriginalInput: string = ""; // Input value before Tab was first pressed
 
@@ -1164,6 +1166,12 @@
     // ==================== KEYBOARD HANDLING ====================
 
     function handleKeyDown(event: KeyboardEvent) {
+        // Any key but Tab (and Shift, for Shift+Tab) ends a Tab cycle and
+        // clears its hint — FIRST, because Ctrl+U, Ctrl+C, Enter and history
+        // all return below before a reset at the end could run, which left
+        // the hint of a cycle on screen after the line was gone.
+        if (event.key !== "Tab" && event.key !== "Shift") resetTabState();
+
         // Skip typewriter animation on any key
         if (typewriterActive) {
             typewriterCancel = true;
@@ -1244,32 +1252,41 @@
                 }
             }
 
-            // Use original input for matching (not the already-completed value)
-            const input = tabMatches.length > 0 ? tabOriginalInput : inputValue.trimStart();
-            const spaceIdx = input.indexOf(" ");
-            const prefix = spaceIdx === -1 ? input : input.slice(0, spaceIdx);
-
-            if (!prefix) return;
-
-            // Build match list on first Tab press for this prefix
-            if (prefix !== lastTabPrefix) {
-                lastTabPrefix = prefix;
-                tabOriginalInput = input;
-                tabMatches = knownCommands.filter((c) =>
-                    c.startsWith(prefix.toLowerCase()),
-                );
+            // A cycle through command names keeps cycling only while the line
+            // is still the one it wrote. Not every key reaches the reset below
+            // (Ctrl+U, Ctrl+C, Enter, history all return first), so the line
+            // itself is the test.
+            if (tabMatches.length === 0 || inputValue !== tabCycleLine) {
+                // Phase 9: on an ARGUMENT (or a redirection target) the server
+                // completes it — paths, known hosts, PIDs, items. Command
+                // names stay local: the word under the cursor, in whichever
+                // command of a pipeline or list the cursor is in.
+                const cursor = inputElement?.selectionStart ?? inputValue.length;
+                const target = tabTarget(inputValue, cursor);
+                if (target === "server") {
+                    void completeArgument(inputValue, cursor);
+                    return;
+                }
+                if (target === "none") return;
+                const span = commandWordSpan(inputValue, cursor);
+                if (!span) return;
+                tabOriginalInput = inputValue;
+                tabSpan = span;
+                tabMatches = knownCommands.filter((c) => c.startsWith(span.prefix.toLowerCase()));
                 tabIndex = -1;
-            }
-
-            if (tabMatches.length === 0) {
-                tabHint = "";
-                return;
+                if (tabMatches.length === 0) {
+                    tabHint = "";
+                    return;
+                }
             }
 
             // Cycle through matches
             tabIndex = (tabIndex + 1) % tabMatches.length;
             const match = tabMatches[tabIndex]!;
-            inputValue = spaceIdx === -1 ? match : match + input.slice(spaceIdx);
+            const filled = fillCommandWord(tabOriginalInput, tabSpan!, match);
+            inputValue = filled.line;
+            tabCycleLine = filled.line;
+            void placeCaret(filled.caret);
 
             // Show temporary hint with all matches (highlight current)
             if (tabMatches.length > 1) {
@@ -1281,14 +1298,43 @@
             }
             return;
         }
+    }
 
-        // Any non-Tab, non-Shift key clears tab state + hint
-        if (event.key !== "Shift") {
-            lastTabPrefix = "";
-            tabOriginalInput = "";
-            tabMatches = [];
-            tabIndex = -1;
-            tabHint = "";
+    /** End a Tab cycle and clear its hint. */
+    function resetTabState() {
+        tabSpan = null;
+        tabCycleLine = "";
+        tabOriginalInput = "";
+        tabMatches = [];
+        tabIndex = -1;
+        tabHint = "";
+    }
+
+    let completing = false;
+
+    /** Put the caret at `at` once the input shows the new value. */
+    async function placeCaret(at: number) {
+        await tick();
+        inputElement?.setSelectionRange(at, at);
+    }
+
+    /**
+     * Phase 9: complete the argument under the cursor (shared/shell/complete.ts
+     * says how the line changes). The server's answer is dropped if the line
+     * changed, or the caret moved, while it was on its way.
+     */
+    async function completeArgument(line: string, cursor: number) {
+        if (completing) return;
+        completing = true;
+        try {
+            const reply = await socketService.complete(line, cursor);
+            if (!reply || inputValue !== line || (inputElement && inputElement.selectionStart !== cursor)) return;
+            const applied = applyCompletion(line, reply);
+            inputValue = applied.line;
+            tabHint = applied.hint;
+            if (applied.caret !== null) await placeCaret(applied.caret);
+        } finally {
+            completing = false;
         }
     }
 

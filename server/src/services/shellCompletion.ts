@@ -1,0 +1,134 @@
+/**
+ * Phase 9 — tab completion for command ARGUMENTS (SHELL_DESIGN.md §11 step 3).
+ *
+ * The client completes command names itself (it holds the list); everything
+ * after the command word comes here, because only the server knows the
+ * player's filesystem, the hosts they have found, their processes and their
+ * inventory. Socket event `shell:complete` (sockets/handlers.ts).
+ *
+ * The rule for every kind: complete only what the player could already see
+ * by running the obvious command — `ls` for paths (same listDirectory call,
+ * same hidden-file rule), the hosts they have discovered or been on for IPs,
+ * `ps` for PIDs, `shop` / `inventory` for items. Completion is never a free
+ * scan.
+ */
+import { cursorContext, type CursorContext } from "../../../shared/shell";
+import type { CompletionCandidate, CompletionReply } from "../../../shared/types/socketEvents";
+import { resolvePath } from "./commandModules/helpers";
+import type { FileService } from "./fileService";
+import type GameStateManager from "./gameStateManager";
+import type { NetworkTopologyService } from "./networkTopologyService";
+import type MemoryService from "./memoryService";
+import type ShopService from "./shopService";
+
+export type ArgKind = "path" | "dir" | "ip" | "pid" | "shop_item" | "owned_item";
+
+/**
+ * What each argument of a command is. A single kind covers every positional;
+ * an array is by position (a hole: nothing to complete there). Commands that
+ * are not listed complete nothing — better silence than a wrong guess.
+ */
+export const ARG_KINDS: Record<string, ArgKind | Array<ArgKind | undefined>> = {
+  // files and directories (systemCommands, fileCommands, hackCommands, fragments)
+  ls: "path", cat: "path", rm: "path", cp: "path", mv: "path", touch: "path",
+  cd: ["dir"], mkdir: ["dir"], breach: ["dir"], protect: ["dir"],
+  write: ["path"], upload: ["path"], download: ["path"], analyze: ["path"],
+  encrypt: ["path"], decrypt: ["path"],
+  crack: ["path"], "crack.protected": ["path"], "crack.storm": ["path"],
+  "collar.shield": ["path"], "fragment.crack": ["path"],
+  // hosts (networkCommands, hackCommands)
+  connect: ["ip"], probe: ["ip"], traceroute: ["ip"], hack: ["ip"], exploit: ["ip"],
+  backdoor: ["ip"], "backdoor.use": ["ip"], "backdoor.remove": ["ip"], rootkit: ["ip"],
+  "security.scan": ["ip"], tap: ["ip"], "tap.remove": ["ip"],
+  // processes (processCommands)
+  kill: ["pid"], renice: [undefined, "pid"],
+  // items (shopCommands)
+  buy: ["shop_item"], sell: ["owned_item"], use: ["owned_item"], equip: ["owned_item"], unequip: ["owned_item"],
+};
+
+/** At most this many candidates go back; the rest is `truncated`. */
+export const MAX_CANDIDATES = 200;
+
+export interface CompletionDeps {
+  gameStateManager: Pick<GameStateManager, "getSession">;
+  fileService: Pick<FileService, "listDirectory">;
+  topology: Pick<NetworkTopologyService, "knownServerIps">;
+  memory: Pick<MemoryService, "getGameProcesses">;
+  shop: Pick<ShopService, "getAllItems" | "getPlayerInventory">;
+}
+
+/** The kind of the argument the cursor is on, or null when there is nothing to complete. */
+export function argKindAt(ctx: CursorContext): ArgKind | null {
+  if (ctx.redirect) return "path";
+  if (!ctx.command || ctx.argIndex < 0) return null;
+  const spec = ARG_KINDS[ctx.command];
+  if (!spec) return null;
+  return (typeof spec === "string" ? spec : spec[ctx.argIndex]) ?? null;
+}
+
+const EMPTY = (ctx: CursorContext | null, cursor: number): CompletionReply =>
+  ({ from: ctx?.word.from ?? cursor, to: ctx?.word.to ?? cursor, openQuote: ctx?.word.openQuote ?? null, candidates: [] });
+
+export async function completeLine(deps: CompletionDeps, userId: string, line: string, cursor: number): Promise<CompletionReply> {
+  const ctx = cursorContext(line, cursor);
+  const kind = ctx ? argKindAt(ctx) : null;
+  if (!ctx || !kind) return EMPTY(ctx, cursor);
+
+  const prefix = ctx.word.text;
+  let all: CompletionCandidate[];
+  switch (kind) {
+    case "path":
+    case "dir":
+      all = await completePath(deps, userId, prefix, kind === "dir");
+      break;
+    case "ip": {
+      const ips = await deps.topology.knownServerIps(userId);
+      if (ctx.command === "connect") ips.push("home");
+      all = ips.filter((ip) => ip.startsWith(prefix)).map((value) => ({ value }));
+      break;
+    }
+    case "pid":
+      all = deps.memory.getGameProcesses(userId).map((p) => ({ value: String(p.pid) })).filter((c) => c.value.startsWith(prefix));
+      break;
+    case "shop_item":
+      all = deps.shop.getAllItems().map((i) => ({ value: i.id })).filter((c) => c.value.startsWith(prefix));
+      break;
+    case "owned_item":
+      all = (await deps.shop.getPlayerInventory(userId)).map((i) => ({ value: i.itemId })).filter((c) => c.value.startsWith(prefix));
+      break;
+  }
+
+  const unique = [...new Map(all.map((c) => [c.value, c])).values()].sort((a, b) => a.value.localeCompare(b.value));
+  return {
+    from: ctx.word.from,
+    to: ctx.word.to,
+    openQuote: ctx.word.openQuote,
+    candidates: unique.slice(0, MAX_CANDIDATES),
+    ...(unique.length > MAX_CANDIDATES ? { truncated: true } : {}),
+  };
+}
+
+/**
+ * Entries of the directory the word names, through the SAME listDirectory
+ * call `ls` makes (permission-checked; hidden entries only when the word
+ * starts with a dot, as `ls -a` and every shell do).
+ */
+async function completePath(deps: CompletionDeps, userId: string, word: string, dirsOnly: boolean): Promise<CompletionCandidate[]> {
+  const session = deps.gameStateManager.getSession(userId);
+  const serverId = session?.currentServerId || session?.homeServerId;
+  if (!session || !serverId) return [];
+  const currentDir = session.currentDirectory || "/";
+
+  const slash = word.lastIndexOf("/");
+  const dirPart = slash === -1 ? "" : word.slice(0, slash + 1);
+  const base = word.slice(slash + 1);
+  const dir = dirPart === "" ? currentDir : resolvePath(dirPart, currentDir);
+
+  const revealed = ((session as { revealedFileIds?: string[] }).revealedFileIds) ?? [];
+  const listed = await deps.fileService.listDirectory(serverId, userId, dir, base.startsWith("."), revealed);
+  if (!listed.success) return [];
+  const entries = ((listed.data as { entries?: Array<{ name: string; type: string }> } | undefined)?.entries) ?? [];
+  return entries
+    .filter((e) => e.name.startsWith(base) && (!dirsOnly || e.type === "directory"))
+    .map((e) => (e.type === "directory" ? { value: `${dirPart}${e.name}/`, dir: true } : { value: `${dirPart}${e.name}` }));
+}

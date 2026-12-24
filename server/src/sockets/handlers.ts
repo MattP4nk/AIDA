@@ -13,6 +13,10 @@ import {
   FORUM_SERVICE,
   TUTORIAL_SERVICE,
   KEY_FRAGMENT_SERVICE,
+  FILE_SERVICE,
+  NETWORK_TOPOLOGY_SERVICE,
+  MEMORY_SERVICE,
+  SHOP_SERVICE,
 } from "../di/tokens";
 
 import type GameStateManager from "../services/gameStateManager";
@@ -22,6 +26,11 @@ import type PlayerPresenceService from "../services/playerPresenceService";
 import type ForumService from "../services/forumService";
 import type { KeyFragmentService } from "../services/keyFragmentService";
 import { validateCommandInput, validateCommandArgs, sanitizeSocketInput } from "../utils/inputValidation";
+import { completeLine, type CompletionDeps } from "../services/shellCompletion";
+import type { FileService } from "../services/fileService";
+import type { NetworkTopologyService } from "../services/networkTopologyService";
+import type MemoryService from "../services/memoryService";
+import type ShopService from "../services/shopService";
 import type { CommandReply } from "../../../shared/types";
 
 /**
@@ -34,6 +43,17 @@ interface SocketServices {
   presenceService: PlayerPresenceService;
   forumService: ForumService;
   keyFragmentService: KeyFragmentService;
+}
+
+/** Resolved per call, like the services: the container is built before any socket connects. */
+function completionDeps(): CompletionDeps {
+  return {
+    gameStateManager: getService<GameStateManager>(GAME_STATE_MANAGER),
+    fileService: getService<FileService>(FILE_SERVICE),
+    topology: getService<NetworkTopologyService>(NETWORK_TOPOLOGY_SERVICE),
+    memory: getService<MemoryService>(MEMORY_SERVICE),
+    shop: getService<ShopService>(SHOP_SERVICE),
+  };
 }
 
 function resolveServices(): SocketServices {
@@ -95,6 +115,8 @@ interface UserLimiters {
   command: () => boolean;
   terminal: () => boolean;
   general: () => boolean;
+  /** Tab completion: its own budget, so a held Tab cannot starve commands or chat. */
+  complete: () => boolean;
   /**
    * Authentication gets its OWN budget, spent by nothing else.
    *
@@ -155,6 +177,7 @@ function limitersFor(userId: string): UserLimiters {
       command: createSocketRateLimiter(20, LIMITER_WINDOW_MS), // 20 commands per 10s
       terminal: createSocketRateLimiter(10, LIMITER_WINDOW_MS), // 10 terminal ops per 10s
       general: createSocketRateLimiter(30, LIMITER_WINDOW_MS), // 30 events per 10s
+      complete: createSocketRateLimiter(30, LIMITER_WINDOW_MS), // 30 Tab presses per 10s
       // 30 per 10s — sized from what the client ACTUALLY does, which is two
       // authentications per connection, not one: `socket.ts` emits
       // `authenticated` on every `connect`, and `App.svelte` then emits
@@ -385,6 +408,7 @@ export function setupSocketHandlers(io: GameIO): void {
     const commandRateLimit = () => limit("command");
     const terminalRateLimit = () => limit("terminal");
     const generalRateLimit = () => limit("general");
+    const completeRateLimit = () => limit("complete");
     const authRateLimit = () => limit("auth");
 
     // Kept as defence in depth. `io.use` already authenticated this socket, so
@@ -453,6 +477,28 @@ export function setupSocketHandlers(io: GameIO): void {
       const reply = ack as (r: CommandReply) => void;
       if (!allowed) return reply(commandRefusal("Rate limit exceeded. Slow down."));
       void handleCommandExecute(socket, services, data, reply);
+    });
+
+    // ── Tab completion (Phase 9) ─────────────────────────────────
+    // Arguments only: paths, known hosts, PIDs, items (shellCompletion.ts).
+    // Answered through the ack; a refusal or a bad payload is an empty answer.
+    socket.on("shell:complete", (data, ack) => {
+      const allowed = completeRateLimit();
+      if (typeof ack !== "function") return;
+      const userId = getUserId(socket);
+      const line = typeof data?.line === "string" ? data.line : "";
+      const cursor = Number.isInteger(data?.cursor) ? data.cursor : -1;
+      // A refusal still points at the cursor: a reply at 0 moved the
+      // player's caret to the start of the line.
+      const at = cursor < 0 ? line.length : Math.min(cursor, line.length);
+      const refused = { from: at, to: at, openQuote: null, candidates: [], refused: true as const };
+      if (!allowed || !userId || line.length > 1000 || cursor < 0 || cursor > line.length) return ack(refused);
+      completeLine(completionDeps(), userId, line, cursor)
+        .then(ack)
+        .catch((err) => {
+          logger.warn({ err, userId }, "shell:complete failed");
+          ack(refused);
+        });
     });
 
     // `message:send` and `hack:attempt` DELETED 2026-12-22. Their only client
