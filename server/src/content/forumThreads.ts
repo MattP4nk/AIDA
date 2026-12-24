@@ -169,7 +169,7 @@ export const FORUM_THREAD_POOL: Record<ForumPoolKey, PoolThread[]> = {
       authorHandle: "hexdump_hannah",
       authorPersonality: "Precise, a little smug",
       title: "Tip: people leave their .ssh/config lying around",
-      content: "Every workstation I've landed on had a hidden .ssh directory. `ls -a`. The config lists hostnames AND addresses of everything that user connects to. Free map.",
+      content: "Every workstation I've landed on had a hidden .ssh directory. `sweep` the home dir, rebuild the names, then `ls -a`. The config lists hostnames AND addresses of everything that user connects to. Free map.",
     },
     {
       id: "tech.rig_upgrade",

@@ -6130,9 +6130,8 @@ nothing), and end to end on the dev server. **30 controls RED** across the round
 on the 8080 client: find, `grep -rn`, wc, `calc 2+2` → 4, `grep NEURAL /home/p9<Tab>`, `gr<Tab>`,
 `help text`, the silent no-match.
 
-Seen in the browser, not fixed: `grep PAT missing.txt real.txt` paints the real match red too —
-exit 2 makes the whole result an error, and the protocol has no separate stderr. Streaming output
-(step 8) is where stdout/stderr get their own channels.
+Seen in the browser: `grep PAT missing.txt real.txt` painted the real match red too — FIXED by
+the code review below (`stderrLines`).
 
 **DECIDED (maintainer, same day): "if head and cat do the same work they should get the same
 result."** `cat`'s four rewards (vault conquest, `.aida` discovery, the server's key fragment, the
@@ -6144,6 +6143,70 @@ appends them after the output, censored, exactly where `cat` puts them: `head -n
 byte-for-byte what `cat f` prints. The per-server fragment check runs once per command (`grep -r`
 over 200 files is one check). `find` reads no content and earns nothing. In a pipeline (step 5)
 the notices belong on the terminal, not in the pipe.
+
+### Phase 9 step 4 — code review (2026-12-24)
+
+`/code-review high` on the committed step: 7 findings, 2 important. Maintainer: "fix all six,
+option A", then (after the questions below) "A strictly, rewrite tutorial" and "make sweep
+solvable, then A".
+
+- **Matcher budget undercounted (important).** Only char states were charged: the epsilon closure
+  (split/assert states) and the per-line `Int32Array(states).fill(-1)` were free, so
+  `((\b|\B){250}){4}x` walked ~90M states on a 30k-char line in ONE synchronous call. Now every
+  state visit is charged, a line costs `LINE_STEPS` (25 — its fixed setup is ~2 µs, measured), the
+  mark table is allocated once per matcher (generations climb across lines), and the matcher is
+  resumable: `start()` returns a `Paused` every `SLICE_STEPS` (25k) and grep yields to the event
+  loop before resuming. `MATCH_BUDGET` 20M → 5M (~0.4 s CPU at the measured worst ~80 ns/step).
+  The attack now ends in ~0.5 s with the loop never held over ~15 ms. A first control on the lag
+  check stayed GREEN: the probe read `maxLag` before the first tick ever ran — fixed (await one
+  tick), control re-run RED.
+- **`grep -e a -e b` searched only `b`.** getopt gained `all` (every value, in order); grep ORs
+  every `-e`.
+- **Normal grep output painted red.** `CommandResult.stderrLines` (shared/types/game.ts): rows a
+  stream command wrote to stderr. `runStandalone` records them; `commandProcessor` remaps them
+  through the word-wrap (`outputFormatter.remapLineIndices`); Terminal.svelte colours by row when
+  present and beeps only for stderr. `grep -c x f` with no match is a plain `0`.
+- **`grep -r` per-file cost.** No change needed, verified: the access-key list is cached 5 min in
+  FileService, censorship rules are in memory, the fragment check is already once per command.
+  Censorship ALERTS stay one per file: they count toward DarkNet discovery, so grouping them
+  would make `grep -r` earn less than `cat`-ing the same files (the maintainer's same-result rule).
+- **The abort signal could never fire.** `runStandalone` now has a 10 s time limit
+  (`STANDALONE_TIME_LIMIT_MS`): exit 124 and "`<cmd>`: stopped after 10s (time limit)". Ctrl+C
+  arrives with step 5.
+- **`find -name <Tab>` completed a directory** (also `head -n <Tab>`, `sort -k`, `grep -e`):
+  `CursorContext.prevWord` + `shellCompletion.VALUE_OPTIONS`.
+- **Hidden files — strict A.** Before: `ls -a` (and so `find`/`grep -r`) listed every hidden file;
+  sweep was never needed. Now `listDirectory(…, hidden: "none" | "revealed" | "all")`: plain `ls`
+  never lists a hidden entry; `ls -a`, find, grep -r and Tab list only what `sweep.reveal`
+  revealed (`PlayerSession.revealedFileIds`, now typed — three `as any` casts gone); "all" only for
+  analyze's exact-name lookup. Child counts follow the same rule. `cat`/`cd`/`download` by exact
+  name still work. In memory: a restart forgets reveals (persisting = schema change, not done).
+- **Found on the way: sweep's anomaly scan (security 1-5) was unsolvable.** It showed hidden
+  entries as `[MISSING]` (two letters at forensics 50) while `sweep.reveal` wants exact names —
+  it only "worked" because `ls -a` had told you the names. Redesigned: a JOURNAL RESIDUE block
+  lists each missing name cut into pieces tagged with its inode; pieces 2/2/3/3/4 and decoys
+  0/0/1/2/3 (from entries that are NOT missing) by security; forensics 30 orders a name's pieces,
+  50 drops decoys, 70 shows sizes; time limit 90/60 s.
+- **And: sweep was gated at Forensics 15; a new player has 5.** The tutorial's credentials step
+  now teaches sweep, so the gate went to 5 (the starting value); `sweep.reveal` too (still
+  unblockable). `verify-p0-fixes` now proves the gate at Forensics 4.
+- **Tutorial step 5 text + forum tip rewritten**: `cd /etc` → `sweep` → rebuild the names →
+  `sweep.reveal <names>` → `ls -a` → `download`. The Training Gateway's /etc has TWO hidden files
+  (`.admin_token.enc` too); sweep.reveal needs both. The forum tip lives in seeded content — the
+  dev DB keeps the old text until a reseed.
+
+- **Found in the browser, all three older (fixed):** `cd` sent `data.currentDirectory` while the
+  client and `CommandData` read `data.directory.path`, so the prompt never followed `cd`; the
+  input line's prompt was `{getPrompt()}` in markup, which Svelte's legacy mode never
+  re-evaluates (it kept the load-time server and directory); a suggested command was never
+  cleared, so `TAB handshake.ack` outlived the handshake. Browser-verified: the residue scan in
+  the sweep panel, sweep.reveal, `ls` vs `ls -a`, grep's per-row colours, `find -name <Tab>`, the
+  prompt after `cd`.
+
+Harnesses: `verify-phase9-text-utils` 142 checks; new `verify-phase9-hidden-files` (21: 1200
+random scans, the tutorial's case, a real sweep → reveal → listings on a fixture, wiring);
+`verify-tutorial-altpath` sweeps /etc like a player (15/15); `scripts/lib/sweep-scan.ts` parses a
+scan. Golden re-recorded: `help` (file_access 4 of 4) and `sweep` (now starts). **27 controls RED** (12 for the review fixes, 12 for the sweep redesign and strict A, 3 for the browser finds). Two first stayed GREEN and each exposed a check that could not fail: the lag probe (read before the first tick) and the residue order check (an out-of-order name was filed as unrebuildable). Both checks fixed, both controls re-run RED.
 
 Known, not this step: `ls | grep x` still degrades to the legacy split (pipes are step 5);
 Ctrl+C cannot interrupt a utility (the standalone signal never aborts — streaming/job control);

@@ -616,7 +616,7 @@ export class FileCommandsModule implements CommandModule {
             serverId,
             context.userId,
             dir,
-            true, // show hidden
+            "all", // an exact-name lookup, not a listing: hidden included
           );
 
           if (!listResult.success || !listResult.data) {

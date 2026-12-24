@@ -81,7 +81,13 @@ export const SKILL_REQUIREMENTS: Readonly<Record<string, SkillRequirement>> = {
   // hack.hint, hack.status, hack.abort → ungated (session management)
 
   // ── File access minigames ─────────────────────────────────────────
-  sweep: { skill: "forensics", level: 15, label: "Forensics" },
+  // Level 5 = the starting value, so a new player can sweep (2026-12-24). It
+  // was 15 while the low-security scan was unsolvable anyway; now sweep is the
+  // ONLY way to list a hidden file (strict A) and the tutorial's credentials
+  // step teaches it, so a gate above the starting skill locked that step.
+  // Forensics still matters: the scan is generated from it (pieces in order at
+  // 30, no decoys at 50, sizes at 70).
+  sweep: { skill: "forensics", level: 5, label: "Forensics" },
   // UNBLOCKABLE — these four ANSWER a challenge the player is already inside,
   // and are the same defect class as handshake.ack/signal.trace above.
   //
@@ -93,14 +99,14 @@ export const SKILL_REQUIREMENTS: Readonly<Record<string, SkillRequirement>> = {
   // into progress.
   //
   // `sweep.reveal` is not a lock *today* only because its gate happens to equal
-  // `sweep`'s exactly (Forensics 15 both). That is a coincidence, not a design:
+  // `sweep`'s exactly (Forensics 5 both). That is a coincidence, not a design:
   // the moment `sweep` becomes soft, an under-skilled player opens a sweep they
   // cannot answer. Fixed now rather than left as a tripwire.
   //
   // The difficulty of each of these was already set from the player's skill when
   // the challenge was GENERATED, so the skill has been accounted for once; a
   // second check at answer time only strands them.
-  "sweep.reveal": { skill: "forensics", level: 15, label: "Forensics", mode: "unblockable" },
+  "sweep.reveal": { skill: "forensics", level: 5, label: "Forensics", mode: "unblockable" },
   "crack.dict": { skill: "cryptography", level: 20, label: "Cryptography", mode: "unblockable" },
   "crack.mask": { skill: "cryptography", level: 25, label: "Cryptography", mode: "unblockable" },
   "crack.pattern": { skill: "cryptography", level: 20, label: "Cryptography", mode: "unblockable" },

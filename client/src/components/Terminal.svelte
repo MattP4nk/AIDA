@@ -782,6 +782,11 @@
         // Sound feedback on submit
         sound.submit();
 
+        // A suggestion is for the NEXT command; running any command spends it.
+        // It was never cleared, so `TAB handshake.ack` outlived the handshake
+        // (2026-12-24). A result that carries a new one sets it again below.
+        suggestedCommand = "";
+
         // Use tab store if tabs are active, otherwise use local state
         if (activeTabId) {
             // Add command to tab output
@@ -860,8 +865,35 @@
             // drawn as an empty red ✖ row with the error sound (Phase 9 step 4).
             const silentFailure = !result.success && resultOutput === "";
 
+            // Stream commands (grep, head, …) say which rows went to stderr.
+            // Colour by row: a plain answer stays plain whatever the exit code
+            // (`grep -c x f` with no match prints "0" and exits 1) and only the
+            // error rows are red (`grep x a missing` keeps a's matches plain).
+            // Without stderrLines the whole result is coloured by `success`.
+            const stderrRows = Array.isArray(result.stderrLines) ? new Set(result.stderrLines) : null;
+            const segments: Array<{ text: string; type: OutputLine["type"] }> = [];
+            if (stderrRows) {
+                resultOutput.split("\n").forEach((row: string, i: number) => {
+                    const type: OutputLine["type"] = stderrRows.has(i) ? "error" : "output";
+                    const last = segments[segments.length - 1];
+                    if (last && last.type === type) last.text += "\n" + row;
+                    else segments.push({ text: row, type });
+                });
+            }
+            const wroteError = stderrRows ? stderrRows.size > 0 : !result.success;
+
             if (silentFailure) {
                 // nothing to draw
+            } else if (stderrRows) {
+                for (const seg of segments) {
+                    if (activeTabId) {
+                        terminalTabsStore.addOutputLine(activeTabId, seg.text, seg.type);
+                    } else if (renderSpeed !== "instant" && resultOutput.length <= 500) {
+                        await addOutputWithTypewriter(seg.text, seg.type, renderSpeed);
+                    } else {
+                        for (const row of seg.text.split("\n")) addOutputLine(row, seg.type);
+                    }
+                }
             } else if (activeTabId) {
                 // Typewriter only works with local outputLines — for tabs, render to tab store directly
                 terminalTabsStore.addOutputLine(activeTabId, resultOutput, resultType);
@@ -879,7 +911,7 @@
                 if (typeof sfn === "function") sfn();
             } else if (result.success) {
                 sound.success();
-            } else if (!silentFailure) {
+            } else if (wroteError && !silentFailure) {
                 sound.error();
             }
 
@@ -1511,6 +1543,12 @@
         return `${username}@${currentServer}:${currentDir}$`;
     }
 
+    // The input line's prompt. The markup called {getPrompt()}, and a function
+    // call in markup does not track the variables the function reads, so the
+    // input prompt kept the server and directory it had at load while the
+    // history lines (built when a command runs) moved on (2026-12-24).
+    $: inputPrompt = `${username}@${currentServer}:${currentDir}$`;
+
     function focusInput() {
         // Don't focus if a dialog is open
         if (activeDialog !== "none") {
@@ -1727,7 +1765,7 @@
 
     <!-- Input Line -->
     <div class="input-line">
-        <span class="prompt" aria-hidden="true">{getPrompt()}</span>
+        <span class="prompt" aria-hidden="true">{inputPrompt}</span>
         <input
             bind:this={inputElement}
             bind:value={inputValue}

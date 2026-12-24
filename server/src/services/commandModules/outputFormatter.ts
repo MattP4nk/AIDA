@@ -22,24 +22,42 @@ export function formatCommandOutput(
   output: string | string[],
   terminalWidth?: number,
 ): string | string[] {
-  const width = terminalWidth && terminalWidth > 40 ? terminalWidth : TERM_WIDTH;
+  const width = widthFor(terminalWidth);
+  if (Array.isArray(output)) return output.flatMap((line) => wrapLine(line, width));
+  return output.split("\n").flatMap((line) => wrapLine(line, width)).join("\n");
+}
 
-  if (Array.isArray(output)) {
-    return output.flatMap((line) => {
-      // Skip box-drawing lines — they're already sized correctly
-      if (HAS_BOX_CHARS.test(line)) return [line];
-      // Word-wrap plain text
-      if (line.length > width) return wordWrap(line, width);
-      return [line];
-    });
+function widthFor(terminalWidth?: number): number {
+  return terminalWidth && terminalWidth > 40 ? terminalWidth : TERM_WIDTH;
+}
+
+/** One line as formatCommandOutput emits it: box lines untouched, long plain text word-wrapped. */
+function wrapLine(line: string, width: number): string[] {
+  if (HAS_BOX_CHARS.test(line)) return [line];
+  if (line.length > width) return wordWrap(line, width);
+  return [line];
+}
+
+/**
+ * Line indices into `before` (the output as the command returned it, split
+ * on newlines) → the indices of the same lines after formatCommandOutput.
+ * A wrapped line becomes several, and each keeps the mark. Keeps a result's
+ * `stderrLines` pointing at the right rows once long lines are wrapped.
+ */
+export function remapLineIndices(before: string[], indices: number[], terminalWidth?: number): number[] {
+  const width = widthFor(terminalWidth);
+  const starts: number[] = [];
+  const counts: number[] = [];
+  let at = 0;
+  for (const line of before) {
+    starts.push(at);
+    const n = wrapLine(line, width).length;
+    counts.push(n);
+    at += n;
   }
-
-  // String output
-  const lines = output.split("\n");
-  const formatted = lines.flatMap((line) => {
-    if (HAS_BOX_CHARS.test(line)) return [line];
-    if (line.length > width) return wordWrap(line, width);
-    return [line];
+  return indices.flatMap((i) => {
+    const start = starts[i];
+    if (start === undefined) return [];
+    return Array.from({ length: counts[i]! }, (_, k) => start + k);
   });
-  return formatted.join("\n");
 }

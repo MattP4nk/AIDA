@@ -13,7 +13,9 @@ const u = `p0${String(process.hrtime.bigint()).slice(-7)}`;
   // this the skill gate refuses first and the test proves nothing about P0-2.
   const { PrismaClient } = await import("@prisma/client");
   const pc = new PrismaClient();
-  await pc.playerProgress.update({ where: { userId: uid }, data: { hacking: 45 } });
+  // Forensics 4: one under sweep's gate (5 since 2026-12-24, the starting
+  // value), so the P0-1 row still proves the gate is enforced.
+  await pc.playerProgress.update({ where: { userId: uid }, data: { hacking: 45, forensics: 4 } });
   await pc.$disconnect();
   const s = ioClient(BASE, { auth:{token}, transports:["websocket"] });
   await new Promise<void>((res,rej)=>{ s.on("connect",()=>res()); s.on("connect_error",(e:Error)=>rej(e)); setTimeout(()=>rej(new Error("timeout")),15000); });
@@ -29,7 +31,7 @@ const u = `p0${String(process.hrtime.bigint()).slice(-7)}`;
   const fc = await run("fragment.crack",["x.dat"]);
   rows.push(["P0-1 fragment.crack now gated", /hacking|skill|requires/i.test(fc), one(fc)]);
   const sw = await run("sweep");
-  rows.push(["P0-1 sweep now gated (forensics 15)", /forensics|skill|requires/i.test(sw), one(sw)]);
+  rows.push(["P0-1 sweep now gated (forensics 5)", /Forensics.*Required: 5/i.test(sw), one(sw)]);
   const ex = await run("exploit",["10.10.10.30","zero_day"]);
   rows.push(["P0-2 unowned exploit refused", /don't own|Unknown exploit/i.test(ex), one(ex)]);
   const sub = await run("subnet",["10.0.0.0/24"]);

@@ -98,14 +98,14 @@ async function main() {
     "/home/p": [{ name: "docs", type: "directory" }, { name: "downloads", type: "directory" }, { name: "dossier.txt", type: "file" }, { name: "my notes.txt", type: "file" }, { name: ".vault", type: "directory" }],
     "/home/p/docs": [{ name: "report.txt", type: "file" }, { name: "recon", type: "directory" }],
   };
-  const listCalls: Array<{ dir: string; hidden: boolean }> = [];
+  const listCalls: Array<{ dir: string; hidden: string; revealed: string[] }> = [];
   let session: any = { currentServerId: "srv", currentDirectory: "/home/p" };
   const deps: any = {
     gameStateManager: { getSession: () => session },
     fileService: {
-      listDirectory: async (_s: string, _u: string, dir: string, hidden: boolean) => {
-        listCalls.push({ dir, hidden });
-        const entries = (dirs[dir] ?? []).filter((e) => hidden || !e.name.startsWith("."));
+      listDirectory: async (_s: string, _u: string, dir: string, hidden: string, revealed: string[] = []) => {
+        listCalls.push({ dir, hidden, revealed });
+        const entries = (dirs[dir] ?? []).filter((e) => hidden !== "none" || !e.name.startsWith("."));
         return dirs[dir] ? { success: true, data: { entries } } : { success: false, message: "nope" };
       },
     },
@@ -129,7 +129,11 @@ async function main() {
   await values("cat ");
   const plain = listCalls.at(-1)!;
   v = await values("cat .");
-  check("hidden entries only when the word starts with a dot (like ls -a)", !plain.hidden && listCalls.at(-1)!.hidden && same(v, [".vault/[d]"]), v.join(","));
+  check("hidden entries only when the word starts with a dot, and only revealed ones (like ls -a)", plain.hidden === "none" && listCalls.at(-1)!.hidden === "revealed" && same(v, [".vault/[d]"]), v.join(","));
+  session = { ...session, revealedFileIds: ["node-1", "node-2"] };
+  await values("cat .");
+  check("…the session's swept ids are what decides which hidden entries are offered", same(listCalls.at(-1)!.revealed, ["node-1", "node-2"]), JSON.stringify(listCalls.at(-1)));
+  session = { ...session, revealedFileIds: undefined };
   const quoted = await completeLine(deps, "u", 'cat "my', 7);
   check("an open quote is reported back with the span", quoted.openQuote === '"' && quoted.from === 4 && quoted.candidates[0]?.value === "my notes.txt", JSON.stringify(quoted));
   v = await values("cat nothing/x");
@@ -222,7 +226,7 @@ async function main() {
     const pwd = String((await exec("pwd")).output).trim();
     // What `ls` sees — the same call, in-process, against the same database.
     const fileService = getService<any>(TOKENS.FILE_SERVICE);
-    const listed = await fileService.listDirectory(me.homeServerId, me.id, pwd, false, []);
+    const listed = await fileService.listDirectory(me.homeServerId, me.id, pwd, "none", []);
     const lsDirs = (listed.data?.entries ?? []).filter((e: any) => e.type === "directory").map((e: any) => `${e.name}/`).sort();
     const cdTab = await complete("cd ");
     const got = (cdTab?.candidates ?? []).map((x: any) => x.value).sort();

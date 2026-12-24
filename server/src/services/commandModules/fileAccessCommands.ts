@@ -265,9 +265,7 @@ export class FileAccessCommandsModule implements CommandModule {
       // Store revealed file IDs in the player's session
       const session = context.gameStateManager.getSession(context.userId);
       if (session) {
-        const existing = (session as any).revealedFileIds as string[] || [];
-        const updated = [...new Set([...existing, ...sweepSession.hiddenFileIds])];
-        (session as any).revealedFileIds = updated;
+        session.revealedFileIds = [...new Set([...(session.revealedFileIds ?? []), ...sweepSession.hiddenFileIds])];
       }
 
       // MD8: relative to forensics (was a flat 5 + difficulty).

@@ -130,11 +130,11 @@ const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i)
 
 async function main() {
   console.log("\n=== Phase 9 step 4: text utilities ===");
-  const { compilePattern, PatternError, BudgetExceeded, MAX_STATES } = await import("../src/services/shell/safeRegex");
+  const { compilePattern, PatternError, BudgetExceeded, MAX_STATES, LINE_STEPS, SLICE_STEPS, Paused } = await import("../src/services/shell/safeRegex");
   const { getopt } = await import("../src/services/shell/getopt");
   const { globMatch, cursorContext } = await import("../../shared/shell");
   const T = await import("../src/services/shell/textUtils");
-  const { runStandalone, MAX_OUTPUT_LINES } = await import("../src/services/shell/stream");
+  const { runStandalone, MAX_OUTPUT_LINES, EXIT_TIMED_OUT } = await import("../src/services/shell/stream");
 
   // ── U1 ──
   console.log("\nU1 — the matcher");
@@ -170,7 +170,43 @@ async function main() {
   check("every step is charged: a small budget throws BudgetExceeded", charged);
   const lit = { steps: 100 };
   compilePattern("needle").test("x".repeat(50), lit);
-  check("the literal fast path is charged too (line length + 1)", lit.steps === 49, `${lit.steps} left`);
+  check(`the literal fast path is charged too (line length + LINE_STEPS=${LINE_STEPS})`, lit.steps === 100 - 50 - LINE_STEPS, `${lit.steps} left`);
+
+  // Code review 2026-12-24: only char states were charged. This pattern is
+  // ~3000 split/assert states and one char state, so the old charge was 2 per
+  // position — 4000 for this line — while the closure walked ~6M states.
+  let closureCharged = false;
+  try { compilePattern("((\\b|\\B){250}){4}x").test("ab ".repeat(700), { steps: 200_000 }); } catch (e) { closureCharged = e instanceof BudgetExceeded; }
+  check("the epsilon closure is charged: ((\\b|\\B){250}){4}x on a 2100-char line exhausts a 200k budget", closureCharged);
+  const emptyB = { steps: 1e9 };
+  const emptyM = compilePattern("(a|b)z");
+  for (let i = 0; i < 1000; i++) emptyM.test("", emptyB);
+  check(`an empty line is not free: each costs at least LINE_STEPS (${LINE_STEPS})`, 1e9 - emptyB.steps >= 1000 * LINE_STEPS, `${(1e9 - emptyB.steps) / 1000} per line`);
+  // One matcher serves every line of a grep, its mark table reused across
+  // lines by generation; a generation bug shows up as a wrong answer on a
+  // LATER line, which fresh-matcher cases cannot see.
+  const reused = new Map<string, ReturnType<typeof compilePattern>>();
+  const reuseBad: string[] = [];
+  for (let round = 0; round < 3; round++) {
+    for (const [p, o, l, w] of reCases) {
+      const key = p + JSON.stringify(o);
+      if (!reused.has(key)) reused.set(key, compilePattern(p, o));
+      if (reused.get(key)!.test(l, { steps: 1e6 }) !== w) reuseBad.push(`r${round} ${p} ${JSON.stringify(l)}`);
+    }
+  }
+  const shared = compilePattern("^(ab)+$");
+  const seq = ["ababab", "", "abab", "aba", "ab", "ba", "ababab"].map((l) => shared.test(l, { steps: 1e6 }));
+  check("one matcher reused across many lines answers as a fresh one does (3 rounds of every case, plus a sequence)",
+    reuseBad.length === 0 && JSON.stringify(seq) === JSON.stringify([true, false, true, false, true, false, true]), `${reuseBad.join(" | ")} ${JSON.stringify(seq)}`);
+  // start(): pauses at the slice and resumes to the same answer.
+  const pm = compilePattern("[a-z]+[0-9]+x");
+  const pLine = "abc123 ".repeat(3000) + "abc123x";
+  const pB = { steps: 1e9, sinceYield: 0 };
+  let pr = pm.start(pLine, pB);
+  let pauses = 0;
+  while (pr instanceof Paused) { pauses++; pB.sinceYield = 0; pr = pr.resume(); }
+  const pRef = compilePattern("[a-z]+[0-9]+x").test(pLine, { steps: 1e9 });
+  check(`start() pauses every SLICE_STEPS (${SLICE_STEPS}) and resumes to test()'s answer`, pauses >= 3 && pr === true && pRef === true, `${pauses} pauses, ${pr}`);
 
   // ── U2 ──
   console.log("\nU2 — getopt");
@@ -193,6 +229,10 @@ async function main() {
   ];
   const badOpt = optCases.filter(([a, s, w]) => !eq(g(a, s), w)).map(([a, s]) => `${a.join(" ")} → ${JSON.stringify(g(a, s))}`);
   check(`getopt: ${optCases.length} argv cases`, badOpt.length === 0, badOpt.join(" | "));
+  const multi = getopt(["-e", "a", "x", "-eb", "-n", "1", "-n", "2"], { flags: "", values: "en" });
+  check("getopt keeps every value of a repeated option in order (all), and the last in values",
+    eq(multi.all.get("e"), ["a", "b"]) && multi.values.get("e") === "b" && multi.values.get("n") === "2" && eq(multi.positionals, ["x"]),
+    JSON.stringify({ all: Object.fromEntries(multi.all), v: Object.fromEntries(multi.values), p: multi.positionals }));
 
   // ── U3 ──
   console.log("\nU3 — globMatch");
@@ -230,6 +270,10 @@ async function main() {
     ["grep -F: the same . is literal", T.grep, ["-F", "gate.ay", "etc/hosts"], [], [], 1],
     ["grep -E alternation", T.grep, ["-E", "^(root|alice):", "etc/passwd"], ["root:x:0:0:root:/root:/bin/bash", "alice:x:1000:1000::/home/alice:/bin/sh"], [], 0],
     ["grep -e for a pattern starting with -", T.grep, ["-e", "--flag", "home/notes.txt"], ["--flag"], [], 0],
+    // Code review 2026-12-24: each -e replaced the last, so this printed only alice.
+    ["grep -e a -e b: a line matching EITHER is selected", T.grep, ["-e", "^root", "-e", "^alice", "etc/passwd"], ["root:x:0:0:root:/root:/bin/bash", "alice:x:1000:1000::/home/alice:/bin/sh"], [], 0],
+    ["grep -F -e -e: every -e literal, any may match; with -e the operand is a FILE", T.grep, ["-F", "-e", "10.0.0.5", "-e", "127.0", "etc/hosts"], ["127.0.0.1 localhost", "10.0.0.5 gateway"], [], 0],
+    ["grep -v -e -e: a line is kept only when NO pattern matches", T.grep, ["-v", "-e", "root", "-e", "alice", "etc/passwd"], ["daemon:x:1:1::/usr/sbin:/usr/sbin/nologin"], [], 0],
     ["grep -q: silent, 0 on a match even after an error", T.grep, ["-q", "root", "nosuch", "etc/passwd"], [], ["grep: nosuch: No such file or directory"], 0],
     ["grep -r: walks, prefixes, skips encrypted (counted once), reports a locked dir",
       T.grep, ["-r", "password", "var"],
@@ -330,6 +374,33 @@ async function main() {
   check("grep's MATCH_BUDGET stops an expensive search with a message (2), in bounded time",
     budgetRun.code === 2 && budgetRun.err.length === 1 && /too expensive/.test(budgetRun.err[0]!) && budgetMs < 15000, `${budgetMs}ms ${JSON.stringify(budgetRun.err)}`);
 
+  // The review's attack, through grep itself: a 30k-char line under a pattern
+  // whose cost is all epsilon closure. Before: charged 2 per position, never
+  // exhausted, ~90M state visits in ONE synchronous call (seconds of a frozen
+  // server). Now: the budget ends it, and the event loop is never held long.
+  const closureFs = fakeFs(dir({ one: file("ab ".repeat(10000) + "\n") }));
+  let maxLag = 0;
+  let lastTick = Date.now();
+  let ticking = true;
+  const tick = () => {
+    const now = Date.now();
+    maxLag = Math.max(maxLag, now - lastTick);
+    lastTick = now;
+    if (ticking) setImmediate(tick);
+  };
+  setImmediate(tick);
+  t0 = Date.now();
+  const closureRun = await run(T.grep, ["((\\b|\\B){250}){4}x", "one"], closureFs).catch((e) => ({ code: -1, out: [] as string[], err: [String(e)] }));
+  const closureMs = Date.now() - t0;
+  // Let the pending tick run before reading maxLag: a grep that never yields
+  // finishes before the FIRST tick fires, and reading maxLag then saw 0 — the
+  // control that replaced start() with test() stayed green that way.
+  await new Promise((r) => setImmediate(r));
+  ticking = false;
+  check("grep on the review's attack: stopped by the budget, never holding the event loop over 150ms",
+    closureRun.code === 2 && /too expensive/.test(closureRun.err.join(" ")) && maxLag < 150 && closureMs < 5000,
+    `${closureMs}ms total, longest hold ${maxLag}ms, ${JSON.stringify(closureRun.err)}`);
+
   // ── U5 ──
   console.log("\nU5 — streams");
   let produced = 0, closed = false;
@@ -364,7 +435,31 @@ async function main() {
   check("runStandalone carries the exit code: no match = 1, trouble = 2 (both unsuccessful)",
     noMatch.exitCode === 1 && !noMatch.success && noMatch.output === "" && trouble.exitCode === 2 && !trouble.success,
     `${noMatch.exitCode} / ${trouble.exitCode}`);
+  // Code review 2026-12-24: the signal was a fresh AbortController nothing
+  // could fire. A grep -r over slow reads must now stop at the time limit.
+  const slowTree: Record<string, FakeNode> = {};
+  for (let i = 0; i < 40; i++) slowTree[`f${String(i).padStart(2, "0")}`] = file("needle\n");
+  const slowBase = fakeFs(dir({ slow: dir(slowTree) }));
+  const slowFs: ShellFs = { ...slowBase, readText: async (p) => { await new Promise((r) => setTimeout(r, 25)); return slowBase.readText(p); } };
+  t0 = Date.now();
+  const timed = await runStandalone(T.grep, ["-rc", "needle", "slow"], slowFs, { timeLimitMs: 300 });
+  const timedMs = Date.now() - t0;
+  const timedLines = String(timed.output).split("\n");
+  check("runStandalone's time limit stops a slow grep -r: exit 124, says so last, stops early (not all 40 files)",
+    timed.exitCode === EXIT_TIMED_OUT && !timed.success && timedLines.at(-1) === "grep: stopped after 0.3s (time limit)" && timedLines.length < 40 && timedMs < 1500,
+    `${timed.exitCode} in ${timedMs}ms, ${timedLines.length} lines, last: ${timedLines.at(-1)}`);
+  const quick = await runStandalone(T.grep, ["root", "etc/passwd"], fs, { timeLimitMs: 300 });
+  await new Promise((r) => setTimeout(r, 350));
+  check("…and a command that finishes in time is untouched (no message, its own exit code)", quick.exitCode === 0 && quick.output === "root:x:0:0:root:/root:/bin/bash");
   const interleave = await runStandalone(T.grep, ["root", "nosuch", "etc/passwd"], fs);
+  check("runStandalone marks which rows are stderr (the missing file), and none for a plain no-match",
+    eq(interleave.stderrLines, [0]) && eq(noMatch.stderrLines, []) && eq(timed.stderrLines, [timedLines.length - 1]),
+    JSON.stringify([interleave.stderrLines, noMatch.stderrLines, timed.stderrLines]));
+  const { remapLineIndices } = await import("../src/services/commandModules/outputFormatter");
+  const wrapBefore = ["short", "x ".repeat(60).trim(), "err", "╔" + "═".repeat(90)];
+  check("remapLineIndices follows a word-wrap: a wrapped row keeps its mark on every piece, later rows shift, box rows stay whole",
+    eq(remapLineIndices(wrapBefore, [1, 2, 3], 50), [1, 2, 3, 4, 5]) && eq(remapLineIndices(wrapBefore, [0], 50), [0]) && eq(remapLineIndices(wrapBefore, [9], 50), []),
+    JSON.stringify(remapLineIndices(wrapBefore, [1, 2, 3], 50)));
   check("runStandalone interleaves stderr with stdout in order written", interleave.output === "grep: nosuch: No such file or directory\netc/passwd:root:x:0:0:root:/root:/bin/bash", String(interleave.output).replace(/\n/g, "⏎"));
 
   // ── U6 ──
@@ -380,6 +475,14 @@ async function main() {
   const kinds = { "grep ": kind("grep "), "grep x ": kind("grep x "), "grep -i x ": kind("grep -i x "), "find ": kind("find "), "find . -name ": kind("find . -name "), "head -n 5 ": kind("head -n 5 "), "uniq a ": kind("uniq a ") };
   check("completion: grep's pattern is not a path, its files are; find completes its start dir only",
     eq(kinds, { "grep ": null, "grep x ": "path", "grep -i x ": "path", "find ": "dir", "find . -name ": null, "head -n 5 ": "path", "uniq a ": null }), JSON.stringify(kinds));
+  // Code review 2026-12-24: the word after a value option was completed as a
+  // path — `find -name <Tab>` became `find -name logs/`, `head -n <Tab>` a file.
+  const valueLines = ["find -name ", "find -iname ", "find -type ", "find -maxdepth ", "find -mindepth ", "head -n ", "tail -n ", "sort -k ", "sort -t ", "grep -e "];
+  const valueKinds = Object.fromEntries(valueLines.map((l) => [l, kind(l)]));
+  const afterValue = { "head -n 5 f": kind("head -n 5 f"), "grep -e pat ": kind("grep -e pat "), "sort -k 2 ": kind("sort -k 2 "), "head -n5 ": kind("head -n5 ") };
+  check("completion: the word after a value option (find -name/-type/…, head -n, sort -k, grep -e) is not a path; the word after its value is",
+    valueLines.every((l) => valueKinds[l] === null) && eq(afterValue, { "head -n 5 f": "path", "grep -e pat ": "path", "sort -k 2 ": "path", "head -n5 ": "path" }),
+    JSON.stringify({ ...valueKinds, ...afterValue }));
   const termFile = `${root}client/src/components/Terminal.svelte`;
   const term = stripComments(readFileSync(termFile, "utf8"), termFile);
   const known = /const KNOWN_COMMANDS = \[([\s\S]*?)\];/.exec(term)?.[1] ?? "";
@@ -387,8 +490,23 @@ async function main() {
 
   check("client: a failure with no output (grep, no match) draws nothing and makes no error sound",
     /const silentFailure = !result\.success && resultOutput === "";/.test(term)
-      && /if \(silentFailure\) \{\s*\} else if \(activeTabId\)/.test(term)
-      && /else if \(!silentFailure\) \{\s*sound\.error\(\);/.test(term));
+      && /if \(silentFailure\) \{\s*\} else if \(stderrRows\)/.test(term)
+      && /else if \(wroteError && !silentFailure\) \{\s*sound\.error\(\);/.test(term));
+  // Found in the browser 2026-12-24: the input line's prompt was {getPrompt()},
+  // which Svelte's legacy markup never re-evaluates; and a suggestion was
+  // never cleared, so `TAB handshake.ack` outlived the handshake.
+  check("client: the input prompt is reactive (follows connect and cd), not a function call in markup",
+    /\$: inputPrompt = `\$\{username\}@\$\{currentServer\}:\$\{currentDir\}\$`;/.test(term) && /<span class="prompt" aria-hidden="true">\{inputPrompt\}<\/span>/.test(term)
+      && !/<span class="prompt"[^>]*>\{getPrompt\(\)\}/.test(term));
+  check("client: running a command spends the pending suggestion",
+    /sound\.submit\(\);\s*suggestedCommand = "";/.test(term));
+  // Code review 2026-12-24: `grep -c x f` with no match printed a red "0"
+  // with the error beep, and `grep x a missing` painted a's matches red.
+  check("client: with stderrLines, rows are coloured one by one (stderr red, the rest plain) and only stderr beeps",
+    /const stderrRows = Array\.isArray\(result\.stderrLines\) \? new Set\(result\.stderrLines\) : null;/.test(term)
+      && /const type: OutputLine\["type"\] = stderrRows\.has\(i\) \? "error" : "output";/.test(term)
+      && /const wroteError = stderrRows \? stderrRows\.size > 0 : !result\.success;/.test(term)
+      && /for \(const seg of segments\) \{[\s\S]{0,400}addOutputWithTypewriter\(seg\.text, seg\.type, renderSpeed\)/.test(term));
 
   // ── U7 / U8 need the container ──
   const { setupContainer, getService } = await import("../src/di/container");
@@ -418,13 +536,13 @@ async function main() {
   container.register(TOKENS.KEY_FRAGMENT_SERVICE, { useValue: { checkServerFragment: async () => { fragmentCalls++; return rewarding ? { claimed: false, currentHolder: "FORBIDDEN_crew" } : { claimed: false }; } } });
 
   const INTEL = "Contact AIDA via agent@corp.example\nthe FORBIDDEN word\nnothing here\n";
-  const listCalls: Array<{ path: string; showHidden: boolean | undefined }> = [];
+  const listCalls: Array<{ path: string; hidden: string | undefined; revealed: string[] | undefined }> = [];
   const files: Record<string, string> = { "/data/intel.txt": INTEL, "/data/.aida_probe": "hi", "/vault_payload.enc": "payload", "/data/keys.txt": "KEY-7731 opens 10.0.0.9" };
   const stubFileService = {
     readFile: async (_s: string, _u: string, path: string) =>
       path in files ? { success: true, data: { content: files[path] } } : { success: false, message: `File not found: ${path}`, error: "NOT_FOUND" },
-    listDirectory: async (_s: string, _u: string, path: string, showHidden?: boolean) => {
-      listCalls.push({ path, showHidden });
+    listDirectory: async (_s: string, _u: string, path: string, hidden?: string, revealed?: string[]) => {
+      listCalls.push({ path, hidden, revealed });
       return { success: true, data: { entries: path === "/data" ? [{ name: ".aida_probe", type: "file" }, { name: "intel.txt", type: "file" }] : [] } };
     },
     statPath: async (_s: string, _u: string, path: string) =>
@@ -432,7 +550,7 @@ async function main() {
         : path in files ? { success: true, data: { isDirectory: false } } : { success: false, message: "x", error: "NOT_FOUND" },
     scanForAccessKeys: async (raw: string) => (rewarding && raw.includes("KEY-") ? ["10.0.0.9"] : []),
   };
-  const session: any = { userId: "u7", currentServerId: "srv-remote", homeServerId: "srv-home", currentDirectory: "/data" };
+  const session: any = { userId: "u7", currentServerId: "srv-remote", homeServerId: "srv-home", currentDirectory: "/data", revealedFileIds: ["node-probe"] };
   const ctx: any = {
     userId: "u7", role: "player", terminalWidth: 120, commandHistory: new Map(), modules: [],
     fileService: stubFileService,
@@ -476,8 +594,8 @@ async function main() {
     `${catDown.output} | ${grepDown.output}`);
 
   const findData = await exec(text, "find", ["/data"]);
-  check("find lists through listDirectory WITH hidden entries (what ls -a shows)",
-    findData.output === "/data\n/data/.aida_probe\n/data/intel.txt" && listCalls.length === 1 && listCalls[0]?.showHidden === true,
+  check("find lists through listDirectory as ls -a does: hidden entries a sweep revealed (\"revealed\" + the session's ids)",
+    findData.output === "/data\n/data/.aida_probe\n/data/intel.txt" && listCalls.length === 1 && listCalls[0]?.hidden === "revealed" && eq(listCalls[0]?.revealed, ["node-probe"]),
     `${JSON.stringify(listCalls)} ${findData.output.replace(/\n/g, " ")}`);
   await exec(sys, "cat", ["/data/.aida_probe"]);
   await exec(sys, "cat", ["/vault_payload.enc"]);
@@ -540,7 +658,7 @@ async function main() {
     const me = await prisma.user.findUniqueOrThrow({ where: { username: name }, select: { id: true, homeServerId: true } });
     const home = me.homeServerId!;
 
-    const top = await realFileService.listDirectory(home, me.id, "/", true, []);
+    const top = await realFileService.listDirectory(home, me.id, "/", "revealed", []);
     const wantTop = ["/", ...(top.data?.entries ?? []).map((e: any) => `/${e.name}`)];
     const findTop = await run8("find", ["/", "-maxdepth", "1"]);
     check("find / -maxdepth 1 = / plus exactly what ls -a lists there, in its order", textOf(findTop) === wantTop.join("\n") && findTop.exitCode === 0, textOf(findTop).replace(/\n/g, " "));
@@ -573,13 +691,31 @@ async function main() {
       check("grep -rl over the whole home finds that file", textOf(grl).split("\n").includes(path), textOf(grl).replace(/\n/g, " "));
       const slash = path.lastIndexOf("/");
       const parent = path.slice(0, slash) || "/";
-      await run8("cd", [parent]);
+      const cdReply = await run8("cd", [parent]);
+      // The client's prompt reads data.directory.path (Terminal.updateContextFromData);
+      // cd sent data.currentDirectory, so the prompt never followed it.
+      check("cd's reply carries the new cwd where the client's prompt reads it (data.directory.path)",
+        cdReply?.data?.directory?.path === parent && /if \(data\.directory\) currentDir = data\.directory\.path/.test(term),
+        JSON.stringify(cdReply?.data));
       const relHead = await run8("head", ["-n", "1", path.slice(slash + 1)]);
       check("a relative path resolves against the session's cwd (after cd)", textOf(relHead) === (T.splitLines(content)[0] ?? ""), `${parent} → ${textOf(relHead)}`);
       await run8("cd", ["/"]);
       const nm = await run8("grep", ["zzqqxxnotthere", path]);
       check("grep with no match: unsuccessful, exit code 1, no output", nm.success === false && nm.exitCode === 1 && textOf(nm) === "", JSON.stringify({ s: nm.success, c: nm.exitCode, o: textOf(nm) }));
     }
+    // End to end: stderrLines reach the client, remapped past the wrap.
+    const mixed = await run8("grep", ["-c", "zzqqxxnotthere", "nosuchfile", target?.path ?? "/nope"]);
+    const mixedRows = Array.isArray(mixed.output) ? mixed.output : [];
+    const zero = await run8("grep", ["-c", "zzqqxxnotthere", target?.path ?? "/nope"]);
+    check("over the socket: only grep's error row is in stderrLines (the count row is not); grep -c with no match is a plain 0, no stderr rows",
+      eq(mixed.stderrLines, [0]) && eq(mixedRows, ["grep: nosuchfile: No such file or directory", `${target?.path}:0`])
+        && textOf(zero) === "0" && zero.exitCode === 1 && eq(zero.stderrLines, []),
+      JSON.stringify({ mixed: [mixedRows, mixed.stderrLines], zero: [textOf(zero), zero.exitCode, zero.stderrLines] }));
+    const longName = "q".repeat(230);
+    const wrapped = await run8("head", [longName]);
+    const wrappedRows = Array.isArray(wrapped.output) ? wrapped.output : [];
+    check("over the socket at 200 columns: a wrapped error row is marked on every piece",
+      wrappedRows.length >= 2 && eq(wrapped.stderrLines, wrappedRows.map((_: string, i: number) => i)), JSON.stringify([wrappedRows.length, wrapped.stderrLines]));
     const missing = await run8("head", ["nosuchfile"]);
     check("a missing file: the shell's wording, exit code 1", textOf(missing) === "head: nosuchfile: No such file or directory" && missing.exitCode === 1, textOf(missing));
     const helpAll = textOf(await run8("help"));

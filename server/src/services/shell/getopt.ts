@@ -25,14 +25,25 @@ export interface GetoptSpec {
 
 export interface Getopt {
   flags: Set<string>;
+  /** Each value option's LAST value (`head -n 3 -n 5` reads 5, as GNU does). */
   values: Map<string, string>;
+  /**
+   * Every value given for each option, in order — for the options that
+   * accumulate (`grep -e a -e b` searches for both). Reading only `values`
+   * silently dropped all but the last (code review, 2026-12-24).
+   */
+  all: Map<string, string[]>;
   positionals: string[];
   /** A getopt-style message (`invalid option -- 'x'`) when the argv is malformed. */
   error?: string;
 }
 
 export function getopt(argv: string[], spec: GetoptSpec): Getopt {
-  const out: Getopt = { flags: new Set(), values: new Map(), positionals: [] };
+  const out: Getopt = { flags: new Set(), values: new Map(), all: new Map(), positionals: [] };
+  const setValue = (c: string, value: string) => {
+    out.values.set(c, value);
+    out.all.set(c, [...(out.all.get(c) ?? []), value]);
+  };
   const values = spec.values ?? "";
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -49,7 +60,7 @@ export function getopt(argv: string[], spec: GetoptSpec): Getopt {
       return out;
     }
     if (/^-\d+$/.test(arg)) {
-      if (spec.numeric) out.values.set(spec.numeric, arg.slice(1));
+      if (spec.numeric) setValue(spec.numeric, arg.slice(1));
       else out.positionals.push(arg);
       continue;
     }
@@ -62,7 +73,7 @@ export function getopt(argv: string[], spec: GetoptSpec): Getopt {
           out.error = `option requires an argument -- '${c}'`;
           return out;
         }
-        out.values.set(c, value);
+        setValue(c, value);
         break;
       }
       if (!spec.flags.includes(c)) {

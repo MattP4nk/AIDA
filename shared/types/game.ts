@@ -40,6 +40,15 @@ export interface CommandResult {
   success: boolean;
   output: string | string[];
   exitCode?: number;
+  /**
+   * Which rows of `output` (0-based, after splitting on newlines) the command
+   * wrote to STDERR. Set by stream commands (grep, head, …), whose stdout and
+   * stderr share one output: the client colours by row instead of painting
+   * the whole result by `success` — `grep -c x f` with no match prints a
+   * plain "0" and exits 1, and `grep x a missing` mixes real matches with an
+   * error. Absent: the whole output is one stream, coloured by `success`.
+   */
+  stderrLines?: number[];
   /** The structured part of the answer — see ./commandData.ts. Was `any`. */
   data?: CommandData;
   error?: string;

@@ -96,6 +96,9 @@ export interface PathResolution {
 
 // ==================== FILE SERVICE CLASS ====================
 
+/** Which hidden entries a listing includes — see FileService.listDirectory. */
+export type HiddenEntries = "none" | "revealed" | "all";
+
 @injectable()
 export class FileService {
   private missionIntegration: MissionIntegrationService | null = null;
@@ -188,13 +191,23 @@ export class FileService {
   // ==================== FILE OPERATIONS ====================
 
   /**
-   * List directory contents (ls)
+   * List directory contents (ls).
+   *
+   * `hidden` decides which hidden entries appear (maintainer's decision
+   * "strict A", 2026-12-24 — a hidden file is seen only once a sweep revealed
+   * it):
+   *   "none"      no hidden entries — plain `ls`
+   *   "revealed"  plus those in `revealedFileIds` — `ls -a`, find, grep -r, Tab
+   *   "all"       every entry — a system lookup by exact name (analyze), never
+   *               a listing shown to a player
+   * Before, `ls -a` (showHidden=true) listed every hidden file, so sweep was
+   * never needed, and plain `ls` listed the revealed ones.
    */
   async listDirectory(
     serverId: string,
     userId: string,
     path: string = "/",
-    showHidden: boolean = false,
+    hidden: HiddenEntries = "none",
     revealedFileIds: string[] = [],
   ): Promise<FileOperationResult> {
     try {
@@ -241,12 +254,13 @@ export class FileService {
         };
       }
 
-      // Fetch children (include user-revealed hidden files from sweep)
-      const hiddenFilter = showHidden
-        ? {}
-        : revealedFileIds.length > 0
-          ? { OR: [{ isHidden: false }, { id: { in: revealedFileIds } }] }
-          : { isHidden: false };
+      // Which hidden children appear: see the doc comment.
+      const hiddenFilter =
+        hidden === "all"
+          ? {}
+          : hidden === "revealed" && revealedFileIds.length > 0
+            ? { OR: [{ isHidden: false }, { id: { in: revealedFileIds } }] }
+            : { isHidden: false };
       const children = await prisma.fileSystemNode.findMany({
         where: {
           serverId,
@@ -267,7 +281,9 @@ export class FileService {
       const childCounts = dirIds.length > 0
         ? await prisma.fileSystemNode.groupBy({
             by: ["parentId"],
-            where: { parentId: { in: dirIds }, ...(showHidden ? {} : { isHidden: false }) },
+            // The same rule as the listing, so a count never betrays an
+            // unrevealed file.
+            where: { parentId: { in: dirIds }, ...hiddenFilter },
             _count: { _all: true },
           })
         : [];

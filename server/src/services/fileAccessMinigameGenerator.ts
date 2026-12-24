@@ -2,7 +2,7 @@
  * fileAccessMinigameGenerator.ts — Minigame challenges for file access commands.
  *
  * Generates 5 challenge types:
- *   1. Anomaly Scan      — identify hidden files from inode table gaps (sweep, easy)
+ *   1. Anomaly Scan      — rebuild hidden names from journal fragments (sweep, easy)
  *   2. Disk Sector       — decode hex dump to find hidden filenames (sweep, hard)
  *   3. Brute Force       — analyze encryption and choose attack strategy (crack)
  *   4. Cipher Storm      — solve 3 interdependent ciphers simultaneously (crack.storm)
@@ -45,6 +45,37 @@ interface PlayerSkills {
 // 1. Anomaly Scan (sweep — security 1-5)
 // ═══════════════════════════════════════════════════════════════════
 
+/**
+ * Pieces each missing name is cut into, by the server's security (1-5).
+ * Exported for the harness.
+ */
+export function anomalyPiecesFor(difficulty: number): number {
+  return difficulty <= 2 ? 2 : difficulty <= 4 ? 3 : 4;
+}
+
+/** Decoy fragments (from entries that are NOT missing), by security; forensics 50+ drops them. */
+export function anomalyDecoysFor(difficulty: number): number {
+  return difficulty <= 2 ? 0 : difficulty <= 4 ? difficulty - 2 : 3;
+}
+
+/** `name` cut into `pieces` non-empty consecutive chunks at random points (fewer if it is shorter). */
+function cutName(name: string, pieces: number): string[] {
+  const n = Math.max(1, Math.min(pieces, name.length));
+  const cuts = new Set<number>();
+  while (cuts.size < n - 1) cuts.add(1 + Math.floor(Math.random() * (name.length - 1)));
+  const at = [0, ...[...cuts].sort((a, b) => a - b), name.length];
+  return at.slice(0, -1).map((start, i) => name.slice(start, at[i + 1]));
+}
+
+function shuffle<T>(items: T[]): T[] {
+  const a = [...items];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j]!, a[i]!];
+  }
+  return a;
+}
+
 export function generateAnomalyScanChallenge(
   difficulty: number,
   hiddenFiles: HiddenFileInfo[],
@@ -52,17 +83,15 @@ export function generateAnomalyScanChallenge(
   skills: PlayerSkills,
 ): MinigameChallenge {
   const forensics = skills.forensics ?? 0;
+  const clampedDifficulty = Math.max(1, Math.min(5, difficulty));
 
   // Build inode table: interleave visible and hidden entries with sequential inodes
   const allEntries: Array<{ inode: number; name: string; size: number; date: string; hidden: boolean }> = [];
   let inode = 1001 + Math.floor(Math.random() * 50);
-
-  // Merge visible and hidden, sorted randomly to scatter gaps
-  const combined = [
+  const combined = shuffle([
     ...visibleFiles.map(f => ({ ...f, hidden: false })),
     ...hiddenFiles.map(f => ({ ...f, hidden: true })),
-  ].sort(() => Math.random() - 0.5);
-
+  ]);
   for (const entry of combined) {
     allEntries.push({
       inode,
@@ -74,33 +103,55 @@ export function generateAnomalyScanChallenge(
     inode += entry.hidden ? 1 : Math.floor(Math.random() * 2) + 1; // gaps for hidden entries
   }
 
-  // Build display text
   const lines: string[] = [
     "[FILESYSTEM ANOMALY SCAN]",
     "══════════════════════════════════════════════",
     ` ${"INODE".padEnd(8)}${"SIZE".padEnd(8)}${"MODIFIED".padEnd(14)}NAME`,
     ` ${"─────".padEnd(8)}${"─────".padEnd(8)}${"────────".padEnd(14)}────`,
   ];
-
   for (const entry of allEntries) {
     if (entry.hidden) {
-      // Show gap with size hint at higher forensics
       const sizeStr = forensics >= 70 ? String(entry.size) : "???";
-      const dateStr = "???";
-      const nameStr = forensics >= 50
-        ? entry.name.slice(0, 2) + "•".repeat(Math.max(1, entry.name.length - 2))
-        : "[MISSING]";
-      lines.push(` ${String(entry.inode).padEnd(8)}${sizeStr.padEnd(8)}${dateStr.padEnd(14)}${nameStr}`);
+      lines.push(` ${String(entry.inode).padEnd(8)}${sizeStr.padEnd(8)}${"???".padEnd(14)}[MISSING]`);
     } else {
       const typeIndicator = entry.name.endsWith("/") || entry.size === 4096 ? "/" : "";
       lines.push(` ${String(entry.inode).padEnd(8)}${String(entry.size).padEnd(8)}${entry.date.padEnd(14)}${entry.name}${typeIndicator}`);
     }
   }
 
+  // The journal residue: each missing entry's name, in pieces, tagged with its
+  // inode. Until 2026-12-24 the scan showed a hidden entry as [MISSING] (or two
+  // letters at forensics 50) and nothing else, while sweep.reveal demanded the
+  // exact names — unsolvable unless `ls -a` had already told you them.
+  // Security decides how many pieces and decoys; forensics only makes it
+  // easier (30: a name's pieces in order; 50: no decoys), never possible.
+  const fragments: Array<{ inode: number; text: string }> = [];
+  const ordered = forensics >= 30;
+  for (const entry of allEntries.filter(e => e.hidden)) {
+    for (const text of cutName(entry.name, anomalyPiecesFor(clampedDifficulty))) fragments.push({ inode: entry.inode, text });
+  }
+  const visible = allEntries.filter(e => !e.hidden && e.name.length > 0);
+  const decoys = forensics >= 50 || visible.length === 0 ? 0 : anomalyDecoysFor(clampedDifficulty);
+  for (let d = 0; d < decoys; d++) {
+    const v = visible[Math.floor(Math.random() * visible.length)]!;
+    const len = Math.min(v.name.length, 2 + Math.floor(Math.random() * 4));
+    const start = Math.floor(Math.random() * (v.name.length - len + 1));
+    fragments.push({ inode: v.inode, text: v.name.slice(start, start + len) });
+  }
+  // Ordered: each inode's own pieces stay in order, decoys mixed in among the
+  // groups. Unordered: everything shuffled together.
+  const shown = ordered
+    ? shuffle([...new Set(fragments.map(f => f.inode))]).flatMap(i => fragments.filter(f => f.inode === i))
+    : shuffle(fragments);
+  if (shown.length > 0) {
+    lines.push("", " JOURNAL RESIDUE — unlinked name fragments");
+    const cells = shown.map(f => `#${f.inode} "${f.text}"`);
+    for (let i = 0; i < cells.length; i += 3) lines.push("   " + cells.slice(i, i + 3).map(c => c.padEnd(26)).join("").trimEnd());
+  }
+
   // Solution: sorted hidden file names
   const solution = hiddenFiles.map(f => f.name).sort().join(" ");
 
-  // Hints based on forensics skill
   const hints: string[] = [`${hiddenFiles.length} entries missing from inode table.`];
   if (forensics >= 30) {
     const types = hiddenFiles.map(f => f.type);
@@ -108,9 +159,13 @@ export function generateAnomalyScanChallenge(
     const allDirs = types.every(t => t === "directory");
     hints.push(allFiles ? "Missing entries are files." : allDirs ? "Missing entries are directories." : "Mix of files and directories.");
   }
+  hints.push(ordered
+    ? "Missing entries left their names in the journal, pieces in order. Rebuild them: sweep.reveal <name> ..."
+    : "Missing entries left their names in the journal, in pieces. Rebuild them: sweep.reveal <name> ...");
+  if (decoys > 0) hints.push("Some fragments belong to entries that are not missing — check the inode.");
 
-  const clampedDifficulty = Math.max(1, Math.min(5, difficulty));
-  const timeLimit = clampedDifficulty <= 3 ? 45 : 35;
+  // Rebuilding and typing long names takes longer than the old guess did.
+  const timeLimit = clampedDifficulty <= 3 ? 90 : 60;
   const maxAttempts = clampedDifficulty <= 3 ? 3 : 2;
 
   return {

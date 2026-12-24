@@ -13,7 +13,7 @@
  */
 import { globMatch } from "../../../../shared/shell";
 import { getopt } from "./getopt";
-import { BudgetExceeded, compilePattern, PatternError, type Budget, type Matcher } from "./safeRegex";
+import { BudgetExceeded, compilePattern, Paused, PatternError, type Budget, type Matcher } from "./safeRegex";
 import { EXIT_INTERRUPTED, type FsEntry, type ShellIO, type StreamCommand } from "./stream";
 
 /** Files one `grep -r` reads before it stops (each is a full permission-checked read). */
@@ -22,8 +22,13 @@ export const GREP_MAX_FILES = 200;
 export const WALK_MAX_DIRS = 200;
 /** `sort` holds its whole input; past this it refuses rather than grow without bound. */
 export const SORT_MAX_LINES = 50_000;
-/** Matcher steps one `grep` may spend in total (see safeRegex.ts). */
-export const MATCH_BUDGET = 20_000_000;
+/**
+ * Matcher steps one `grep` may spend in total (see safeRegex.ts). Sized by
+ * time: a step costs ~80 ns at worst (measured 2026-12-24), so this is ~0.4 s
+ * of CPU, spent in SLICE_STEPS pieces with the event loop free between them.
+ * It was 20M — ~2 s, held in one piece on a single long line.
+ */
+export const MATCH_BUDGET = 5_000_000;
 /** Lines between event-loop yields while iterating a file. */
 const YIELD_EVERY = 500;
 
@@ -153,12 +158,16 @@ export const grep: StreamCommand = {
       const o = getopt(argv, { flags: "icvnlLrRwFEsHhq", values: "e" });
       if (o.error) return usage(io, "grep", o.error, GREP_USAGE, 2);
       const f = o.flags;
-      const pattern = o.values.get("e") ?? o.positionals.shift();
-      if (pattern === undefined) return usage(io, "grep", null, GREP_USAGE, 2);
+      // Every -e is a pattern and a line is selected when ANY matches, as in
+      // GNU grep; without -e the first operand is the one pattern.
+      const firstOperand = o.all.has("e") ? undefined : o.positionals.shift();
+      const patterns = o.all.get("e") ?? (firstOperand === undefined ? [] : [firstOperand]);
+      if (patterns.length === 0) return usage(io, "grep", null, GREP_USAGE, 2);
 
-      let matcher: Matcher;
+      let matchers: Matcher[];
       try {
-        matcher = compilePattern(pattern, { ignoreCase: f.has("i"), fixed: f.has("F"), word: f.has("w") });
+        const opts = { ignoreCase: f.has("i"), fixed: f.has("F"), word: f.has("w") };
+        matchers = patterns.map((p) => compilePattern(p, opts));
       } catch (err) {
         if (err instanceof PatternError) {
           io.stderr.write(`grep: ${err.message}`);
@@ -189,7 +198,18 @@ export const grep: StreamCommand = {
         let n = 0;
         for await (const line of lines) {
           n++;
-          if (matcher.test(line, budget) === f.has("v")) continue;
+          let hit: boolean | Paused = false;
+          for (const matcher of matchers) {
+            hit = matcher.start(line, budget);
+            while (hit instanceof Paused) {
+              await new Promise((r) => setImmediate(r));
+              if (io.signal.aborted) throw new Interrupted();
+              budget.sinceYield = 0;
+              hit = hit.resume();
+            }
+            if (hit) break;
+          }
+          if (hit === f.has("v")) continue;
           count++;
           selected = true;
           if (f.has("q")) return true;

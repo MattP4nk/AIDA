@@ -194,12 +194,15 @@ export class SystemCommandsModule implements CommandModule {
 
       const showHidden = hasFlag(parsed, "a", "all");
       const gameSession = context.gameStateManager.getSession(context.userId);
-      const revealedFileIds = (gameSession as any)?.revealedFileIds as string[] || [];
+      // Hidden entries appear only under -a, and only once a sweep revealed
+      // them (strict A, 2026-12-24). Plain `ls` used to list the revealed
+      // ones and `ls -a` every one.
+      const revealedFileIds = gameSession?.revealedFileIds ?? [];
       const result = await context.fileService.listDirectory(
         serverId,
         context.userId,
         path,
-        showHidden,
+        showHidden ? "revealed" : "none",
         revealedFileIds,
       );
 
@@ -352,8 +355,11 @@ export class SystemCommandsModule implements CommandModule {
       // Silent on success. Real shells print nothing, and with the typewriter
       // effect every navigation was costing a line of scrollback and a beat of
       // time. The prompt already shows the cwd, so the confirmation was pure
-      // noise. (N6.) The path still rides along in `data` for the client.
-      return successResult("", { currentDirectory: result.data.path });
+      // noise. (N6.) The path still rides along in `data` for the client —
+      // as `directory.path`, the CommandData field Terminal.updateContextFromData
+      // reads. It was sent as `currentDirectory`, which nothing read, so the
+      // prompt never followed `cd` (found in the browser, 2026-12-24).
+      return successResult("", { directory: { path: result.data.path } });
     } catch (error) {
       return errorResult("Failed to change directory", error instanceof Error ? error.message : "Unknown error");
     }

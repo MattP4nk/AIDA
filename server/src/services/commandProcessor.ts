@@ -10,7 +10,7 @@ import { CommandModule, CommandContext } from "./commandModules/interface";
 import { createAllModules } from "./commandModules/registry";
 import { checkSkillRequirement } from "./commandModules/skillRequirements";
 import { TERM_WIDTH } from "./commandModules/asciiBox";
-import { formatCommandOutput } from "./commandModules/outputFormatter";
+import { formatCommandOutput, remapLineIndices } from "./commandModules/outputFormatter";
 import {
   tokenize,
   parse,
@@ -526,8 +526,11 @@ class CommandProcessor {
         };
       }
 
-      // Reformat output to fit client terminal width
+      // Reformat output to fit client terminal width. stderrLines index rows,
+      // so they follow the rows a wrap creates.
+      const beforeWrap = Array.isArray(result.output) ? result.output : String(result.output ?? "").split("\n");
       result.output = formatCommandOutput(result.output, terminalCols);
+      if (result.stderrLines) result.stderrLines = remapLineIndices(beforeWrap, result.stderrLines, terminalCols);
 
       // Add execution time and terminal ID to result
       result.executionTime = Date.now() - startTime;

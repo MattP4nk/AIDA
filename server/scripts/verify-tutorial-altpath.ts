@@ -4,7 +4,9 @@
  *
  * Drives the REAL socket path end to end:
  *   register -> authenticate -> hop home->Internet Exchange->Training Gateway
- *   (solving each first-visit connection challenge) -> ls -a -> cat -> download
+ *   (solving each first-visit connection challenge) -> cd /etc -> sweep (the
+ *   key's name rebuilt from the journal residue, as a player does) ->
+ *   sweep.reveal -> ls -a -> cat -> download
  *   -> connect Training Firewall on the discovered key.
  *
  * Asserts BOTH halves of the acceptance criterion:
@@ -19,6 +21,7 @@ import { PrismaClient } from "@prisma/client";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
 import { replyText } from "./lib/socket-command";
 import { solveHandshake } from "./lib/handshake";
+import { parseScan, permutations } from "./lib/sweep-scan";
 
 let _missionRepo: any = null;
 function missionRepo() {
@@ -81,7 +84,11 @@ async function main() {
   log("SETUP", "game session established");
 
   const inbox: string[] = [];
-  socket.on("command:result", (r: any) => inbox.push(asText(r?.output)));
+  const challenges: any[] = [];
+  socket.on("command:result", (r: any) => {
+    inbox.push(asText(r?.output));
+    if (r?.data?.challenge) challenges.push(r.data.challenge);
+  });
 
   async function run(command: string, args: string[] = [], waitMs = 3000, quiet = false): Promise<string> {
     const before = inbox.length;
@@ -203,7 +210,35 @@ async function main() {
   const gw = await connectTo("10.10.10.1", "Training Gateway");
   const reachedGateway = gw.ok;
 
-  log("STEP 2", "ls -a /etc must reveal the hidden key file");
+  // Strict A (2026-12-24): a hidden file is listed only after a sweep reveals
+  // it. The tutorial now teaches exactly this sequence.
+  log("STEP 2", "ls -a /etc hides the key until a sweep: cd /etc, sweep, rebuild the name, sweep.reveal");
+  const lsBefore = await run("ls", ["-a", "/etc"]);
+  const lsAHidesBeforeSweep = lsBefore.includes("motd") && !lsBefore.includes(".fw_maintenance.key");
+  await run("cd", ["/etc"]);
+  const sweepStart = challenges.length;
+  await run("sweep", [], 3000);
+  const sweepDeadline = Date.now() + 45000;
+  while (challenges.length === sweepStart && Date.now() < sweepDeadline) await new Promise((r) => setTimeout(r, 500));
+  const scanChallenge = challenges[sweepStart];
+  console.log(`\n[sweep challenge]\n${(scanChallenge?.displayText ?? ["(none)"]).join("\n")}\n${(scanChallenge?.hints ?? []).join("\n")}`);
+  // Which names a player must give: every hidden entry in this /etc. The
+  // harness only uses them to pick the right ordering of each inode's pieces —
+  // the pieces themselves come from the scan.
+  const gwRow = await prisma.gameServer.findFirst({ where: { name: "Training Gateway" }, select: { id: true } });
+  // /etc: the "etc" directory whose parent is the server's root node (the
+  // root has no parent; /etc itself does).
+  const etcRow = gwRow
+    ? await prisma.fileSystemNode.findFirst({ where: { serverId: gwRow.id, name: "etc", type: "directory", parent: { parentId: null } }, select: { id: true } })
+    : null;
+  const hiddenInEtc = etcRow ? (await prisma.fileSystemNode.findMany({ where: { parentId: etcRow.id, isHidden: true }, select: { name: true } })).map((r) => r.name) : [];
+  const scan = parseScan(scanChallenge?.displayText ?? []);
+  const rebuilt = scan.missing
+    .map((inode) => permutations(scan.fragments.filter((f) => f.inode === inode).map((f) => f.text)).map((x) => x.join("")).find((n) => hiddenInEtc.includes(n)))
+    .filter((n): n is string => !!n);
+  const residueRebuildsKey = rebuilt.includes(".fw_maintenance.key") && rebuilt.length === hiddenInEtc.length && hiddenInEtc.length === scan.missing.length;
+  const revealOut = await run("sweep.reveal", rebuilt);
+  const revealAccepted = /Sweep successful/.test(revealOut);
   const lsOut = await run("ls", ["-a", "/etc"]);
   const lsShowsKey = lsOut.includes(".fw_maintenance.key");
   const lsPlain = await run("ls", ["/etc"]);
@@ -258,7 +293,10 @@ async function main() {
     ["direct home->Gateway blocked", directBlocked, "adjacency rule the new hint teaches"],
     ["reached the Internet Exchange", ix.ok, "first hop — the Gateway row claims this path"],
     ["reached Training Gateway", reachedGateway, "via Internet Exchange hop"],
-    ["ls -a reveals hidden key", lsShowsKey, "the alt-path is discoverable"],
+    ["ls -a hides key before a sweep", lsAHidesBeforeSweep, "strict A: hidden until swept"],
+    ["sweep residue rebuilds the key", residueRebuildsKey, "the scan is solvable from its text"],
+    ["sweep.reveal accepts it", revealAccepted, "the tutorial's taught step works"],
+    ["ls -a shows key after the sweep", lsShowsKey, "the alt-path is discoverable"],
     ["bare ls hides it", lsHidesKey, "hidden semantics correct"],
     ["cat shows credentials hint", catHint, "player learns the file matters"],
     ["hint names Training Firewall", catNamesTarget, "player learns what it opens"],

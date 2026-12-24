@@ -1,0 +1,247 @@
+/**
+ * Phase 9 code review, decision "strict A" (maintainer, 2026-12-24): hidden
+ * files are seen only after a sweep reveals them — and the sweep that reveals
+ * them had to become solvable first.
+ *
+ *   H1  the anomaly scan (sweep, security 1-5): every missing name is in the
+ *       journal residue, in pieces, tagged with its inode; pieces / decoys by
+ *       security, order / no decoys by forensics; the tutorial's case.
+ *       Before: hidden entries showed as [MISSING] and nothing else, while
+ *       sweep.reveal demanded exact names.
+ *   H2  listing modes against a real fixture: plain `ls` never lists a hidden
+ *       file; `ls -a`, `find`, `grep -r` and Tab completion list it only once
+ *       a sweep revealed it; reading it by exact name still works. Driven
+ *       through the real modules and a real sweep + sweep.reveal.
+ *   H3  wiring and content: analyze's exact lookup sees everything; the
+ *       tutorial teaches sweep → sweep.reveal → ls -a; the forum post agrees.
+ *
+ * Fixture: one registered player; nodes in their own home, deleted by id in
+ * `finally`, the account by deleteRegisteredUsers.
+ *
+ * Needs the dev server (registration). Run: npx tsx scripts/verify-phase9-hidden-files.ts
+ */
+import "reflect-metadata";
+import { PrismaClient } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { stripComments } from "./lib/strip-comments";
+import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { parseScan, permutations } from "./lib/sweep-scan";
+
+const prisma = new PrismaClient();
+const BASE = "http://localhost:3001";
+let pass = 0, fail = 0;
+function check(n: string, ok: boolean, d = "") {
+  if (ok) { pass++; console.log(`  [PASS] ${n}${d ? ` — ${d}` : ""}`); }
+  else { fail++; console.log(`  [FAIL] ${n}${d ? ` — ${d}` : ""}`); }
+}
+const root = `${__dirname}/../../`;
+const src = (p: string) => stripComments(readFileSync(`${root}${p}`, "utf8"), p);
+
+async function main() {
+  console.log("\n=== Phase 9 — hidden files: a solvable sweep, then strict A ===");
+  const gen = await import("../src/services/fileAccessMinigameGenerator");
+
+  // ── H1 ──
+  console.log("\nH1 — the anomaly scan");
+  const mkHidden = (name: string, i: number) => ({ id: `h${i}`, name, type: "file" as const, size: 300, createdAt: new Date("2026-08-01") });
+  const mkVisible = (name: string) => ({ name, type: "file" as const, size: 200, createdAt: new Date("2026-08-01") });
+  const NAMES = [".fw_maintenance.key", ".a", ".ssh", ".bash_history", ".x9", ".vault_index.db"];
+  const VISIBLE = ["motd", "hosts", "passwd", "firewall.conf", "x"];
+  const bad: Record<string, string[]> = { missing: [], pieces: [], order: [], decoys: [], limits: [], solution: [] };
+  let trials = 0;
+  for (let difficulty = 1; difficulty <= 5; difficulty++) {
+    for (const forensics of [5, 30, 50, 70]) {
+      for (let t = 0; t < 60; t++) {
+        trials++;
+        const hiddenNames = NAMES.filter(() => Math.random() < 0.5);
+        if (hiddenNames.length === 0) hiddenNames.push(NAMES[t % NAMES.length]!);
+        const hidden = hiddenNames.map(mkHidden);
+        const visibleFiles = VISIBLE.slice(0, 1 + (t % VISIBLE.length)).map(mkVisible);
+        const c = gen.generateAnomalyScanChallenge(difficulty, hidden, visibleFiles, { forensics });
+        const p = parseScan(c.displayText);
+        const tag = `d${difficulty} f${forensics} [${hiddenNames.join(",")}]`;
+        if (p.missing.length !== hidden.length) bad.missing!.push(`${tag}: ${p.missing.length} missing rows`);
+        if (c.solution !== [...hiddenNames].sort().join(" ")) bad.solution!.push(tag);
+        // Each missing inode's own pieces rebuild exactly one of the hidden names.
+        const want = new Set(hiddenNames);
+        const rebuilt: string[] = [];
+        for (const inode of p.missing) {
+          const own = p.fragments.filter((f) => f.inode === inode).map((f) => f.text);
+          const expectPieces = (name: string) => Math.min(gen.anomalyPiecesFor(difficulty), name.length);
+          // Every ordering, at any forensics: which name the pieces make is
+          // one question, whether forensics 30+ showed them in order another.
+          // (Trying only the shown order at 30+ filed an out-of-order name as
+          // "not rebuildable", so the order check below could never fail.)
+          const candidates = permutations(own).map((x) => x.join(""));
+          const hit = candidates.find((n) => want.has(n));
+          if (!hit) { bad.pieces!.push(`${tag}: #${inode} ${JSON.stringify(own)}`); continue; }
+          if (own.length !== expectPieces(hit)) bad.pieces!.push(`${tag}: #${inode} ${own.length} pieces for ${hit}`);
+          if (forensics >= 30 && own.join("") !== hit) bad.order!.push(`${tag}: ${JSON.stringify(own)}`);
+          rebuilt.push(hit);
+        }
+        if (rebuilt.sort().join(" ") !== c.solution) bad.pieces!.push(`${tag}: rebuilt ${rebuilt.join(" ")}`);
+        // Decoys: only on inodes that are NOT missing, each a piece of that entry's name.
+        const decoys = p.fragments.filter((f) => !p.missing.includes(f.inode));
+        const wantDecoys = forensics >= 50 ? 0 : gen.anomalyDecoysFor(difficulty);
+        if (decoys.length !== wantDecoys) bad.decoys!.push(`${tag}: ${decoys.length} decoys, want ${wantDecoys}`);
+        for (const d of decoys) if (!(p.visible.get(d.inode) ?? "\u0000").includes(d.text)) bad.decoys!.push(`${tag}: decoy #${d.inode} "${d.text}" is not from that entry`);
+        const clamped = Math.max(1, Math.min(5, difficulty));
+        if (c.timeLimit !== (clamped <= 3 ? 90 : 60) || c.maxAttempts !== (clamped <= 3 ? 3 : 2)) bad.limits!.push(`${tag}: ${c.timeLimit}s ${c.maxAttempts}x`);
+      }
+    }
+  }
+  check(`every missing name is rebuildable from its own residue pieces (${trials} random scans, security 1-5 × forensics 5/30/50/70)`, bad.missing!.length === 0 && bad.pieces!.length === 0 && bad.solution!.length === 0, [...bad.missing!, ...bad.pieces!, ...bad.solution!].slice(0, 4).join(" | "));
+  check("pieces per name follow security: 2 (1-2), 3 (3-4), 4 (5) — fewer only for a shorter name", [1, 2, 3, 4, 5].map(gen.anomalyPiecesFor).join(",") === "2,2,3,3,4");
+  check("forensics 30+: a name's pieces are shown in order", bad.order!.length === 0, bad.order!.slice(0, 3).join(" | "));
+  check("decoys: 0 / 0 / 1 / 2 / 3 by security, none at forensics 50+, each tagged with a visible entry and cut from its name",
+    bad.decoys!.length === 0 && [1, 2, 3, 4, 5].map(gen.anomalyDecoysFor).join(",") === "0,0,1,2,3", bad.decoys!.slice(0, 3).join(" | "));
+  check("time limit 90s (security ≤3) / 60s, attempts 3 / 2", bad.limits!.length === 0, bad.limits!.slice(0, 3).join(" | "));
+  // The tutorial's case, exactly: the Training Gateway's /etc for a new player.
+  const tut = gen.generateAnomalyScanChallenge(1, [mkHidden(".fw_maintenance.key", 0)], ["motd", "hosts", "passwd"].map(mkVisible), { forensics: 5 });
+  const tp = parseScan(tut.displayText);
+  const tutOwn = tp.fragments.map((f) => f.text);
+  check("the tutorial's case (security 1, forensics 5): two pieces, no decoys, and one of their two orders is .fw_maintenance.key",
+    tp.missing.length === 1 && tp.fragments.length === 2 && tp.fragments.every((f) => f.inode === tp.missing[0])
+      && permutations(tutOwn).some((x) => x.join("") === ".fw_maintenance.key") && !tutOwn.includes(".fw_maintenance.key"),
+    tut.displayText.slice(-3).join(" ⏎ "));
+  check("the scan's hints say what the residue is and how to answer", tut.hints.some((h) => /journal/.test(h) && /sweep\.reveal/.test(h)), tut.hints.join(" | "));
+
+  // ── H2 ──
+  console.log("\nH2 — what lists a hidden file, before and after a sweep");
+  const tag = `p9h${Date.now().toString(36)}`;
+  const reg = await fetch(`${BASE}/api/auth/register`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: tag, email: `${tag}@fixture.invalid`, password: randomUUID() + "Aa1!" }),
+  });
+  const regBody: any = await reg.json();
+  const me: string | undefined = regBody?.user?.id;
+  check("PRECONDITION: fixture player registered", !!me, `${reg.status}`);
+  const nodeIds: string[] = [];
+  try {
+    if (!me) throw new Error("no fixture player");
+    const { homeServerId } = await prisma.user.findUniqueOrThrow({ where: { id: me }, select: { homeServerId: true } });
+    const home = homeServerId!;
+    const myDir = await prisma.fileSystemNode.findFirstOrThrow({ where: { serverId: home, name: tag, type: "directory" } });
+    const base = `/home/${tag}`;
+    const SECRET = `tok_${randomUUID().slice(0, 8)}`;
+    const mk = async (name: string, isHidden: boolean, content: string) => {
+      const n = await prisma.fileSystemNode.create({
+        data: { serverId: home, parentId: myDir.id, name, type: "file", content, size: content.length,
+          permissions: { owner: 15, faction: 0, others: 0 }, createdBy: me, isHidden },
+      });
+      nodeIds.push(n.id);
+      return n;
+    };
+    const hiddenNode = await mk(".stash_notes", true, `pin ${SECRET}\n`);
+    await mk("plain_notes.txt", false, "nothing here\n");
+
+    const { setupContainer, getService } = await import("../src/di/container");
+    const TOKENS = await import("../src/di/tokens");
+    const { Server: SocketIOServer } = await import("socket.io");
+    const loggerMod: any = await import("../src/logger");
+    setupContainer(new SocketIOServer() as any, prisma as any, (loggerMod.default ?? loggerMod) as any);
+    const fs = getService<any>(TOKENS.FILE_SERVICE);
+    const progress = getService<any>(TOKENS.PLAYER_PROGRESS_REPOSITORY);
+    const emitted: any[] = [];
+    const session: any = { userId: me, currentServerId: home, currentDirectory: base, homeServerId: home, terminals: [] };
+    const ctx: any = {
+      userId: me, fileService: fs, playerProgress: progress, terminalWidth: 120,
+      gameStateManager: { getSession: () => session },
+      io: { to: () => ({ emit: (_e: string, p: any) => emitted.push(p) }) },
+    };
+    const sys: any = new (await import("../src/services/commandModules/systemCommands")).SystemCommandsModule();
+    const text: any = new (await import("../src/services/commandModules/textCommands")).TextCommandsModule();
+    const files: any = new (await import("../src/services/commandModules/fileAccessCommands")).FileAccessCommandsModule();
+    const { completeLine } = await import("../src/services/shellCompletion");
+    const exec = async (mod: any, command: string, args: string[]) => {
+      const r = await mod.execute({ command, args }, ctx);
+      return { ...r, text: Array.isArray(r.output) ? r.output.join("\n") : String(r.output ?? "") };
+    };
+    const deps: any = {
+      gameStateManager: ctx.gameStateManager, fileService: fs,
+      topology: { knownServerIps: async () => [] }, memory: { getGameProcesses: () => [] },
+      shop: { getAllItems: async () => [], getPlayerInventory: async () => [] },
+    };
+    const complete = async (line: string) => (await completeLine(deps, me, line, line.length)).candidates.map((c: any) => c.value ?? c.text ?? String(c));
+
+    const look = async () => ({
+      ls: (await exec(sys, "ls", [base])).text,
+      lsA: (await exec(sys, "ls", ["-a", base])).text,
+      find: (await exec(text, "find", [base])).text,
+      grepR: (await exec(text, "grep", ["-rl", SECRET, base])).text,
+      tab: (await complete(`cat ${base}/.st`)).join(" "),
+    });
+    const before = await look();
+    check("before a sweep: ls, ls -a, find and grep -r list no hidden file, and Tab does not complete it",
+      before.ls.includes("plain_notes.txt") && !before.ls.includes(".stash_notes") && !before.lsA.includes(".stash_notes")
+        && before.find.includes("plain_notes.txt") && !before.find.includes(".stash_notes") && !before.grepR.includes(".stash_notes") && before.tab === "",
+      JSON.stringify(before));
+    const byName = await exec(sys, "cat", [`${base}/.stash_notes`]);
+    check("…but its exact name still opens it: knowing the name is the reward", byName.success && byName.text.includes(SECRET), byName.text.slice(0, 80));
+
+    // A real sweep, read and answered the way a player does.
+    await files.executeSweep(ctx, home, base, 5);
+    const sent = emitted.filter((p) => p?.data?.challenge).pop()?.data?.challenge;
+    check("PRECONDITION: the sweep sent a challenge", !!sent && Array.isArray(sent.displayText), JSON.stringify(emitted.at(-1)?.output ?? "").slice(0, 120));
+    const scan = parseScan(sent?.displayText ?? []);
+    const realHidden = (await prisma.fileSystemNode.findMany({ where: { parentId: myDir.id, isHidden: true }, select: { name: true } })).map((r) => r.name);
+    const answers: string[] = [];
+    for (const inode of scan.missing) {
+      const own = scan.fragments.filter((f) => f.inode === inode).map((f) => f.text);
+      const hit = permutations(own).map((x) => x.join("")).find((n) => realHidden.includes(n));
+      if (hit) answers.push(hit);
+    }
+    check("the residue rebuilds every hidden name in the directory", answers.length === realHidden.length && realHidden.length >= 1, `${answers.join(" ")} / ${realHidden.join(" ")}`);
+    const reveal = await exec(files, "sweep.reveal", answers);
+    check("sweep.reveal accepts the rebuilt names and points at ls -a", reveal.success && /ls -a/.test(reveal.text) && (session.revealedFileIds ?? []).includes(hiddenNode.id), reveal.text.split("\n")[0]);
+
+    const after = await look();
+    check("after the sweep: ls -a, find, grep -r and Tab see it; plain ls still does not",
+      after.lsA.includes(".stash_notes") && after.find.includes(`${base}/.stash_notes`) && after.grepR.includes(".stash_notes")
+        && after.tab.includes(".stash_notes") && !after.ls.includes(".stash_notes"),
+      JSON.stringify(after));
+    check("listDirectory modes: none hides, revealed needs the id, all shows (analyze's exact lookup)",
+      !(await fs.listDirectory(home, me, base, "none", [hiddenNode.id])).data.entries.some((e: any) => e.name === ".stash_notes")
+        && !(await fs.listDirectory(home, me, base, "revealed", [])).data.entries.some((e: any) => e.name === ".stash_notes")
+        && (await fs.listDirectory(home, me, base, "revealed", [hiddenNode.id])).data.entries.some((e: any) => e.name === ".stash_notes")
+        && (await fs.listDirectory(home, me, base, "all")).data.entries.some((e: any) => e.name === ".stash_notes"));
+    const parentLs = await fs.listDirectory(home, me, "/home", "none");
+    const parentLsRevealed = await fs.listDirectory(home, me, "/home", "revealed", [hiddenNode.id]);
+    const countOf = (r: any) => r.data.entries.find((e: any) => e.name === tag)?.childCount;
+    check("a directory's child count follows the same rule (the hidden file counts only once revealed)",
+      typeof countOf(parentLs) === "number" && countOf(parentLsRevealed) === countOf(parentLs) + 1, `${countOf(parentLs)} → ${countOf(parentLsRevealed)}`);
+  } catch (err) {
+    check("H2 ran without throwing", false, String(err instanceof Error ? err.stack : err).slice(0, 400));
+  } finally {
+    for (const id of nodeIds) {
+      try { await prisma.fileSystemNode.delete({ where: { id } }); }
+      catch (err) { check(`cleanup: delete fixture node ${id}`, false, String(err)); }
+    }
+  }
+
+  // ── H3 ──
+  console.log("\nH3 — wiring and content");
+  const fileCmds = src("server/src/services/commandModules/fileCommands.ts");
+  check("analyze finds its target by exact name with every entry, hidden included (\"all\")", /listDirectory\(\s*serverId,\s*context\.userId,\s*dir,\s*"all",?\s*\)/.test(fileCmds));
+  const sysCmds = src("server/src/services/commandModules/systemCommands.ts");
+  check("ls: -a lists what a sweep revealed, plain ls never lists hidden entries", /showHidden \? "revealed" : "none"/.test(sysCmds));
+  const view = src("server/src/services/commandModules/fileView.ts");
+  check("find / grep -r list through listDirectory as ls -a does (revealed only)", /listDirectory\(serverId, context\.userId, path, "revealed", revealedFileIds\(context\)\)/.test(view));
+  const tutorial = readFileSync(`${root}server/src/services/tutorialService.ts`, "utf8");
+  check("the tutorial teaches sweep → sweep.reveal → ls -a for the gateway's hidden key",
+    /'sweep'/.test(tutorial) && /'sweep\.reveal/.test(tutorial) && /'ls -a'/.test(tutorial) && !/try 'ls -a' inside \/etc to see everything/.test(tutorial));
+  const forum = readFileSync(`${root}server/src/content/forumThreads.ts`, "utf8");
+  check("the forum tip about hidden .ssh directories says to sweep first", /sweep/.test(forum.split("\n").find((l) => l.includes("hidden .ssh")) ?? ""));
+
+  console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);
+}
+
+main()
+  .catch((err) => { console.error(err); fail++; console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`); })
+  .finally(async () => {
+    try { await deleteRegisteredUsers(prisma); }
+    catch (err) { console.error("cleanup: deleteRegisteredUsers failed", err); process.exitCode = 1; }
+    await prisma.$disconnect();
+    process.exit(fail > 0 ? 1 : (process.exitCode ?? 0));
+  });

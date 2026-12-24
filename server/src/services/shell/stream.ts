@@ -49,7 +49,10 @@ export interface ShellIO {
   stdout: LineSink;
   stderr: LineSink;
   fs: ShellFs;
-  /** Ctrl+C, kill, timeout. Long loops check it. */
+  /**
+   * Stops the command; long loops check it. Today only runStandalone's time
+   * limit fires it — Ctrl+C and kill arrive with the pipeline executor (step 5).
+   */
   signal: AbortSignal;
 }
 
@@ -62,6 +65,17 @@ export interface StreamCommand {
 
 /** Exit code for a command stopped by its signal, as a shell reports SIGINT. */
 export const EXIT_INTERRUPTED = 130;
+
+/** Exit code for a command that ran out of time, as GNU `timeout` reports it. */
+export const EXIT_TIMED_OUT = 124;
+
+/**
+ * How long one standalone text command may run. Every loop checks the signal,
+ * so this bounds a `grep -r` that reads 200 slow files, not just CPU — the
+ * signal used to be a fresh AbortController nothing could ever fire
+ * (code review, 2026-12-24).
+ */
+export const STANDALONE_TIME_LIMIT_MS = 10_000;
 
 /**
  * A standalone run returns at most this many lines. Output is otherwise
@@ -78,22 +92,45 @@ export const MAX_OUTPUT_LINES = 2000;
  * terminal shows them. `exitCode` is the command's own (grep tells "no
  * match", 1, from "trouble", 2); `success` is exit code 0.
  */
-export async function runStandalone(cmd: StreamCommand, argv: string[], fs: ShellFs): Promise<CommandResult> {
+export async function runStandalone(
+  cmd: StreamCommand,
+  argv: string[],
+  fs: ShellFs,
+  opts: { timeLimitMs?: number } = {},
+): Promise<CommandResult> {
+  const limitMs = opts.timeLimitMs ?? STANDALONE_TIME_LIMIT_MS;
   const lines: string[] = [];
+  /** Output rows (a line may hold newlines) written by stderr. */
+  const stderrLines: number[] = [];
+  let rows = 0;
   let dropped = 0;
-  const sink: LineSink = {
+  const push = (line: string, fromStderr: boolean) => {
+    const n = line.split("\n").length;
+    if (fromStderr) for (let k = 0; k < n; k++) stderrLines.push(rows + k);
+    rows += n;
+    lines.push(line);
+  };
+  const sinkFor = (fromStderr: boolean): LineSink => ({
     write(line) {
-      if (lines.length < MAX_OUTPUT_LINES) lines.push(line);
+      if (lines.length < MAX_OUTPUT_LINES) push(line, fromStderr);
       else dropped++;
     },
-  };
-  const code = await cmd.run(argv, {
-    stdin: null,
-    stdout: sink,
-    stderr: sink,
-    fs,
-    signal: new AbortController().signal,
   });
-  if (dropped > 0) lines.push(`[${dropped} more line${dropped === 1 ? "" : "s"} not shown]`);
-  return { success: code === 0, exitCode: code, output: lines.join("\n"), timestamp: new Date() };
+  const stdout = sinkFor(false);
+  const stderr = sinkFor(true);
+  const timer = new AbortController();
+  const handle = setTimeout(() => timer.abort(), limitMs);
+  let code: number;
+  try {
+    code = await cmd.run(argv, { stdin: null, stdout, stderr, fs, signal: timer.signal });
+  } finally {
+    clearTimeout(handle);
+  }
+  // Both trailers bypass the cap: they say what the cap and the clock hid.
+  if (dropped > 0) push(`[${dropped} more line${dropped === 1 ? "" : "s"} not shown]`, false);
+  if (timer.signal.aborted) {
+    push(`${cmd.name}: stopped after ${limitMs / 1000}s (time limit)`, true);
+    code = EXIT_TIMED_OUT;
+  }
+  return { success: code === 0, exitCode: code, output: lines.join("\n"), stderrLines, timestamp: new Date() };
 }

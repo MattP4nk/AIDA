@@ -182,7 +182,7 @@ const TUTORIAL_STEPS: TutorialStepDefinition[] = [
     // requirement, because `hack` is gated at Hacking 20 and players arrive here
     // with the starting 10. Leading with brute force sent every new player into
     // a hard "Insufficient Hacking skill" wall on the step's headline advice.
-    hint: "From home, 'connect 10.0.0.1' to reach the Internet Exchange, then 'connect 10.10.10.1' for the Training Gateway. Look for hidden credential files there ('ls -a' in /etc) and 'download' what you find — that key opens the Training Firewall. Once your Hacking skill reaches 20 you can also force it with 'hack 10.10.10.30'.",
+    hint: "From home, 'connect 10.0.0.1' to reach the Internet Exchange, then 'connect 10.10.10.1' for the Training Gateway. Its /etc holds a hidden credential file: 'cd /etc', then 'sweep' — rebuild the missing names from the journal fragments and answer with all of them: 'sweep.reveal <name> <name>' — then 'ls -a' shows them. 'download' it: that key opens the Training Firewall. Once your Hacking skill reaches 20 you can also force it with 'hack 10.10.10.30'.",
     architectMail: {
       subject: "Training Assignment: Breach Protocol",
       content:
@@ -190,7 +190,7 @@ const TUTORIAL_STEPS: TutorialStepDefinition[] = [
         "Not every server welcomes visitors. Some require force — or the right key.\n\n" +
         "OBJECTIVE: Breach the Training Firewall (10.10.10.30).\n\n" +
         "Two approaches:\n" +
-        "  1. CREDENTIALS — Explore the Training Gateway. Sysadmins leave keys in config files. Hidden files won't show in a normal 'ls' — try 'ls -a' inside /etc to see everything, then 'download' what you find. Start here: it needs no skill you don't already have.\n" +
+        "  1. CREDENTIALS — Explore the Training Gateway. Sysadmins leave keys in config files. Hidden files don't show in a listing until you find them: 'cd /etc', run 'sweep', piece the missing names back together from the journal fragments it shows, and answer with every one: 'sweep.reveal <name> ...'. Then 'ls -a' lists what you uncovered — 'download' it. Start here: it needs no skill you don't already have.\n" +
         "  2. BRUTE FORCE — 'hack 10.10.10.30' cracks straight through, but the tooling needs Hacking 20 and you're starting at 10. Check 'skills' to see where you stand.\n\n" +
         "Either way in counts. The best hackers use whichever door is open.\n\n" +
         "— The Architect",

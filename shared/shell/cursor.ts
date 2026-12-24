@@ -31,6 +31,12 @@ export interface CursorContext {
   argIndex: number;
   /** The cursor is on the target of `>`, `>>` or `<`: always a path. */
   redirect: boolean;
+  /**
+   * The word just before the cursor's word in the same simple command, as
+   * written (unquoted); null when there is none or it is an operator. Lets
+   * completion see that `find -name <Tab>` is a pattern, not a path.
+   */
+  prevWord: string | null;
   word: CursorWord;
 }
 
@@ -113,6 +119,7 @@ export function cursorContext(line: string, cursor: number): CursorContext | nul
     command,
     argIndex: command === null || onFlag || redirect ? -1 : positionals,
     redirect,
+    prevWord: prev && prev.type === "WORD" ? wordText(prev.word!) : null,
     word,
   };
 }

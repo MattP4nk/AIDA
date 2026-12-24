@@ -34,6 +34,32 @@ export class BudgetExceeded extends Error {
 
 export interface Budget {
   steps: number;
+  /**
+   * Steps spent since the caller last let the event loop run. `start()`
+   * pauses once this reaches SLICE_STEPS; the caller yields, zeroes it, and
+   * resumes. Charged alongside `steps`.
+   */
+  sinceYield?: number;
+}
+
+/**
+ * Steps between event-loop yields (≈ a few ms). The total budget bounds how
+ * much CPU one grep may use; the slice bounds how long it holds the loop in
+ * one go — a single long line used to be matched without ever yielding.
+ */
+export const SLICE_STEPS = 25_000;
+
+/**
+ * What starting a line costs, in steps. A line's setup is a fixed ~2 µs
+ * whatever the pattern — ~25 state visits at ~80 ns — and charging it 1 let a
+ * file of empty lines run ~7× longer per step than any other input
+ * (measured 2026-12-24).
+ */
+export const LINE_STEPS = 25;
+
+/** A match that stopped to let the event loop run. Call `resume()` after yielding. */
+export class Paused {
+  constructor(readonly resume: () => boolean | Paused) {}
 }
 
 export interface MatchOptions {
@@ -45,8 +71,14 @@ export interface MatchOptions {
 }
 
 export interface Matcher {
-  /** True when some substring of `line` matches. Charges `budget.steps`. */
+  /** True when some substring of `line` matches. Charges `budget.steps`. Never pauses. */
   test(line: string, budget: Budget): boolean;
+  /**
+   * Like `test`, but returns a `Paused` at a position boundary once
+   * `budget.sinceYield` reaches SLICE_STEPS (see Budget). For callers that
+   * can await — grep.
+   */
+  start(line: string, budget: Budget): boolean | Paused;
 }
 
 // ── AST ──────────────────────────────────────────────────────────────────
@@ -380,12 +412,12 @@ export function compilePattern(pattern: string, opts: MatchOptions = {}): Matche
   const literal = opts.word ? null : literalText(ast);
   if (literal !== null) {
     const needle = opts.ignoreCase ? literal.toLowerCase() : literal;
-    return {
-      test(line, budget) {
-        charge(budget, line.length + 1);
-        return (opts.ignoreCase ? line.toLowerCase() : line).includes(needle);
-      },
+    const test = (line: string, budget: Budget): boolean => {
+      charge(budget, line.length + LINE_STEPS);
+      return (opts.ignoreCase ? line.toLowerCase() : line).includes(needle);
     };
+    // `includes` is native and linear; a line is one slice however long.
+    return { test, start: test };
   }
 
   if (opts.ignoreCase) ast = withCase(ast);
@@ -396,11 +428,30 @@ export function compilePattern(pattern: string, opts: MatchOptions = {}): Matche
   const compiler = new Compiler();
   const start = compiler.compile(ast, 0);
   const states = compiler.states;
-  return { test: (line, budget) => simulate(states, start, line, budget) };
+  // One mark table per matcher, reused for every line: generations keep
+  // climbing across lines, so no per-line allocation or fill. (A fresh
+  // `Int32Array(states.length).fill(-1)` per line was uncharged work — a
+  // 4000-state pattern over a million empty lines filled 16 GB for free.)
+  const run: Run = { mark: new Int32Array(states.length).fill(-1), gen: 0 };
+  return {
+    test: (line, budget) => {
+      let r = simulate(states, start, line, budget, run, false);
+      while (r instanceof Paused) r = r.resume();
+      return r;
+    },
+    start: (line, budget) => simulate(states, start, line, budget, run, true),
+  };
+}
+
+interface Run {
+  mark: Int32Array;
+  /** The last generation used; each position of each line takes the next. */
+  gen: number;
 }
 
 function charge(budget: Budget, n: number): void {
   budget.steps -= n;
+  budget.sinceYield = (budget.sinceYield ?? 0) + n;
   if (budget.steps < 0) throw new BudgetExceeded();
 }
 
@@ -408,44 +459,81 @@ function charge(budget: Budget, n: number): void {
  * Unanchored search: a thread is started at every position, and the live set
  * advances one character at a time. `mark` de-duplicates states per position,
  * which also stops epsilon cycles from `(a*)*` looping.
+ *
+ * EVERY state visit is charged — the epsilon closure's split/assert states
+ * included. Charging only the char states let `(\b|\B){1000}x` (≈3000 epsilon
+ * states, one char state) walk ~300M states over a 100 KB line on a budget
+ * that saw 2 per position (code review, 2026-12-24). Each line also costs
+ * LINE_STEPS, so empty lines are not free.
  */
-function simulate(states: State[], start: number, line: string, budget: Budget): boolean {
-  const mark = new Int32Array(states.length).fill(-1);
+function simulate(
+  states: State[],
+  start: number,
+  line: string,
+  budget: Budget,
+  run: Run,
+  pausable: boolean,
+): boolean | Paused {
+  const mark = run.mark;
+  // Generations are positions offset by where this line starts. Before they
+  // could overflow int32 the table is reset — once per ~2 billion positions.
+  if (run.gen > 0x7fff0000 - line.length) {
+    mark.fill(-1);
+    run.gen = 0;
+  }
+  const base = run.gen + 1;
+  run.gen = base + line.length;
+  charge(budget, LINE_STEPS);
   let current: number[] = [];
   let next: number[] = [];
 
   const add = (list: number[], s: number, i: number, gen: number): boolean => {
     const stack = [s];
-    while (stack.length > 0) {
-      const id = stack.pop()!;
-      if (mark[id] === gen) continue;
-      mark[id] = gen;
-      const st = states[id]!;
-      if (st.k === "match") return true;
-      if (st.k === "split") {
-        stack.push(st.b, st.a);
-      } else if (st.k === "assert") {
-        if (assertHolds(st.kind, line, i)) stack.push(st.out);
-      } else {
-        list.push(id);
+    let visited = 0;
+    try {
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        if (mark[id] === gen) continue;
+        mark[id] = gen;
+        visited++;
+        const st = states[id]!;
+        if (st.k === "match") return true;
+        if (st.k === "split") {
+          stack.push(st.b, st.a);
+        } else if (st.k === "assert") {
+          if (assertHolds(st.kind, line, i)) stack.push(st.out);
+        } else {
+          list.push(id);
+        }
       }
+      return false;
+    } finally {
+      charge(budget, visited);
     }
-    return false;
   };
 
-  for (let i = 0; ; i++) {
-    // Generation i marks states reached at position i; `current` may already
-    // hold threads carried over from i-1, so the fresh start shares the marks.
-    if (add(current, start, i, i)) return true;
-    if (i === line.length) break;
-    charge(budget, current.length + 1);
-    const ch = line[i]!;
-    next.length = 0;
-    for (const id of current) {
-      const st = states[id] as { k: "char"; test: CharTest; out: number };
-      if (st.test(ch) && add(next, st.out, i + 1, i + 1)) return true;
+  let i = 0;
+  // Resumable: a pause returns before position i's work, so resuming re-enters
+  // the loop at the same i (the increment runs only at the end of an
+  // iteration). The positions' generations were reserved above, so no other
+  // line can reuse them while this one is paused.
+  const step = (): boolean | Paused => {
+    for (; ; i++) {
+      if (pausable && (budget.sinceYield ?? 0) >= SLICE_STEPS) return new Paused(step);
+      // Generation base+i marks states reached at position i; `current` may
+      // already hold threads carried over from i-1, so the fresh start shares
+      // the marks.
+      if (add(current, start, i, base + i)) return true;
+      if (i === line.length) return false;
+      charge(budget, current.length + 1);
+      const ch = line[i]!;
+      next.length = 0;
+      for (const id of current) {
+        const st = states[id] as { k: "char"; test: CharTest; out: number };
+        if (st.test(ch) && add(next, st.out, i + 1, base + i + 1)) return true;
+      }
+      [current, next] = [next, current];
     }
-    [current, next] = [next, current];
-  }
-  return false;
+  };
+  return step();
 }

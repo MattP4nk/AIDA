@@ -180,6 +180,11 @@ export async function fileReadRewards(
   return out;
 }
 
+/** The hidden nodes this player's sweeps have revealed (see PlayerSession.revealedFileIds). */
+export function revealedFileIds(context: CommandContext): string[] {
+  return getSession(context)?.revealedFileIds ?? [];
+}
+
 /** fileService error codes → the wording a shell uses. */
 const SHELL_MESSAGE: Record<string, string> = {
   NOT_FOUND: "No such file or directory",
@@ -238,8 +243,9 @@ export function playerShellFs(context: CommandContext, serverId: string, cwd: st
     },
 
     async list(path) {
-      // Hidden entries included: `find` and `grep -r` see what `ls -a` sees.
-      const r = await fs.listDirectory(serverId, context.userId, path, true);
+      // `find` and `grep -r` see what `ls -a` sees: hidden entries only once a
+      // sweep revealed them (strict A). They listed every hidden file before.
+      const r = await fs.listDirectory(serverId, context.userId, path, "revealed", revealedFileIds(context));
       if (!r.success) return failure(r);
       const entries = (r.data?.entries ?? []) as Array<{ name: string; type: "file" | "directory" }>;
       return { ok: true, value: entries.map((e) => ({ name: e.name, type: e.type })) };

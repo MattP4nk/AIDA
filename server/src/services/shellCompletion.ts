@@ -64,10 +64,25 @@ export interface CompletionDeps {
   shop: Pick<ShopService, "getAllItems" | "getPlayerInventory">;
 }
 
+/**
+ * Options whose NEXT word is a value — a pattern, a number, a type — never a
+ * path. The word after one completes as nothing: `find -name <Tab>` used to
+ * fill in a directory (`find -name logs/`), and `head -n <Tab>` a file
+ * (code review, 2026-12-24). Only the separate form: `-n5` is one word.
+ */
+export const VALUE_OPTIONS: Record<string, readonly string[]> = {
+  grep: ["-e"],
+  head: ["-n"],
+  tail: ["-n"],
+  sort: ["-k", "-t"],
+  find: ["-name", "-iname", "-type", "-maxdepth", "-mindepth"],
+};
+
 /** The kind of the argument the cursor is on, or null when there is nothing to complete. */
 export function argKindAt(ctx: CursorContext): ArgKind | null {
   if (ctx.redirect) return "path";
   if (!ctx.command || ctx.argIndex < 0) return null;
+  if (ctx.prevWord !== null && VALUE_OPTIONS[ctx.command]?.includes(ctx.prevWord)) return null;
   const spec = ARG_KINDS[ctx.command];
   if (!spec) return null;
   if (typeof spec === "string") return spec;
@@ -133,8 +148,8 @@ async function completePath(deps: CompletionDeps, userId: string, word: string, 
   const base = word.slice(slash + 1);
   const dir = dirPart === "" ? currentDir : resolvePath(dirPart, currentDir);
 
-  const revealed = ((session as { revealedFileIds?: string[] }).revealedFileIds) ?? [];
-  const listed = await deps.fileService.listDirectory(serverId, userId, dir, base.startsWith("."), revealed);
+  const revealed = session.revealedFileIds ?? [];
+  const listed = await deps.fileService.listDirectory(serverId, userId, dir, base.startsWith(".") ? "revealed" : "none", revealed);
   if (!listed.success) return [];
   const entries = ((listed.data as { entries?: Array<{ name: string; type: string }> } | undefined)?.entries) ?? [];
   return entries
