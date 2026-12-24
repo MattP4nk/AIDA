@@ -164,7 +164,7 @@ export class FileAccessCommandsModule implements CommandModule {
 
     // Query hidden files in this directory
     const { hidden: hiddenNodes, visible: visibleNodes } =
-      await context.fileService.listChildrenByVisibility(dirResult.nodeId);
+      await context.fileService.listChildrenByVisibility(dirResult.nodeId, context.userId);
 
     if (hiddenNodes.length === 0) {
       this.emitResult(context, true, "Sweep complete. No hidden anomalies detected in this directory.");
@@ -262,10 +262,13 @@ export class FileAccessCommandsModule implements CommandModule {
     const correct = validateSweepAnswer(sweepSession.challenge, answer);
 
     if (correct) {
-      // Store revealed file IDs in the player's session
-      const session = context.gameStateManager.getSession(context.userId);
-      if (session) {
-        session.revealedFileIds = [...new Set([...(session.revealedFileIds ?? []), ...sweepSession.hiddenFileIds])];
+      // Persisted, not on the session: the session dies with the last socket,
+      // and a page reload forgot every reveal (code review, 2026-12-24).
+      try {
+        await context.fileService.markRevealed(context.userId, sweepSession.hiddenFileIds);
+      } catch (err) {
+        logger.error({ err, userId: context.userId }, "fileAccessCommands.handleSweepReveal: could not record the reveal");
+        return errorResult("Sweep solved, but the reveal could not be recorded. Run 'sweep.reveal' again.");
       }
 
       // MD8: relative to forensics (was a flat 5 + difficulty).

@@ -26,6 +26,9 @@ import {
 // Architect Briefing Mail — sent once per player on first challenge
 // ═══════════════════════════════════════════════════════════════════
 
+/** How long an ended challenge stays readable for result reporting. */
+export const SESSION_LINGER_MS = 5000;
+
 const CONNECTION_BRIEFING_SUBJECT = "Network Security Protocols";
 const CONNECTION_BRIEFING_CONTENT = `Operative,
 
@@ -299,7 +302,16 @@ export class ConnectionChallengeService {
     const timer = this.sessionTimers.get(userId);
     if (timer) clearTimeout(timer);
     this.sessionTimers.delete(userId);
-    // Keep session briefly for result reporting, then remove
-    setTimeout(() => this.activeSessions.delete(userId), 5000);
+    // Keep session briefly for result reporting, then remove — THIS session
+    // only. The delete was by user, so a challenge started within 5 s of the
+    // last one ending (the next hop's `connect`, or re-running `connect`, which
+    // aborts the old one) was deleted under the player: `handshake.ack` then
+    // said "No active connection challenge" with the panel still counting
+    // down (found in the browser, 2026-12-24).
+    const ended = this.activeSessions.get(userId);
+    const linger = setTimeout(() => {
+      if (this.activeSessions.get(userId) === ended) this.activeSessions.delete(userId);
+    }, SESSION_LINGER_MS);
+    (linger as NodeJS.Timeout & { unref?: () => void }).unref?.();
   }
 }

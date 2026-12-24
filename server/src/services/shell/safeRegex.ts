@@ -57,6 +57,16 @@ export const SLICE_STEPS = 25_000;
  */
 export const LINE_STEPS = 25;
 
+/**
+ * The literal path (`includes`) in the same units: a line costs ~20 ns — about
+ * one NFA step (~24 ns) — plus ~0.05 ns a character (0.19 under -i), so one
+ * step per line plus one per 64 characters, still ~2× the -i cost (measured
+ * 2026-12-24). It was charged `length + LINE_STEPS`, NFA rates for work that
+ * is ~100× cheaper, so a plain-word `grep -r` ran out of budget long before
+ * any regex would have (code review, 2026-12-24).
+ */
+export const LITERAL_CHARS_PER_STEP = 64;
+
 /** A match that stopped to let the event loop run. Call `resume()` after yielding. */
 export class Paused {
   constructor(readonly resume: () => boolean | Paused) {}
@@ -413,7 +423,7 @@ export function compilePattern(pattern: string, opts: MatchOptions = {}): Matche
   if (literal !== null) {
     const needle = opts.ignoreCase ? literal.toLowerCase() : literal;
     const test = (line: string, budget: Budget): boolean => {
-      charge(budget, line.length + LINE_STEPS);
+      charge(budget, 1 + Math.ceil(line.length / LITERAL_CHARS_PER_STEP));
       return (opts.ignoreCase ? line.toLowerCase() : line).includes(needle);
     };
     // `includes` is native and linear; a line is one slice however long.
@@ -449,9 +459,14 @@ interface Run {
   gen: number;
 }
 
-function charge(budget: Budget, n: number): void {
+/** Deduct without throwing: the overrun surfaces at the next `charge`. */
+function spend(budget: Budget, n: number): void {
   budget.steps -= n;
   budget.sinceYield = (budget.sinceYield ?? 0) + n;
+}
+
+function charge(budget: Budget, n: number): void {
+  spend(budget, n);
   if (budget.steps < 0) throw new BudgetExceeded();
 }
 
@@ -490,26 +505,30 @@ function simulate(
   const add = (list: number[], s: number, i: number, gen: number): boolean => {
     const stack = [s];
     let visited = 0;
-    try {
-      while (stack.length > 0) {
-        const id = stack.pop()!;
-        if (mark[id] === gen) continue;
-        mark[id] = gen;
-        visited++;
-        const st = states[id]!;
-        if (st.k === "match") return true;
-        if (st.k === "split") {
-          stack.push(st.b, st.a);
-        } else if (st.k === "assert") {
-          if (assertHolds(st.kind, line, i)) stack.push(st.out);
-        } else {
-          list.push(id);
-        }
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (mark[id] === gen) continue;
+      mark[id] = gen;
+      visited++;
+      const st = states[id]!;
+      if (st.k === "match") {
+        // The work is done and the line matched: the match stands, and the
+        // overrun (if any) stops the NEXT line. Charging in a `finally` threw
+        // over this return and turned a found match into "pattern too
+        // expensive" (code review, 2026-12-24).
+        spend(budget, visited);
+        return true;
       }
-      return false;
-    } finally {
-      charge(budget, visited);
+      if (st.k === "split") {
+        stack.push(st.b, st.a);
+      } else if (st.k === "assert") {
+        if (assertHolds(st.kind, line, i)) stack.push(st.out);
+      } else {
+        list.push(id);
+      }
     }
+    charge(budget, visited);
+    return false;
   };
 
   let i = 0;

@@ -37,6 +37,11 @@ export interface CursorContext {
    * completion see that `find -name <Tab>` is a pattern, not a path.
    */
   prevWord: string | null;
+  /**
+   * A `--` came before the cursor's word: every word from there on is an
+   * operand, never an option — `grep -- -e <Tab>` is a file, not -e's pattern.
+   */
+  afterDashes: boolean;
   word: CursorWord;
 }
 
@@ -120,6 +125,7 @@ export function cursorContext(line: string, cursor: number): CursorContext | nul
     argIndex: command === null || onFlag || redirect ? -1 : positionals,
     redirect,
     prevWord: prev && prev.type === "WORD" ? wordText(prev.word!) : null,
+    afterDashes,
     word,
   };
 }

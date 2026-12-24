@@ -193,17 +193,14 @@ export class SystemCommandsModule implements CommandModule {
       const path = resolvePath(parsed.positionals[0] || currentDir, currentDir);
 
       const showHidden = hasFlag(parsed, "a", "all");
-      const gameSession = context.gameStateManager.getSession(context.userId);
       // Hidden entries appear only under -a, and only once a sweep revealed
       // them (strict A, 2026-12-24). Plain `ls` used to list the revealed
       // ones and `ls -a` every one.
-      const revealedFileIds = gameSession?.revealedFileIds ?? [];
       const result = await context.fileService.listDirectory(
         serverId,
         context.userId,
         path,
         showHidden ? "revealed" : "none",
-        revealedFileIds,
       );
 
       if (!result.success) {

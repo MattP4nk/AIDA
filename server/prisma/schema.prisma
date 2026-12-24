@@ -80,6 +80,7 @@ model User {
   tracesAgainst         ActiveTrace[]    @relation("TraceTarget")
   tracesInitiated       ActiveTrace[]    @relation("TraceInitiator")
   personaMessages       PersonaMessage[]
+  revealedFiles         RevealedFile[]
 
   // Phase 3 / D10 — back-relations for the four tables whose user_id column had
   // no foreign key at all.
@@ -337,6 +338,7 @@ model FileSystemNode {
   creator  User?            @relation(fields: [createdBy], references: [id], onDelete: SetNull)
   parent   FileSystemNode?  @relation("FileHierarchy", fields: [parentId], references: [id], onDelete: Cascade)
   children FileSystemNode[] @relation("FileHierarchy")
+  revealedTo RevealedFile[]
 
   // D7: no two entries with the same name in the same directory — the filesystem
   // invariant every real OS enforces, and this one did not. Found violated in
@@ -1874,6 +1876,24 @@ model KnowledgeTopic {
 
 /// What one player knows about one topic. Absence of a row IS level 0
 /// ("you don't know this exists"), which is why there is no level-0 value.
+/// A hidden file a player's sweep revealed to THEM (strict A, 2026-12-24: a
+/// hidden entry is listed — `ls -a`, find, grep -r, Tab — only once revealed).
+/// It lived on the in-memory PlayerSession, which is destroyed when the last
+/// socket closes, so a page reload forgot every reveal (code review, 2026-12-24).
+/// Goes with the player or the file.
+model RevealedFile {
+  userId     String   @map("user_id")
+  nodeId     String   @map("node_id")
+  revealedAt DateTime @default(now()) @map("revealed_at")
+
+  user User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  node FileSystemNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@id([userId, nodeId])
+  @@index([nodeId])
+  @@map("revealed_files")
+}
+
 model PlayerKnowledge {
   id      String @id @default(cuid())
   userId  String @map("user_id")

@@ -85,6 +85,15 @@ export const STANDALONE_TIME_LIMIT_MS = 10_000;
 export const MAX_OUTPUT_LINES = 2000;
 
 /**
+ * stderr rows allowed past MAX_OUTPUT_LINES. Diagnostics come last — "stopped
+ * after 200 files", "pattern too expensive" — exactly when stdout has filled
+ * the cap, and they were dropped and counted as hidden output, so a search cut
+ * short looked complete (code review, 2026-12-24). A reserve, not unlimited:
+ * stderr is still bounded.
+ */
+export const STDERR_RESERVE = 50;
+
+/**
  * Run a stream command with no stdin and its stdout/stderr gathered into one
  * result — how every text utility runs until pipes exist (step 5).
  *
@@ -104,6 +113,7 @@ export async function runStandalone(
   const stderrLines: number[] = [];
   let rows = 0;
   let dropped = 0;
+  let stderrPastCap = 0;
   const push = (line: string, fromStderr: boolean) => {
     const n = line.split("\n").length;
     if (fromStderr) for (let k = 0; k < n; k++) stderrLines.push(rows + k);
@@ -113,7 +123,10 @@ export async function runStandalone(
   const sinkFor = (fromStderr: boolean): LineSink => ({
     write(line) {
       if (lines.length < MAX_OUTPUT_LINES) push(line, fromStderr);
-      else dropped++;
+      else if (fromStderr && stderrPastCap < STDERR_RESERVE) {
+        stderrPastCap++;
+        push(line, true);
+      } else dropped++;
     },
   });
   const stdout = sinkFor(false);

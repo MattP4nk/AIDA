@@ -130,11 +130,11 @@ const range = (a: number, b: number) => Array.from({ length: b - a + 1 }, (_, i)
 
 async function main() {
   console.log("\n=== Phase 9 step 4: text utilities ===");
-  const { compilePattern, PatternError, BudgetExceeded, MAX_STATES, LINE_STEPS, SLICE_STEPS, Paused } = await import("../src/services/shell/safeRegex");
+  const { compilePattern, PatternError, BudgetExceeded, MAX_STATES, LINE_STEPS, SLICE_STEPS, Paused, LITERAL_CHARS_PER_STEP } = await import("../src/services/shell/safeRegex");
   const { getopt } = await import("../src/services/shell/getopt");
   const { globMatch, cursorContext } = await import("../../shared/shell");
   const T = await import("../src/services/shell/textUtils");
-  const { runStandalone, MAX_OUTPUT_LINES, EXIT_TIMED_OUT } = await import("../src/services/shell/stream");
+  const { runStandalone, MAX_OUTPUT_LINES, EXIT_TIMED_OUT, STDERR_RESERVE } = await import("../src/services/shell/stream");
 
   // ── U1 ──
   console.log("\nU1 — the matcher");
@@ -168,9 +168,31 @@ async function main() {
   let charged = false;
   try { compilePattern("(a|b)*c").test("ab".repeat(5000), { steps: 1000 }); } catch (e) { charged = e instanceof BudgetExceeded; }
   check("every step is charged: a small budget throws BudgetExceeded", charged);
+  // Code review 2026-12-24 (second): the literal path was charged at NFA rates,
+  // length + LINE_STEPS, for `includes` work ~100× cheaper. It is charged in
+  // time units now: 1 per line + 1 per LITERAL_CHARS_PER_STEP characters.
+  // Caught, not thrown: under the old NFA-rate charge this line overruns the
+  // budget, and an uncaught throw here ended the harness with no summary.
   const lit = { steps: 100 };
-  compilePattern("needle").test("x".repeat(50), lit);
-  check(`the literal fast path is charged too (line length + LINE_STEPS=${LINE_STEPS})`, lit.steps === 100 - 50 - LINE_STEPS, `${lit.steps} left`);
+  try { compilePattern("needle").test("x".repeat(200), lit); } catch (e) { if (!(e instanceof BudgetExceeded)) throw e; }
+  const litEmpty = { steps: 100 };
+  try { compilePattern("needle").test("", litEmpty); } catch (e) { if (!(e instanceof BudgetExceeded)) throw e; }
+  check(`the literal fast path is charged in time units: 1 a line + 1 per ${LITERAL_CHARS_PER_STEP} chars (an empty line still costs 1)`,
+    lit.steps === 100 - 1 - Math.ceil(200 / LITERAL_CHARS_PER_STEP) && litEmpty.steps === 99, `${lit.steps} / ${litEmpty.steps} left`);
+  // A match the matcher already found stands even if its closure overran the
+  // budget; the overrun stops the NEXT line. Charging in a finally threw over it.
+  const costB = { steps: 1e9 };
+  const winM = compilePattern("a(b|c)+d");
+  winM.test("xxabcbd", costB);
+  const cost = 1e9 - costB.steps;
+  const tight = { steps: cost - 1 };
+  let won: unknown;
+  try { won = winM.test("xxabcbd", tight); } catch (e) { won = e instanceof BudgetExceeded ? "BudgetExceeded" : e; }
+  const leftAfter = tight.steps;
+  let nextThrows = false;
+  try { winM.test("xxabcbd", tight); } catch (e) { nextThrows = e instanceof BudgetExceeded; }
+  check("a found match wins over a budget its last closure overran; the next line then stops",
+    won === true && leftAfter === -1 && nextThrows, `${String(won)} with ${cost - 1} for a ${cost}-step line, then ${leftAfter}; next throws: ${nextThrows}`);
 
   // Code review 2026-12-24: only char states were charged. This pattern is
   // ~3000 split/assert states and one char state, so the old charge was 2 per
@@ -430,6 +452,31 @@ async function main() {
   const cappedLines = String(capped.output).split("\n");
   check(`runStandalone caps output at MAX_OUTPUT_LINES (${MAX_OUTPUT_LINES}) and says how much it hid`,
     cappedLines.length === MAX_OUTPUT_LINES + 1 && cappedLines[MAX_OUTPUT_LINES] === "[500 more lines not shown]" && capped.success && capped.exitCode === 0);
+  // Code review 2026-12-24 (second): past the cap, stderr was dropped and
+  // counted as hidden output, so the diagnostics that end a search cut short
+  // vanished. stderr passes the cap now, up to STDERR_RESERVE rows.
+  const errFs = fakeFs(dir({ big: file(range(1, MAX_OUTPUT_LINES + 500).map((n) => `x${n}`).join("\n")) }));
+  const pastCap = await runStandalone(T.grep, ["x", "big", "nosuch"], errFs);
+  const pastLines = String(pastCap.output).split("\n");
+  check("a diagnostic written after the cap is still shown and marked stderr; the hidden-lines trailer counts only what was hidden",
+    pastLines.length === MAX_OUTPUT_LINES + 2 && pastLines[MAX_OUTPUT_LINES] === "grep: nosuch: No such file or directory"
+      && eq(pastCap.stderrLines, [MAX_OUTPUT_LINES]) && pastLines.at(-1) === "[500 more lines not shown]" && pastCap.exitCode === 2,
+    JSON.stringify([pastLines.length, pastLines.slice(MAX_OUTPUT_LINES), pastCap.stderrLines]));
+  const missing = range(1, STDERR_RESERVE + 10).map((n) => `missing${n}`);
+  const flood = await runStandalone(T.grep, ["x", "big", ...missing], errFs);
+  const floodLines = String(flood.output).split("\n");
+  check(`…but stderr past the cap is bounded too: STDERR_RESERVE (${STDERR_RESERVE}) rows, the rest counted as hidden`,
+    floodLines.length === MAX_OUTPUT_LINES + STDERR_RESERVE + 1 && flood.stderrLines?.length === STDERR_RESERVE && floodLines.at(-1) === "[510 more lines not shown]",
+    JSON.stringify([floodLines.length, flood.stderrLines?.length, floodLines.at(-1)]));
+  // The literal re-pricing, end to end: three plain words over a grep -r at
+  // the file cap, 300 lines of 40 chars each, fit the budget. At NFA rates
+  // they cost ~11.7M steps against 5M and failed "pattern too expensive".
+  const logTree: Record<string, FakeNode> = {};
+  const logBody = range(1, 300).map((n) => `2026-12-24 10:00:${String(Number(n) % 60).padStart(2, "0")} sshd: session opened`.padEnd(40, ".")).join("\n");
+  for (let i = 0; i < T.GREP_MAX_FILES; i++) logTree[`l${String(i).padStart(3, "0")}`] = file(logBody);
+  const logRun = await runStandalone(T.grep, ["-rc", "-e", "password", "-e", "key", "-e", "token", "logs"], fakeFs(dir({ logs: dir(logTree) })));
+  check(`plain words: grep -r -e a -e b -e c over ${T.GREP_MAX_FILES} files of 300 lines fits MATCH_BUDGET (no "too expensive")`,
+    logRun.exitCode === 1 && !String(logRun.output).includes("too expensive"), `${logRun.exitCode}: ${String(logRun.output).split("\n").slice(-1)[0]}`);
   const noMatch = await runStandalone(T.grep, ["zzz", "etc/passwd"], fs);
   const trouble = await runStandalone(T.grep, ["zzz", "nosuch"], fs);
   check("runStandalone carries the exit code: no match = 1, trouble = 2 (both unsuccessful)",
@@ -483,6 +530,11 @@ async function main() {
   check("completion: the word after a value option (find -name/-type/…, head -n, sort -k, grep -e) is not a path; the word after its value is",
     valueLines.every((l) => valueKinds[l] === null) && eq(afterValue, { "head -n 5 f": "path", "grep -e pat ": "path", "sort -k 2 ": "path", "head -n5 ": "path" }),
     JSON.stringify({ ...valueKinds, ...afterValue }));
+  // After `--` the word before is an operand, not an option: `grep -- -e <Tab>`
+  // searches for "-e", so the next word is a file (code review, 2026-12-24).
+  const dashed = { "grep -- -e ": kind("grep -- -e "), "head -- -n ": kind("head -- -n "), "grep -e ": kind("grep -e ") };
+  check("completion: after --, a value option's name is an operand, so the next word completes as a path",
+    eq(dashed, { "grep -- -e ": "path", "head -- -n ": "path", "grep -e ": null }), JSON.stringify(dashed));
   const termFile = `${root}client/src/components/Terminal.svelte`;
   const term = stripComments(readFileSync(termFile, "utf8"), termFile);
   const known = /const KNOWN_COMMANDS = \[([\s\S]*?)\];/.exec(term)?.[1] ?? "";
@@ -536,13 +588,13 @@ async function main() {
   container.register(TOKENS.KEY_FRAGMENT_SERVICE, { useValue: { checkServerFragment: async () => { fragmentCalls++; return rewarding ? { claimed: false, currentHolder: "FORBIDDEN_crew" } : { claimed: false }; } } });
 
   const INTEL = "Contact AIDA via agent@corp.example\nthe FORBIDDEN word\nnothing here\n";
-  const listCalls: Array<{ path: string; hidden: string | undefined; revealed: string[] | undefined }> = [];
+  const listCalls: Array<{ path: string; user: string; hidden: string | undefined; extra: unknown }> = [];
   const files: Record<string, string> = { "/data/intel.txt": INTEL, "/data/.aida_probe": "hi", "/vault_payload.enc": "payload", "/data/keys.txt": "KEY-7731 opens 10.0.0.9" };
   const stubFileService = {
     readFile: async (_s: string, _u: string, path: string) =>
       path in files ? { success: true, data: { content: files[path] } } : { success: false, message: `File not found: ${path}`, error: "NOT_FOUND" },
-    listDirectory: async (_s: string, _u: string, path: string, hidden?: string, revealed?: string[]) => {
-      listCalls.push({ path, hidden, revealed });
+    listDirectory: async (_s: string, user: string, path: string, hidden?: string, extra?: unknown) => {
+      listCalls.push({ path, user, hidden, extra });
       return { success: true, data: { entries: path === "/data" ? [{ name: ".aida_probe", type: "file" }, { name: "intel.txt", type: "file" }] : [] } };
     },
     statPath: async (_s: string, _u: string, path: string) =>
@@ -550,7 +602,7 @@ async function main() {
         : path in files ? { success: true, data: { isDirectory: false } } : { success: false, message: "x", error: "NOT_FOUND" },
     scanForAccessKeys: async (raw: string) => (rewarding && raw.includes("KEY-") ? ["10.0.0.9"] : []),
   };
-  const session: any = { userId: "u7", currentServerId: "srv-remote", homeServerId: "srv-home", currentDirectory: "/data", revealedFileIds: ["node-probe"] };
+  const session: any = { userId: "u7", currentServerId: "srv-remote", homeServerId: "srv-home", currentDirectory: "/data" };
   const ctx: any = {
     userId: "u7", role: "player", terminalWidth: 120, commandHistory: new Map(), modules: [],
     fileService: stubFileService,
@@ -594,8 +646,8 @@ async function main() {
     `${catDown.output} | ${grepDown.output}`);
 
   const findData = await exec(text, "find", ["/data"]);
-  check("find lists through listDirectory as ls -a does: hidden entries a sweep revealed (\"revealed\" + the session's ids)",
-    findData.output === "/data\n/data/.aida_probe\n/data/intel.txt" && listCalls.length === 1 && listCalls[0]?.hidden === "revealed" && eq(listCalls[0]?.revealed, ["node-probe"]),
+  check("find lists through listDirectory as ls -a does: hidden entries this player's sweeps revealed (\"revealed\", for the player, nothing from the session)",
+    findData.output === "/data\n/data/.aida_probe\n/data/intel.txt" && listCalls.length === 1 && listCalls[0]?.hidden === "revealed" && listCalls[0]?.user === "u7" && listCalls[0]?.extra === undefined,
     `${JSON.stringify(listCalls)} ${findData.output.replace(/\n/g, " ")}`);
   await exec(sys, "cat", ["/data/.aida_probe"]);
   await exec(sys, "cat", ["/vault_payload.enc"]);
@@ -658,7 +710,7 @@ async function main() {
     const me = await prisma.user.findUniqueOrThrow({ where: { username: name }, select: { id: true, homeServerId: true } });
     const home = me.homeServerId!;
 
-    const top = await realFileService.listDirectory(home, me.id, "/", "revealed", []);
+    const top = await realFileService.listDirectory(home, me.id, "/", "revealed");
     const wantTop = ["/", ...(top.data?.entries ?? []).map((e: any) => `/${e.name}`)];
     const findTop = await run8("find", ["/", "-maxdepth", "1"]);
     check("find / -maxdepth 1 = / plus exactly what ls -a lists there, in its order", textOf(findTop) === wantTop.join("\n") && findTop.exitCode === 0, textOf(findTop).replace(/\n/g, " "));

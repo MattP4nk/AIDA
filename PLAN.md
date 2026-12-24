@@ -6213,6 +6213,52 @@ Ctrl+C cannot interrupt a utility (the standalone signal never aborts — stream
 `find -name *.log` works unquoted only because there is no globbing yet (step 7 will expand it
 first, as bash does — quote it).
 
+### Phase 9 step 4 — second code review (2026-12-24)
+
+Review of the commit with the first review's fixes: 7 findings, all fixed (maintainer: option A
+for the first).
+
+1. **Reveals were lost on a page reload.** They lived on `PlayerSession.revealedFileIds`, and the
+   session is destroyed when the last socket closes (`handlers.ts` disconnect →
+   `destroySession`) and rebuilt from scratch on login (`createSessionUnlocked`). My earlier
+   "only a server restart forgets them" was wrong. Now a table, `RevealedFile (userId, nodeId)`,
+   cascading with the player and the node (`npm run db:push`). `FileService.markRevealed` writes
+   it; `listDirectory(…, "revealed")` filters `revealedTo: { some: { userId } }`, so callers no
+   longer pass ids and the session field is gone.
+2. **Plain-word greps ran out of budget early.** The literal path was charged
+   `length + LINE_STEPS`, NFA rates for `includes`. Measured: NFA ~24 ns/step; `includes` ~20 ns a
+   line + 0.05 ns a char (0.19 under -i). Now `1 + ceil(len / LITERAL_CHARS_PER_STEP)`, 64.
+   Real worlds are small (largest dev server: 28 files, 41k chars, 610 lines); the check uses a
+   grep -r with three -e words over 200 files × 300 lines, which cost ~11.7M of the 5M before.
+3. **Diagnostics vanished past the 2000-line cap** ("stopped after 200 files", "too expensive"),
+   counted as hidden output. stderr now passes the cap, up to `STDERR_RESERVE` (50) rows.
+4. **A found match could become "pattern too expensive":** `add()` charged in a `finally`, which
+   threw over `return true`. A found match now stands; the overrun stops the next line.
+5. **`grep -- -e <Tab>` completed nothing:** `CursorContext.afterDashes`; VALUE_OPTIONS are
+   skipped after `--`.
+6. **A second sweep asked for already-revealed files** (never "No hidden anomalies"; a new hidden
+   file meant retyping all the old names). `listChildrenByVisibility(dirId, userId)` leaves the
+   player's revealed entries out of `hidden` and counts them as `visible` rows, so the scan's
+   table matches `ls -a`.
+7. **My hidden-files harness read tutorial/forum source raw** (CLAUDE.md §2). Now through
+   `stripComments`.
+
+Harnesses: `verify-phase9-hidden-files` 25 (reveal stored; survives a NEW session; another
+player's reveal is not mine; second sweep asks only for the new file, then a clean directory),
+`verify-phase9-text-utils` 147, `verify-phase9-tab-completion` 44.
+**9 controls RED**, one per fix (two for #3: dropped, and unbounded). The literal-charge control
+first failed by CRASHING the harness — the unit check's 200-char line overran its budget uncaught,
+so no summary and the end-to-end check never ran; that check now catches and reports.
+
+**Found in the browser, older (fixed):** `ConnectionChallengeService.cleanup` removed the ended
+session 5 s later with `activeSessions.delete(userId)` — by user. A challenge started inside that
+window (the next hop's `connect` right after a handshake, or `connect` re-run mid-challenge, which
+aborts the old one) was deleted under the player: `handshake.ack` said "No active connection
+challenge" while the panel counted down. Now it deletes only the session that ended
+(`SESSION_LINGER_MS`). New harness `verify-connection-challenge-linger` (6), control RED.
+Browser-verified: two hops inside 5 s; sweep → reveal → page reload → `ls -a /etc` still lists both
+files; a second sweep says "No hidden anomalies".
+
 ---
 
 ## Effort summary

@@ -54,12 +54,6 @@ export interface PlayerSession {
   currentDirectory: string;
   /** Previous working directory, for `cd -`. Undefined until the first `cd`. */
   previousDirectory?: string;
-  /**
-   * Hidden filesystem nodes this session's sweeps revealed (`sweep.reveal`).
-   * Only these hidden entries ever appear in `ls -a`, find, grep -r and Tab.
-   * In memory: a server restart forgets them.
-   */
-  revealedFileIds?: string[];
   isActive: boolean;
   ipAddress: string;
   commandQueue: Command[];

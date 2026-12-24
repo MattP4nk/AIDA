@@ -11,12 +11,16 @@
  *   H2  listing modes against a real fixture: plain `ls` never lists a hidden
  *       file; `ls -a`, `find`, `grep -r` and Tab completion list it only once
  *       a sweep revealed it; reading it by exact name still works. Driven
- *       through the real modules and a real sweep + sweep.reveal.
+ *       through the real modules and a real sweep + sweep.reveal. A reveal is
+ *       stored (RevealedFile), so it outlives the session — it lived on the
+ *       session, which a page reload destroys — and is the revealer's alone. A
+ *       second sweep asks only for what is still hidden from this player.
  *   H3  wiring and content: analyze's exact lookup sees everything; the
  *       tutorial teaches sweep → sweep.reveal → ls -a; the forum post agrees.
  *
- * Fixture: one registered player; nodes in their own home, deleted by id in
- * `finally`, the account by deleteRegisteredUsers.
+ * Fixture: two registered players; nodes in the first one's home, deleted by
+ * id in `finally` (their RevealedFile rows go with them), the accounts by
+ * deleteRegisteredUsers.
  *
  * Needs the dev server (registration). Run: npx tsx scripts/verify-phase9-hidden-files.ts
  */
@@ -116,10 +120,15 @@ async function main() {
   });
   const regBody: any = await reg.json();
   const me: string | undefined = regBody?.user?.id;
-  check("PRECONDITION: fixture player registered", !!me, `${reg.status}`);
+  const otherReg = await fetch(`${BASE}/api/auth/register`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: `${tag}o`, email: `${tag}o@fixture.invalid`, password: randomUUID() + "Aa1!" }),
+  });
+  const other: string | undefined = ((await otherReg.json()) as any)?.user?.id;
+  check("PRECONDITION: fixture players registered", !!me && !!other, `${reg.status} ${otherReg.status}`);
   const nodeIds: string[] = [];
   try {
-    if (!me) throw new Error("no fixture player");
+    if (!me || !other) throw new Error("no fixture player");
     const { homeServerId } = await prisma.user.findUniqueOrThrow({ where: { id: me }, select: { homeServerId: true } });
     const home = homeServerId!;
     const myDir = await prisma.fileSystemNode.findFirstOrThrow({ where: { serverId: home, name: tag, type: "directory" } });
@@ -144,7 +153,10 @@ async function main() {
     const fs = getService<any>(TOKENS.FILE_SERVICE);
     const progress = getService<any>(TOKENS.PLAYER_PROGRESS_REPOSITORY);
     const emitted: any[] = [];
-    const session: any = { userId: me, currentServerId: home, currentDirectory: base, homeServerId: home, terminals: [] };
+    // A fresh object is what a page reload gives: the last socket closing
+    // destroys the session and the next login builds a new one.
+    const newSession = (): any => ({ userId: me, currentServerId: home, currentDirectory: base, homeServerId: home, terminals: [] });
+    let session: any = newSession();
     const ctx: any = {
       userId: me, fileService: fs, playerProgress: progress, terminalWidth: 120,
       gameStateManager: { getSession: () => session },
@@ -194,23 +206,49 @@ async function main() {
     }
     check("the residue rebuilds every hidden name in the directory", answers.length === realHidden.length && realHidden.length >= 1, `${answers.join(" ")} / ${realHidden.join(" ")}`);
     const reveal = await exec(files, "sweep.reveal", answers);
-    check("sweep.reveal accepts the rebuilt names and points at ls -a", reveal.success && /ls -a/.test(reveal.text) && (session.revealedFileIds ?? []).includes(hiddenNode.id), reveal.text.split("\n")[0]);
+    const stored = await prisma.revealedFile.findMany({ where: { userId: me }, select: { nodeId: true } });
+    check("sweep.reveal accepts the rebuilt names, points at ls -a, and stores the reveal for this player",
+      reveal.success && /ls -a/.test(reveal.text) && stored.length === 1 && stored[0]!.nodeId === hiddenNode.id, `${reveal.text.split("\n")[0]} / ${JSON.stringify(stored)}`);
 
+    session = newSession();
     const after = await look();
-    check("after the sweep: ls -a, find, grep -r and Tab see it; plain ls still does not",
+    check("after the sweep — in a NEW session, as after a page reload: ls -a, find, grep -r and Tab see it; plain ls still does not",
       after.lsA.includes(".stash_notes") && after.find.includes(`${base}/.stash_notes`) && after.grepR.includes(".stash_notes")
         && after.tab.includes(".stash_notes") && !after.ls.includes(".stash_notes"),
       JSON.stringify(after));
-    check("listDirectory modes: none hides, revealed needs the id, all shows (analyze's exact lookup)",
-      !(await fs.listDirectory(home, me, base, "none", [hiddenNode.id])).data.entries.some((e: any) => e.name === ".stash_notes")
-        && !(await fs.listDirectory(home, me, base, "revealed", [])).data.entries.some((e: any) => e.name === ".stash_notes")
-        && (await fs.listDirectory(home, me, base, "revealed", [hiddenNode.id])).data.entries.some((e: any) => e.name === ".stash_notes")
-        && (await fs.listDirectory(home, me, base, "all")).data.entries.some((e: any) => e.name === ".stash_notes"));
+    const names = async (mode: string) => (await fs.listDirectory(home, me, base, mode)).data.entries.map((e: any) => e.name as string);
+    check("listDirectory modes: none hides even a revealed file, revealed shows it, all shows (analyze's exact lookup)",
+      !(await names("none")).includes(".stash_notes") && (await names("revealed")).includes(".stash_notes") && (await names("all")).includes(".stash_notes"));
+    // Another player's reveal is theirs: a row for `other` must not list it for me.
+    const theirs = await mk(".their_find", true, "not yours\n");
+    await prisma.revealedFile.create({ data: { userId: other, nodeId: theirs.id } });
+    check("a reveal is the revealer's alone: another player's reveal does not list the file for me",
+      !(await names("revealed")).includes(".their_find") && (await names("all")).includes(".their_find"));
     const parentLs = await fs.listDirectory(home, me, "/home", "none");
-    const parentLsRevealed = await fs.listDirectory(home, me, "/home", "revealed", [hiddenNode.id]);
+    const parentLsRevealed = await fs.listDirectory(home, me, "/home", "revealed");
     const countOf = (r: any) => r.data.entries.find((e: any) => e.name === tag)?.childCount;
     check("a directory's child count follows the same rule (the hidden file counts only once revealed)",
       typeof countOf(parentLs) === "number" && countOf(parentLsRevealed) === countOf(parentLs) + 1, `${countOf(parentLs)} → ${countOf(parentLsRevealed)}`);
+
+    // A second sweep: only what is still hidden from ME. .their_find is still
+    // hidden from me, so first reveal it by a sweep of its own.
+    emitted.length = 0;
+    await files.executeSweep(ctx, home, base, 5);
+    const second = parseScan(emitted.filter((p) => p?.data?.challenge).pop()?.data?.challenge?.displayText ?? []);
+    const secondRebuilt = second.missing.map((inode) => {
+      const own = second.fragments.filter((f) => f.inode === inode).map((f) => f.text);
+      return permutations(own).map((x) => x.join("")).find((n) => n === ".their_find" || n === ".stash_notes");
+    });
+    check("a second sweep asks only for what is still hidden from this player, and lists the revealed file as a visible row",
+      second.missing.length === 1 && secondRebuilt[0] === ".their_find" && [...second.visible.values()].includes(".stash_notes"),
+      `${JSON.stringify(secondRebuilt)} visible=${JSON.stringify([...second.visible.values()])}`);
+    const secondReveal = await exec(files, "sweep.reveal", [".their_find"]);
+    check("…and accepts the new name alone", secondReveal.success, secondReveal.text.split("\n")[0]);
+    emitted.length = 0;
+    await files.executeSweep(ctx, home, base, 5);
+    const third = emitted.at(-1);
+    check("once everything is revealed, a sweep reports a clean directory",
+      third?.success === true && /No hidden anomalies/.test(String(third?.output)) && !third?.data?.challenge, String(third?.output).slice(0, 100));
   } catch (err) {
     check("H2 ran without throwing", false, String(err instanceof Error ? err.stack : err).slice(0, 400));
   } finally {
@@ -227,11 +265,12 @@ async function main() {
   const sysCmds = src("server/src/services/commandModules/systemCommands.ts");
   check("ls: -a lists what a sweep revealed, plain ls never lists hidden entries", /showHidden \? "revealed" : "none"/.test(sysCmds));
   const view = src("server/src/services/commandModules/fileView.ts");
-  check("find / grep -r list through listDirectory as ls -a does (revealed only)", /listDirectory\(serverId, context\.userId, path, "revealed", revealedFileIds\(context\)\)/.test(view));
-  const tutorial = readFileSync(`${root}server/src/services/tutorialService.ts`, "utf8");
+  check("find / grep -r list through listDirectory as ls -a does (revealed only)", /listDirectory\(serverId, context\.userId, path, "revealed"\)/.test(view));
+  // Through src(): comments stripped, so a comment mentioning 'sweep' cannot pass these (code review, 2026-12-24).
+  const tutorial = src("server/src/services/tutorialService.ts");
   check("the tutorial teaches sweep → sweep.reveal → ls -a for the gateway's hidden key",
     /'sweep'/.test(tutorial) && /'sweep\.reveal/.test(tutorial) && /'ls -a'/.test(tutorial) && !/try 'ls -a' inside \/etc to see everything/.test(tutorial));
-  const forum = readFileSync(`${root}server/src/content/forumThreads.ts`, "utf8");
+  const forum = src("server/src/content/forumThreads.ts");
   check("the forum tip about hidden .ssh directories says to sweep first", /sweep/.test(forum.split("\n").find((l) => l.includes("hidden .ssh")) ?? ""));
 
   console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);

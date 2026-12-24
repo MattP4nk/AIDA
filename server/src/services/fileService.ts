@@ -197,7 +197,8 @@ export class FileService {
    * "strict A", 2026-12-24 — a hidden file is seen only once a sweep revealed
    * it):
    *   "none"      no hidden entries — plain `ls`
-   *   "revealed"  plus those in `revealedFileIds` — `ls -a`, find, grep -r, Tab
+   *   "revealed"  plus those `userId`'s sweeps revealed (RevealedFile rows) —
+   *               `ls -a`, find, grep -r, Tab
    *   "all"       every entry — a system lookup by exact name (analyze), never
    *               a listing shown to a player
    * Before, `ls -a` (showHidden=true) listed every hidden file, so sweep was
@@ -208,7 +209,6 @@ export class FileService {
     userId: string,
     path: string = "/",
     hidden: HiddenEntries = "none",
-    revealedFileIds: string[] = [],
   ): Promise<FileOperationResult> {
     try {
       // Validate path for security
@@ -258,8 +258,8 @@ export class FileService {
       const hiddenFilter =
         hidden === "all"
           ? {}
-          : hidden === "revealed" && revealedFileIds.length > 0
-            ? { OR: [{ isHidden: false }, { id: { in: revealedFileIds } }] }
+          : hidden === "revealed"
+            ? { OR: [{ isHidden: false }, { revealedTo: { some: { userId } } }] }
             : { isHidden: false };
       const children = await prisma.fileSystemNode.findMany({
         where: {
@@ -2043,13 +2043,36 @@ export class FileService {
     return { files, directories };
   }
 
-  /** A directory's children, hidden and visible — for `sweep`, whose job is finding the hidden ones. */
-  public async listChildrenByVisibility(parentId: string) {
+  /**
+   * A directory's children, hidden and visible — for `sweep`, whose job is
+   * finding the hidden ones. Split per player: `hidden` is what is still hidden
+   * FROM THIS PLAYER — entries their sweeps already revealed are left out, so a
+   * second sweep reports a clean directory instead of asking for names they
+   * already gave (code review, 2026-12-24). They count as `visible`, so the
+   * scan's table matches what `ls -a` shows this player.
+   */
+  public async listChildrenByVisibility(parentId: string, userId: string) {
     const rows = await prisma.fileSystemNode.findMany({
       where: { parentId },
-      select: { id: true, name: true, type: true, size: true, createdAt: true, isHidden: true },
+      select: {
+        id: true, name: true, type: true, size: true, createdAt: true, isHidden: true,
+        revealedTo: { where: { userId }, select: { userId: true } },
+      },
     });
-    return { hidden: rows.filter((r) => r.isHidden), visible: rows.filter((r) => !r.isHidden) };
+    const strip = ({ revealedTo: _r, ...rest }: (typeof rows)[number]) => rest;
+    return {
+      hidden: rows.filter((r) => r.isHidden && r.revealedTo.length === 0).map(strip),
+      visible: rows.filter((r) => !r.isHidden || r.revealedTo.length > 0).map(strip),
+    };
+  }
+
+  /** Record that a sweep revealed these hidden nodes to this player (idempotent). */
+  public async markRevealed(userId: string, nodeIds: string[]): Promise<void> {
+    if (nodeIds.length === 0) return;
+    await prisma.revealedFile.createMany({
+      data: nodeIds.map((nodeId) => ({ userId, nodeId })),
+      skipDuplicates: true,
+    });
   }
 
   /** A child of a directory by exact name (and type). System read: no access check. */

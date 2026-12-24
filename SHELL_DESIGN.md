@@ -167,8 +167,8 @@ existing `fileService.resolvePath` tree scoped by `serverId`, then filters the d
 - **Hidden files** are excluded unless the pattern starts with `.` — matches real shell behaviour
   and makes the existing `ls -a` distinction meaningful. **And only swept ones** (strict A,
   2026-12-24): a dot-pattern matches the hidden entries `sweep.reveal` revealed, never the rest —
-  list with `listDirectory(…, "revealed", session.revealedFileIds)`, as `ls -a`, find, grep -r and
-  Tab do. A glob must not become a way around the sweep.
+  list with `listDirectory(…, "revealed")` (the player's stored `RevealedFile` rows), as `ls -a`,
+  find, grep -r and Tab do. A glob must not become a way around the sweep.
 - **Expansion cap:** `MAX_GLOB_MATCHES = 1000`. Exceeding it fails the command with a clear error
   rather than materializing an enormous argv (see §9).
 

@@ -82,7 +82,8 @@ export const VALUE_OPTIONS: Record<string, readonly string[]> = {
 export function argKindAt(ctx: CursorContext): ArgKind | null {
   if (ctx.redirect) return "path";
   if (!ctx.command || ctx.argIndex < 0) return null;
-  if (ctx.prevWord !== null && VALUE_OPTIONS[ctx.command]?.includes(ctx.prevWord)) return null;
+  // After `--` the previous word is an operand too, not an option (code review, 2026-12-24).
+  if (!ctx.afterDashes && ctx.prevWord !== null && VALUE_OPTIONS[ctx.command]?.includes(ctx.prevWord)) return null;
   const spec = ARG_KINDS[ctx.command];
   if (!spec) return null;
   if (typeof spec === "string") return spec;
@@ -148,8 +149,7 @@ async function completePath(deps: CompletionDeps, userId: string, word: string, 
   const base = word.slice(slash + 1);
   const dir = dirPart === "" ? currentDir : resolvePath(dirPart, currentDir);
 
-  const revealed = session.revealedFileIds ?? [];
-  const listed = await deps.fileService.listDirectory(serverId, userId, dir, base.startsWith(".") ? "revealed" : "none", revealed);
+  const listed = await deps.fileService.listDirectory(serverId, userId, dir, base.startsWith(".") ? "revealed" : "none");
   if (!listed.success) return [];
   const entries = ((listed.data as { entries?: Array<{ name: string; type: string }> } | undefined)?.entries) ?? [];
   return entries
