@@ -6326,6 +6326,47 @@ unchecked scan directory, the old completion rule (against both harnesses), no d
 parse skipped, `pending` ignored, `-e` not supplying the pattern, every line charged a newline, and
 stdin lines without one.
 
+### Phase 9 step 4 — fifth code review (2026-12-24)
+
+7 findings, all fixed (maintainer: option A for #1).
+
+1. **DECIDED (maintainer, A): a player always sees the hidden entries they created.** Strict A
+   hid the player's own files: `createFile`/`createDirectory` hide every dot name, `safevault`
+   hides the vault and what moves into it (`download` saves through `createFile`, so a vaulted
+   file is the player's too). "revealed" is now `isHidden: false OR createdBy: userId OR revealed`
+   — in `listDirectory` (and its child counts) and in `listChildrenByVisibility`'s split, so a
+   sweep never asks for the player's own names. A file someone else hid, on the player's own home
+   too, still needs a sweep.
+2. **Rewards came before the censorship check** (pre-existing in `cat`, copied into six commands).
+   A filter that was down conquered the vault and hid the box; a filter failing on the notices threw
+   away a multi-file grep's output. Now `cat` and `playerShellFs.readText` censor the file's text
+   first (down → nothing earned, file withheld); `censoredNotices` censors the notices and, on
+   failure, withholds only them with `NOTICES_WITHHELD`.
+3. **Two sweeps at once** (pre-existing): `sweep` now also refuses while a sweep PROCESS runs (the
+   process table — `kill` and disconnect remove it without telling the module, so no flag of ours
+   could get stuck), and `executeSweep` re-checks right before storing, with no await between, for
+   two commands typed together. `hasLiveSweep` drops an expired session instead of counting it (the
+   prune interval runs every 30 s).
+4. **A put-back after a failed save kept its old expiry**: now at least `SWEEP_RETRY_GRACE_MS` (60 s).
+5. **`verify-seed-fs-uniques.ts` held 5 raw NUL bytes**, so git diffed it as binary. Now `\0`
+   escapes; the harness's output is identical line for line before and after; no other tracked
+   file holds one.
+6. **`ShellFs.list`'s comment said it lists every hidden entry** — now states the rule.
+7. **The sweep loaded every child's full `content`** for a table of names: `select` with what the
+   table and `canRead` read (permissions, createdBy, type).
+
+Harnesses: `verify-phase9-hidden-files` 47 (hidden fixtures are now world content — createdBy
+null, readable — since a player's own hidden file proves nothing under A), `verify-phase9-text-utils`
+165. `verify-challenge-privacy` went red in the suite for the same reason (its sweep target was the
+player's own); the target is now hidden by its other fixture player (16). **9 controls RED**. #5–#7 have none: #5 is checked by identical output, #6 is a comment, and
+#7 changes no observable result (a missing field would break the permission checks, which are
+controlled).
+
+**Open question, not fixed:** `FileService.readFile` itself counts `filesAccessed`, fires the
+mission "read" hook and faction discovery before `cat` reaches the censorship check, so with the
+filter down a "read this file" objective still completes on a file the player never saw. Does a
+withheld read count as a read?
+
 ---
 
 ## Effort summary

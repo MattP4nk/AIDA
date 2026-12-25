@@ -613,9 +613,14 @@ async function main() {
   console.log("\nU7 — a utility shows exactly what cat shows (in-process, stubbed services)");
   const { container } = await import("tsyringe");
   let censorDown = false;
+  /** Down only for text matching this: the filter failing on the reward notices alone. */
+  let censorFailOn: RegExp | null = null;
   container.register(TOKENS.CENSORSHIP_SERVICE, { useValue: {
     ensureRulesLoaded: async () => {},
-    filterAndAlert: async (text: string) => { if (censorDown) throw new Error("censorship down"); return text.replace(/FORBIDDEN/g, "[CENSORED]"); },
+    filterAndAlert: async (text: string) => {
+      if (censorDown || censorFailOn?.test(text)) throw new Error("censorship down");
+      return text.replace(/FORBIDDEN/g, "[CENSORED]");
+    },
   } });
   const discoveries: any[] = [];
   let conquests = 0;
@@ -756,6 +761,26 @@ async function main() {
   fragmentCalls = 0;
   const findProbe = await exec(text, "find", ["/data"]);
   check("find reads no file content, so it earns nothing", discoveries.length === 0 && fragmentCalls === 0 && !findProbe.output.includes("["), findProbe.output.replace(/\n/g, " "));
+  // Fifth review (2026-12-24): rewards were granted BEFORE the censorship
+  // check, so a filter that was down conquered the vault and then hid the box;
+  // and a filter failing on the notices threw away the whole command's output.
+  conquests = 0;
+  censorDown = true;
+  const catVaultDown = await exec(sys, "cat", ["/vault_payload.enc"]);
+  const tailVaultDown = await exec(text, "tail", ["/vault_payload.enc"]);
+  censorDown = false;
+  check("censorship down: the vault is NOT conquered by cat or tail — the file is checked before anything is earned",
+    conquests === 0 && !catVaultDown.success && /Unable to verify/.test(catVaultDown.output) && tailVaultDown.exitCode !== 0,
+    `${conquests} conquests | ${catVaultDown.output} | ${tailVaultDown.output}`);
+  const { NOTICES_WITHHELD } = await import("../src/services/commandModules/fileView");
+  censorFailOn = /VAULT CONQUERED/;
+  const grepNotices = await exec(text, "grep", ["-c", "nothing", "/data/intel.txt", "/vault_payload.enc"]);
+  const catNotices = await exec(sys, "cat", ["/vault_payload.enc"]);
+  censorFailOn = null;
+  check("the filter failing on the notices alone: the output stays, the notices are withheld with a line saying so",
+    conquests === 2 && grepNotices.output.startsWith("/data/intel.txt:1\n/vault_payload.enc:0") && grepNotices.output.endsWith(NOTICES_WITHHELD) && !grepNotices.output.includes("VAULT CONQUERED")
+      && catNotices.success && catNotices.output === "payload" + NOTICES_WITHHELD,
+    `${conquests} conquests | ${JSON.stringify(grepNotices.output)} | ${JSON.stringify(catNotices.output)}`);
   rewarding = false;
 
   // ── U8 ──

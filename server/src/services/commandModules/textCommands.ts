@@ -10,7 +10,7 @@
 import type { Command, CommandResult } from "../../../../shared/types";
 import type { CommandContext, CommandInfo, CommandModule } from "./interface";
 import { errorResult, getServerId, getSession } from "./helpers";
-import { CENSOR_UNAVAILABLE, censorForViewer, playerShellFs } from "./fileView";
+import { censoredNotices, playerShellFs } from "./fileView";
 import { runStandalone } from "../shell/stream";
 import { TEXT_COMMANDS, TEXT_COMMAND_USAGE } from "../shell/textUtils";
 
@@ -47,12 +47,7 @@ export class TextCommandsModule implements CommandModule {
     // pipeline (step 5) this belongs on the terminal, not in the pipe.
     const notices = fs.notices();
     if (notices.length === 0) return result;
-    try {
-      const shown = await censorForViewer(context, serverId, notices.join(""));
-      return { ...result, output: String(result.output) + shown };
-    } catch {
-      return errorResult(CENSOR_UNAVAILABLE);
-    }
+    return { ...result, output: String(result.output) + (await censoredNotices(context, serverId, notices)) };
   }
 
   public getCommandInfo(): CommandInfo[] {

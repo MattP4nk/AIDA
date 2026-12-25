@@ -197,8 +197,12 @@ export class FileService {
    * "strict A", 2026-12-24 — a hidden file is seen only once a sweep revealed
    * it):
    *   "none"      no hidden entries — plain `ls`
-   *   "revealed"  plus those `userId`'s sweeps revealed (RevealedFile rows) —
-   *               `ls -a`, find, grep -r, Tab
+   *   "revealed"  plus those `userId` created, and those their sweeps
+   *               revealed (RevealedFile rows) — `ls -a`, find, grep -r, Tab.
+   *               Their own: `touch .notes` and `safevault` hide what the
+   *               player made, and only a sweep of their own home showed it
+   *               again (maintainer's decision A, code review 2026-12-24). A
+   *               file someone else hid — on their home too — still needs one.
    *   "all"       every entry — a system lookup by exact name (analyze), never
    *               a listing shown to a player
    * Before, `ls -a` (showHidden=true) listed every hidden file, so sweep was
@@ -259,7 +263,7 @@ export class FileService {
         hidden === "all"
           ? {}
           : hidden === "revealed"
-            ? { OR: [{ isHidden: false }, { revealedTo: { some: { userId } } }] }
+            ? { OR: [{ isHidden: false }, { createdBy: userId }, { revealedTo: { some: { userId } } }] }
             : { isHidden: false };
       const children = await prisma.fileSystemNode.findMany({
         where: {
@@ -2055,7 +2059,8 @@ export class FileService {
    * finding the hidden ones. Split per player: `hidden` is what is still hidden
    * FROM THIS PLAYER — entries their sweeps already revealed are left out, so a
    * second sweep reports a clean directory instead of asking for names they
-   * already gave (code review, 2026-12-24). They count as `visible`, so the
+   * already gave (code review, 2026-12-24), and so are entries they created
+   * (decision A, as in `listDirectory`). Both count as `visible`, so the
    * scan's table matches what `ls -a` shows this player.
    *
    * Permission-checked as `listDirectory` is: null when the player may not
@@ -2067,19 +2072,26 @@ export class FileService {
   public async listChildrenByVisibility(serverId: string, parentId: string, userId: string) {
     const accessLevel = await this.getUserAccessLevel(userId, serverId);
     if (!(await this.canOpen(userId, parentId, accessLevel))) return null;
+    // What the table and canRead need — not `content`, which a directory of
+    // large logs would load in full for a list of names (code review, 2026-12-24).
     const rows = await prisma.fileSystemNode.findMany({
       where: { serverId, parentId },
-      include: { revealedTo: { where: { userId }, select: { userId: true } } },
+      select: {
+        id: true, name: true, type: true, size: true, createdAt: true, isHidden: true,
+        permissions: true, createdBy: true,
+        revealedTo: { where: { userId }, select: { userId: true } },
+      },
     });
     const readable: typeof rows = [];
     for (const r of rows) {
       // The loaded row, not its id: an id makes canRead re-fetch (listDirectory's N+1).
       if (await this.canRead(userId, r as unknown as FileNode, accessLevel)) readable.push(r);
     }
+    const seen = (r: (typeof rows)[number]) => !r.isHidden || r.createdBy === userId || r.revealedTo.length > 0;
     const pick = (r: (typeof rows)[number]) => ({ id: r.id, name: r.name, type: r.type, size: r.size, createdAt: r.createdAt });
     return {
-      hidden: readable.filter((r) => r.isHidden && r.revealedTo.length === 0).map(pick),
-      visible: readable.filter((r) => !r.isHidden || r.revealedTo.length > 0).map(pick),
+      hidden: readable.filter((r) => !seen(r)).map(pick),
+      visible: readable.filter(seen).map(pick),
     };
   }
 

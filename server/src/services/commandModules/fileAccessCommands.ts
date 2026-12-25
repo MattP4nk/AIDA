@@ -20,7 +20,7 @@ import { generateMemoryTraceChallenge, validateAnswer } from "../hackMinigameGen
 
 import logger from "../../logger";
 import { publicChallenge } from "../../utils/publicChallenge";
-import { servers } from "./deps";
+import { memory, servers } from "./deps";
 import { skillAwardLine, trainForDifficulty } from "../../utils/skillAward";
 
 // ═══════════════════════════════════════════════════════════════════
@@ -38,6 +38,19 @@ interface SweepSession {
 }
 
 const activeSweepSessions = new Map<string, SweepSession>();
+/** After a solved sweep's reveal fails to save, at least this long to retry it. */
+const SWEEP_RETRY_GRACE_MS = 60_000;
+
+/**
+ * Whether this player has a sweep waiting for its answer. An expired one is
+ * dropped here rather than counted: the interval below prunes only every 30 s,
+ * and until then the guards read a dead session as live.
+ */
+function hasLiveSweep(userId: string): boolean {
+  const s = activeSweepSessions.get(userId);
+  if (s && Date.now() > s.expiresAt) activeSweepSessions.delete(userId);
+  return activeSweepSessions.has(userId);
+}
 
 interface BreachSession {
   challenge: MinigameChallenge;
@@ -110,9 +123,16 @@ export class FileAccessCommandsModule implements CommandModule {
     const serverId = session.currentServerId;
     const currentDir = session.currentDirectory || "/"; // not terminals[0]: `cd` never updates it (helpers.ts getSessionContext)
 
-    // Check if already in a sweep session
-    if (activeSweepSessions.has(context.userId)) {
+    // Check if already in a sweep session — or one still scanning: the session
+    // is stored only when the scan finishes, so `sweep`, `cd`, `sweep` ran two
+    // and the second replaced the first under its open panel (code review,
+    // 2026-12-24). The process table, not a flag of our own: `kill` and a
+    // disconnect remove the process without telling this module.
+    if (hasLiveSweep(context.userId)) {
       return errorResult("Sweep session already active. Use 'sweep.reveal <names>' to submit or wait for it to expire.");
+    }
+    if (memory().getGameProcesses(context.userId).some((p) => p.type === "sweep")) {
+      return errorResult("A sweep is already scanning. Wait for it, or 'kill' it ('ps' shows its PID).");
     }
 
     // Get player skills
@@ -200,7 +220,13 @@ export class FileAccessCommandsModule implements CommandModule {
       ? generateAnomalyScanChallenge(securityLevel, hiddenFiles, visibleFiles, skills)
       : generateDiskSectorChallenge(securityLevel, hiddenFiles, skills);
 
-    // Store session
+    // Store session — unless one arrived while this scan ran (two `sweep`s
+    // typed together both pass the guard above). Checked and set with no
+    // await between, so exactly one wins; the first keeps its panel.
+    if (hasLiveSweep(context.userId)) {
+      this.emitResult(context, false, "Sweep discarded: another sweep is already waiting for its answer. Use 'sweep.reveal <names>' on that one.");
+      return;
+    }
     const sessionId = `sweep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     activeSweepSessions.set(context.userId, {
       sessionId,
@@ -282,8 +308,12 @@ export class FileAccessCommandsModule implements CommandModule {
       } catch (err) {
         logger.error({ err, userId: context.userId }, "fileAccessCommands.handleSweepReveal: could not record the reveal");
         // Back, so the retry this message asks for finds it — unless a new
-        // sweep was started in the meantime, which wins.
-        if (!activeSweepSessions.has(context.userId)) activeSweepSessions.set(context.userId, sweepSession);
+        // sweep was started in the meantime, which wins. With time to retry:
+        // an answer near the limit came back already expired (code review,
+        // 2026-12-24).
+        if (!activeSweepSessions.has(context.userId)) {
+          activeSweepSessions.set(context.userId, { ...sweepSession, expiresAt: Math.max(sweepSession.expiresAt, Date.now() + SWEEP_RETRY_GRACE_MS) });
+        }
         return errorResult("Sweep solved, but the reveal could not be recorded. Run 'sweep.reveal' again.");
       }
 

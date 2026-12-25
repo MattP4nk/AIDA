@@ -135,10 +135,14 @@ async function main() {
     const myDir = await prisma.fileSystemNode.findFirstOrThrow({ where: { serverId: home, name: tag, type: "directory" } });
     const base = `/home/${tag}`;
     const SECRET = `tok_${randomUUID().slice(0, 8)}`;
+    // A hidden fixture is world content (createdBy null, readable by all), as
+    // the files a sweep is for are: since decision A (fourth review) a player
+    // always sees hidden entries THEY created, so one of theirs proves nothing.
     const mk = async (name: string, isHidden: boolean, content: string) => {
       const n = await prisma.fileSystemNode.create({
         data: { serverId: home, parentId: myDir.id, name, type: "file", content, size: content.length,
-          permissions: { owner: 15, faction: 0, others: 0 }, createdBy: me, isHidden },
+          permissions: isHidden ? { owner: 15, faction: 0, others: 5 } : { owner: 15, faction: 0, others: 0 },
+          createdBy: isHidden ? null : me, isHidden },
       });
       nodeIds.push(n.id);
       return n;
@@ -359,6 +363,110 @@ async function main() {
     check("…while a revealed dot entry still waits for the dot, as dotfiles do in every shell",
       !tabs.blank.includes(`${base}/.stash_notes`) && tabs.dot.includes(`${base}/.stash_notes`) && tabs.blank.includes(`${base}/plain_notes.txt`),
       JSON.stringify({ blank: tabs.blank, dot: tabs.dot }));
+
+    // Decision A (fifth review, 2026-12-24): a player always sees the hidden
+    // entries THEY made. `touch .notes` (createFile hides every dot name) and
+    // `safevault move` (moveNodeSystem, isHidden) made the player's own files
+    // vanish from `ls -a` until they swept their own home.
+    const own = await fs.createFile(home, me, `${base}/.mine_notes`, "mine\n");
+    const ownNode = await prisma.fileSystemNode.findFirstOrThrow({ where: { parentId: myDir.id, name: ".mine_notes" } });
+    nodeIds.unshift(ownNode.id);
+    await fs.createDirectory(home, me, `${base}/.vault`);
+    const vaultNode = await prisma.fileSystemNode.findFirstOrThrow({ where: { parentId: myDir.id, name: ".vault" } });
+    nodeIds.push(vaultNode.id);
+    await fs.setNodeFlags(vaultNode.id, { isHidden: true, isProtected: true });
+    await fs.createFile(home, me, `${base}/loot.txt`, "loot\n");
+    const lootNode = await prisma.fileSystemNode.findFirstOrThrow({ where: { parentId: myDir.id, name: "loot.txt" } });
+    nodeIds.unshift(lootNode.id);
+    const movedLoot = await fs.moveNodeSystem(lootNode.id, vaultNode.id, { isProtected: true, isHidden: true });
+    const planted = await prisma.fileSystemNode.create({
+      data: { serverId: home, parentId: myDir.id, name: ".planted", type: "file", content: "x\n", size: 2,
+        permissions: { owner: 15, faction: 0, others: 5 }, createdBy: other, isHidden: true },
+    });
+    nodeIds.unshift(planted.id);
+    const ownLook = {
+      ls: (await exec(sys, "ls", [base])).text,
+      lsA: (await exec(sys, "ls", ["-a", base])).text,
+      lsVault: (await exec(sys, "ls", ["-a", `${base}/.vault`])).text,
+      find: (await exec(text, "find", [base])).text,
+      tabDot: (await complete(`cat ${base}/.`)).join(" "),
+    };
+    check("PRECONDITION: createFile hid the dot file, safevault's move hid the loot",
+      own.success && ownNode.isHidden && movedLoot.ok && (await prisma.fileSystemNode.findUniqueOrThrow({ where: { id: lootNode.id } })).isHidden, JSON.stringify({ own: own.success, moved: movedLoot }));
+    check("the player's own hidden files: ls -a, find and Tab list them (the dotfile, the vault, what is in it); plain ls does not",
+      ownLook.lsA.includes(".mine_notes") && ownLook.lsA.includes(".vault") && ownLook.lsVault.includes("loot.txt") && ownLook.find.includes(`${base}/.mine_notes`)
+        && ownLook.find.includes(`${base}/.vault/loot.txt`) && ownLook.tabDot.includes(".mine_notes") && !ownLook.ls.includes(".mine_notes") && !ownLook.ls.includes(".vault"),
+      JSON.stringify(ownLook));
+    check("…while a file another player hid — on my own home — still needs a sweep",
+      !ownLook.lsA.includes(".planted") && !ownLook.find.includes(".planted") && !ownLook.tabDot.includes(".planted"), JSON.stringify(ownLook));
+    emitted.length = 0;
+    await files.executeSweep(ctx, home, base, 5);
+    const ownScan = parseScan(emitted.filter((p) => p?.data?.challenge).pop()?.data?.challenge?.displayText ?? []);
+    const ownMissing = ownScan.missing.map((inode) => permutations(ownScan.fragments.filter((f) => f.inode === inode).map((f) => f.text)).map((x) => x.join("")).find((n) => [".planted", "secret_0.dat", ".mine_notes", ".vault"].includes(n)) ?? "?");
+    check("a sweep asks only for what others hid: the player's own hidden files are visible rows, not reveal targets",
+      ownMissing.sort().join(" ") === ".planted secret_0.dat" && [...ownScan.visible.values()].includes(".mine_notes") && [...ownScan.visible.values()].includes(".vault"),
+      `missing=${JSON.stringify(ownMissing)} visible=${JSON.stringify([...ownScan.visible.values()])}`);
+    const ownReveal = await exec(files, "sweep.reveal", ownMissing);
+    check("PRECONDITION: that sweep is answered and closed", ownReveal.success, ownReveal.text.split("\n")[0]);
+
+    // Two sweeps at once (fifth review): the session is stored only when the
+    // scan finishes, so a second `sweep` replaced the first under its panel.
+    const dueling = await mk(".duel", true, "d\n");
+    emitted.length = 0;
+    await Promise.all([files.executeSweep(ctx, home, base, 5), files.executeSweep(ctx, home, base, 5)]);
+    const challenges = emitted.filter((p) => p?.data?.challenge);
+    const discarded = emitted.filter((p) => /Sweep discarded/.test(String(p?.output)));
+    check("two scans finishing together: one challenge is kept, the other is discarded and says so",
+      challenges.length === 1 && discarded.length === 1, JSON.stringify(emitted.map((p) => String(p?.output).split("\n")[0])));
+    const duelAnswer = parseScan(challenges[0]?.data?.challenge?.displayText ?? []);
+    const duelName = duelAnswer.missing.map((inode) => permutations(duelAnswer.fragments.filter((f) => f.inode === inode).map((f) => f.text)).map((x) => x.join("")).find((n) => n === ".duel") ?? "?");
+    const duelReveal = await exec(files, "sweep.reveal", duelName);
+    check("…and the kept one is the one its answer solves", duelReveal.success && !!dueling, duelReveal.text.split("\n")[0]);
+    const { memory } = await import("../src/services/commandModules/deps");
+    const firstSweep = await exec(files, "sweep", []);
+    const secondSweep = await exec(files, "sweep", []);
+    const running = memory().getGameProcesses(me).filter((p: any) => p.type === "sweep");
+    for (const p of running) memory().cancelGameProcess(me, p.pid);
+    check("`sweep` while one is still scanning is refused (the process table, so `kill` frees it)",
+      firstSweep.success && !secondSweep.success && /already scanning/.test(secondSweep.text) && running.length === 1,
+      `${firstSweep.text.split("\n")[0]} | ${secondSweep.text} | ${running.length} running`);
+    const afterKill = await exec(files, "sweep", []);
+    for (const p of memory().getGameProcesses(me).filter((p: any) => p.type === "sweep")) memory().cancelGameProcess(me, p.pid);
+    check("…and once killed, `sweep` runs again", afterKill.success, afterKill.text.split("\n")[0]);
+
+    // The clock, for expiry: a session past its time must not block a new
+    // sweep, and a failed save near the limit must leave time to retry.
+    const realNow = Date.now;
+    let offset = 0;
+    Date.now = () => realNow() + offset;
+    try {
+      const late = await mk(".late", true, "l\n");
+      emitted.length = 0;
+      await files.executeSweep(ctx, home, base, 5);
+      const lateSent = emitted.filter((p) => p?.data?.challenge).pop()?.data?.challenge;
+      const lateScan = parseScan(lateSent?.displayText ?? []);
+      const lateName = lateScan.missing.map((inode) => permutations(lateScan.fragments.filter((f) => f.inode === inode).map((f) => f.text)).map((x) => x.join("")).find((n) => n === ".late") ?? "?");
+      const limitMs = Number(lateSent?.timeLimit ?? 0) * 1000;
+      offset = limitMs + 4000; // 1 s before the session expires (limit + 5 s grace)
+      const lateFail = await files.execute({ command: "sweep.reveal", args: lateName }, { ...ctx, fileService: failingFs });
+      offset = limitMs + 20_000; // past the original expiry
+      const lateRetry = await exec(files, "sweep.reveal", lateName);
+      check("a failed save just before the limit still leaves time to retry it",
+        limitMs > 0 && !lateFail.success && /could not be recorded/.test(String(lateFail.output)) && lateRetry.success
+          && (await prisma.revealedFile.count({ where: { userId: me, nodeId: late.id } })) === 1,
+        `${String(lateFail.output)} → ${lateRetry.text.split("\n")[0]}`);
+      const stale = await mk(".stale", true, "s\n");
+      emitted.length = 0;
+      await files.executeSweep(ctx, home, base, 5);
+      offset += Number(emitted.filter((p) => p?.data?.challenge).pop()?.data?.challenge?.timeLimit ?? 0) * 1000 + 10_000;
+      emitted.length = 0;
+      await files.executeSweep(ctx, home, base, 5);
+      const fresh = emitted.at(-1);
+      check("an expired sweep does not block the next one (it is not 'already waiting')",
+        !!fresh?.data?.challenge && !/discarded/.test(String(fresh?.output)) && !!stale, String(fresh?.output).split("\n")[0]);
+    } finally {
+      Date.now = realNow;
+    }
   } catch (err) {
     check("H2 ran without throwing", false, String(err instanceof Error ? err.stack : err).slice(0, 400));
   } finally {

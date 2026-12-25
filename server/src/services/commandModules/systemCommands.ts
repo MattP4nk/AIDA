@@ -9,7 +9,7 @@ import {
   successResult,
   errorResult,
 } from "./helpers";
-import { viewerRedactor, censorForViewer, fileReadRewards, CENSOR_UNAVAILABLE } from "./fileView";
+import { viewerRedactor, censorForViewer, censoredNotices, fileReadRewards, CENSOR_UNAVAILABLE } from "./fileView";
 import { users } from "./deps";
 
 
@@ -403,22 +403,24 @@ export class SystemCommandsModule implements CommandModule {
 
       // Content redaction: garble AIDA mentions, emails, classified terms —
       // off the home server only. Shared with the text utilities (fileView.ts).
-      let output = await viewerRedactor(context, serverId)(result.data?.content || "");
-
-      // What reading THIS file earns (vault, .aida discovery, fragment,
-      // credentials hint) — shared with the text utilities, so `head` earns
-      // exactly what `cat` earns (maintainer's call, 2026-12-24).
-      output += (await fileReadRewards(context, serverId, filePath, result.data?.content || "")).join("");
-
-      // Apply censorship filtering to file content on faction-owned servers
+      const raw = result.data?.content || "";
+      let output: string;
+      // Apply censorship filtering to file content on faction-owned servers —
+      // BEFORE anything is earned, so a filter that is down grants nothing
+      // (it conquered the vault and then hid the box, code review 2026-12-24).
       try {
-        output = await censorForViewer(context, serverId, output);
+        output = await censorForViewer(context, serverId, await viewerRedactor(context, serverId)(raw));
       } catch {
         // A9: FAIL CLOSED, and on a READ path the reasoning is even starker —
         // this filter REDACTS sensitive content, so passing through on failure
         // hands the player exactly what censorship exists to withhold.
         return errorResult(CENSOR_UNAVAILABLE);
       }
+
+      // What reading THIS file earns (vault, .aida discovery, fragment,
+      // credentials hint) — shared with the text utilities, so `head` earns
+      // exactly what `cat` earns (maintainer's call, 2026-12-24).
+      output += await censoredNotices(context, serverId, await fileReadRewards(context, serverId, filePath, raw));
 
       return successResult(output);
     } catch (error) {

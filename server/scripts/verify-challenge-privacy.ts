@@ -77,7 +77,9 @@ async function main() {
   let hackService: any = null;
 
   try {
-    await mk(".hidden_cfg", { isHidden: true });
+    // Hidden by someone else: a player always sees hidden files they created
+    // (decision A, fifth review 2026-12-24), so one of theirs gives no sweep.
+    await mk(".hidden_cfg", { isHidden: true, createdBy: target, permissions: { owner: 15, faction: 0, others: 5 } });
     await mk("locked.dat", { isEncrypted: true, encryptionKey: "hunter2" });
     await mk("vaulted.dat", { isProtected: true });
 

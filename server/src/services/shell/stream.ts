@@ -44,7 +44,11 @@ export interface ShellFs {
    * `cat` earns.
    */
   readText(path: string, opts?: { walked?: boolean }): Promise<FsResult<string>>;
-  /** Directory entries this player may see, hidden ones included (as `ls -a`). */
+  /**
+   * Directory entries this player may see, as `ls -a` lists them: a hidden
+   * entry only if this player created it or their sweep revealed it — never
+   * every hidden entry, which would skip the sweep (strict A, 2026-12-24).
+   */
   list(path: string): Promise<FsResult<FsEntry[]>>;
   stat(path: string): Promise<FsResult<{ isDirectory: boolean }>>;
 }

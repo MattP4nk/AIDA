@@ -56,6 +56,29 @@ export async function censorForViewer(context: CommandContext, serverId: string,
   return filterContentOrThrow(text, { userId: context.userId, serverId });
 }
 
+/** Shown in place of reward notices the censorship filter could not check. */
+export const NOTICES_WITHHELD = "\n[!] Rewards were granted, but their notices could not be verified for display right now.\n";
+
+/**
+ * Reward notices (fileReadRewards), censored for display. By the time they
+ * exist the rewards are granted — every reader censors the file's own text
+ * FIRST, so a filter that is down earns nothing — and a failure here can only
+ * be the filter dropping out in between. It withholds the notices and says
+ * so; it never takes the command's output with it. Before, a failure here
+ * replaced everything with CENSOR_UNAVAILABLE: a conquered vault, its box
+ * never shown, and a multi-file grep's other results thrown away (code
+ * review, 2026-12-24).
+ */
+export async function censoredNotices(context: CommandContext, serverId: string, notices: string[]): Promise<string> {
+  if (notices.length === 0) return "";
+  try {
+    return await censorForViewer(context, serverId, notices.join(""));
+  } catch (err) {
+    logger.warn({ err, userId: context.userId, serverId }, "fileView: censorship filter unavailable, withholding reward notices");
+    return NOTICES_WITHHELD;
+  }
+}
+
 /**
  * What reading a file EARNS, beyond its text: vault conquest, `.aida` DarkNet
  * discovery, this server's key fragment, and the CREDENTIALS DETECTED hint.
@@ -229,23 +252,28 @@ export function playerShellFs(context: CommandContext, serverId: string, cwd: st
       const r = await fs.readFile(serverId, context.userId, path, undefined, { earns: !walked });
       if (!r.success) return failure(r);
       const raw = String(r.data?.content ?? "");
+      // Censored BEFORE anything is earned: a filter that is down withholds
+      // the file and grants nothing (it conquered the vault and then hid the
+      // box, code review 2026-12-24).
+      let value: string;
+      try {
+        value = await censorForViewer(context, serverId, await redact(raw));
+      } catch (err) {
+        logger.warn({ err, userId: context.userId, serverId }, "fileView: censorship filter unavailable, withholding file");
+        return { ok: false, message: CENSOR_UNAVAILABLE, code: "CENSOR_UNAVAILABLE" };
+      }
       if (!walked) {
         for (const n of await fileReadRewards(context, serverId, path, raw, once)) {
           if (!earned.includes(n)) earned.push(n);
         }
       }
-      const redacted = await redact(raw);
-      try {
-        return { ok: true, value: await censorForViewer(context, serverId, redacted) };
-      } catch (err) {
-        logger.warn({ err, userId: context.userId, serverId }, "fileView: censorship filter unavailable, withholding file");
-        return { ok: false, message: CENSOR_UNAVAILABLE, code: "CENSOR_UNAVAILABLE" };
-      }
+      return { ok: true, value };
     },
 
     async list(path) {
-      // `find` and `grep -r` see what `ls -a` sees: hidden entries only once a
-      // sweep revealed them (strict A). They listed every hidden file before.
+      // `find` and `grep -r` see what `ls -a` sees: a hidden entry only if this
+      // player created it or a sweep revealed it (strict A). They listed every
+      // hidden file before.
       const r = await fs.listDirectory(serverId, context.userId, path, "revealed");
       if (!r.success) return failure(r);
       const entries = (r.data?.entries ?? []) as Array<{ name: string; type: "file" | "directory" }>;
