@@ -64,9 +64,11 @@ function operands(io: ShellIO, files: string[]): string[] | null {
 
 /**
  * Open one operand for reading. On failure writes `cmd: name: reason` to
- * stderr and returns null. `-` is stdin.
+ * stderr and returns null. `-` is stdin. `keepCR`: lines keep a CRLF file's
+ * `\r` — for `wc`, which counts characters; everyone else gets the lines as
+ * the player sees them.
  */
-async function open(io: ShellIO, cmd: string, operand: string): Promise<AsyncIterable<string> | null> {
+async function open(io: ShellIO, cmd: string, operand: string, opts: { keepCR?: boolean } = {}): Promise<AsyncIterable<string> | null> {
   if (operand === "-") {
     if (io.stdin) return io.stdin;
     io.stderr.write(`${cmd}: -: nothing is piped in`);
@@ -76,6 +78,11 @@ async function open(io: ShellIO, cmd: string, operand: string): Promise<AsyncIte
   if (!r.ok) {
     io.stderr.write(`${cmd}: ${operand}: ${r.message}`);
     return null;
+  }
+  if (opts.keepCR) {
+    const raw = r.value === "" ? [] : r.value.split("\n");
+    if (raw[raw.length - 1] === "") raw.pop();
+    return iterate(raw, io);
   }
   return iterate(splitLines(r.value), io);
 }
@@ -180,7 +187,11 @@ export const grep: StreamCommand = {
       const files = o.positionals.length > 0 ? o.positionals : recursive ? ["."] : operands(io, []);
       if (!files) return usage(io, "grep", "no file given", GREP_USAGE, 2);
 
-      const showName = f.has("H") || (!f.has("h") && (files.length > 1 || recursive));
+      // Names: with -H, or with several operands; under -r also for whatever
+      // a walked directory yields — but `grep -r x onefile` has no prefix, as
+      // in GNU grep (code review, 2026-12-24: -r alone used to force names).
+      const showName = f.has("H") || (!f.has("h") && files.length > 1);
+      const showWalked = f.has("H") || !f.has("h");
       const budget: Budget = { steps: MATCH_BUDGET };
       let selected = false; // a line was selected (exit 0)
       let listedL = false; // -L printed a name
@@ -193,7 +204,7 @@ export const grep: StreamCommand = {
       };
 
       /** Search one input. Resolves true when -q has its answer and the run should stop. */
-      const search = async (name: string, lines: AsyncIterable<string>): Promise<boolean> => {
+      const search = async (name: string, lines: AsyncIterable<string>, named = showName): Promise<boolean> => {
         let count = 0;
         let n = 0;
         for await (const line of lines) {
@@ -215,9 +226,12 @@ export const grep: StreamCommand = {
           if (f.has("q")) return true;
           if (f.has("l") || f.has("L")) break;
           if (f.has("c")) continue;
-          io.stdout.write(`${showName ? `${name}:` : ""}${f.has("n") ? `${n}:` : ""}${line}`);
+          io.stdout.write(`${named ? `${name}:` : ""}${f.has("n") ? `${n}:` : ""}${line}`);
         }
-        if (f.has("c")) io.stdout.write(showName ? `${name}:${count}` : String(count));
+        // -l / -L win over -c, as in GNU grep: -l stops at the first hit, so
+        // the count it printed was 1 whatever the file held, next to the name
+        // (code review, 2026-12-24).
+        if (f.has("c") && !f.has("l") && !f.has("L")) io.stdout.write(named ? `${name}:${count}` : String(count));
         if (f.has("l") && count > 0) io.stdout.write(name);
         if (f.has("L") && count === 0) {
           io.stdout.write(name);
@@ -230,7 +244,7 @@ export const grep: StreamCommand = {
       const searchFile = async (path: string, display: string, inWalk: boolean): Promise<boolean | "cap"> => {
         if (filesRead >= GREP_MAX_FILES) return "cap";
         filesRead++;
-        const r = await io.fs.readText(path);
+        const r = await io.fs.readText(path, inWalk ? { walked: true } : undefined);
         if (!r.ok) {
           // An encrypted file in a recursive search is what a binary file is
           // to GNU grep: not an error, just not searchable. Counted, and
@@ -239,7 +253,7 @@ export const grep: StreamCommand = {
           else fail(`grep: ${display}: ${r.message}`);
           return false;
         }
-        return search(display, iterate(splitLines(r.value), io));
+        return search(display, iterate(splitLines(r.value), io), inWalk ? showWalked : showName);
       };
 
       try {
@@ -326,7 +340,9 @@ export const wc: StreamCommand = {
       const total = [0, 0, 0];
       let code = 0;
       for (const operand of files) {
-        const src = await open(io, "wc", operand);
+        // keepCR: splitLines drops a CRLF file's `\r`, and -c lost one
+        // character a line (code review, 2026-12-24).
+        const src = await open(io, "wc", operand, { keepCR: true });
         if (!src) {
           code = 1;
           continue;
@@ -377,7 +393,11 @@ export const head: StreamCommand = {
       if (o.error) return usage(io, "head", o.error, HEAD_USAGE);
       const raw = o.values.get("n") ?? "10";
       if (!/^-?\d+$/.test(raw)) return usage(io, "head", `invalid number of lines: '${raw}'`, HEAD_USAGE);
-      const n = Number(raw);
+      // The SIGN decides the mode, not the value: `-0` is all but the last 0
+      // lines — the whole file — and Number("-0") >= 0 sent it down the
+      // print-nothing branch (code review, 2026-12-24).
+      const allBut = raw.startsWith("-");
+      const n = Math.abs(Number(raw));
       const files = operands(io, o.positionals);
       if (!files) return usage(io, "head", "missing file operand", HEAD_USAGE);
       const headers = o.flags.has("v") || (files.length > 1 && !o.flags.has("q"));
@@ -392,7 +412,7 @@ export const head: StreamCommand = {
         }
         if (headers) header(io, shown, operand);
         shown++;
-        if (n >= 0) {
+        if (!allBut) {
           // Stops reading as soon as it has N lines — the reason head is
           // stream-aware: on a pipe it must not wait for the producer to end.
           if (n === 0) continue;
@@ -406,7 +426,7 @@ export const head: StreamCommand = {
           const hold: string[] = [];
           for await (const line of src) {
             hold.push(line);
-            if (hold.length > -n) io.stdout.write(hold.shift()!);
+            if (hold.length > n) io.stdout.write(hold.shift()!);
           }
         }
       }

@@ -305,6 +305,14 @@ async function main() {
       ["grep: ./var/locked: Permission denied", "grep: 1 encrypted file skipped — crack to search it"], 2],
     ["grep -s silences file errors (the status still says so)", T.grep, ["-rls", "key", "."], ["./home/notes.txt", "./.hidden"], [], 2],
     ["grep -r on a clean tree → 0", T.grep, ["-r", "gateway", "etc"], ["etc/hosts:10.0.0.5 gateway"], [], 0],
+    // Code review 2026-12-24: -r alone forced a name prefix; GNU grep shows
+    // names for a walked directory or several operands, not for one file.
+    ["grep -r on one regular file: no name prefix", T.grep, ["-r", "root", "etc/passwd"], ["root:x:0:0:root:/root:/bin/bash"], [], 0],
+    ["grep -rH on one file: the prefix on request", T.grep, ["-rH", "root", "etc/passwd"], ["etc/passwd:root:x:0:0:root:/root:/bin/bash"], [], 0],
+    ["grep -rh on a directory: no prefix on request", T.grep, ["-rh", "gateway", "etc"], ["10.0.0.5 gateway"], [], 0],
+    // -l stopped at the first hit, so -c printed `name:1` beside the name.
+    ["grep -lc: -l wins, names only", T.grep, ["-lc", "x", "etc/passwd", "etc/hosts"], ["etc/passwd"], [], 0],
+    ["grep -Lc: -L wins, names only", T.grep, ["-Lc", "x", "etc/passwd", "etc/hosts"], ["etc/hosts"], [], 0],
     ["grep: a directory without -r", T.grep, ["x", "etc"], [], ["grep: etc: Is a directory"], 2],
     ["grep: a malformed pattern → 2", T.grep, ["(", "etc/passwd"], [], ["grep: unmatched ( or \\("], 2],
     ["grep: no file and nothing piped in → usage, 2", T.grep, ["root"], [], ["grep: no file given", "usage: grep [-icvnlLrwFHhsq] [-e PATTERN] PATTERN [FILE...]"], 2],
@@ -322,6 +330,8 @@ async function main() {
     ["head -n3", T.head, ["-n3", "lines.txt"], range(1, 3), [], 0],
     ["head -n 0", T.head, ["-n", "0", "lines.txt"], [], [], 0],
     ["head -n -12: all but the last 12", T.head, ["-n", "-12", "lines.txt"], range(1, 3), [], 0],
+    // Number("-0") >= 0 took the print-nothing branch (code review, 2026-12-24).
+    ["head -n -0: all but the last 0 — the whole file", T.head, ["-n", "-0", "lines.txt"], range(1, 15), [], 0],
     ["head: several files get headers", T.head, ["-n", "1", "etc/hosts", "etc/passwd"], ["==> etc/hosts <==", "127.0.0.1 localhost", "", "==> etc/passwd <==", "root:x:0:0:root:/root:/bin/bash"], [], 0],
     ["head: a bad count", T.head, ["-n", "x", "lines.txt"], [], ["head: invalid number of lines: 'x'", "usage: head [-n N] FILE..."], 1],
     ["head: a directory → 1", T.head, ["etc"], [], ["head: etc: Is a directory"], 1],
@@ -368,6 +378,18 @@ async function main() {
     const ok = eq(r.out, wantOut) && eq(r.err, wantErr) && r.code === wantCode;
     check(`${what}  (${cmd.name} ${argv.join(" ")})`, ok, ok ? "" : JSON.stringify(r));
   }
+  // Code review 2026-12-24: splitLines drops a CRLF file's \r, and wc -c lost
+  // a character a line ("a\r\nb\r\n" counted 4).
+  const crlf = await run(T.wc, ["crlf.txt"], fakeFs(dir({ "crlf.txt": file("a b\r\nc\r\n") })));
+  const crlfHead = await run(T.head, ["crlf.txt"], fakeFs(dir({ "crlf.txt": file("a b\r\nc\r\n") })));
+  check("wc counts a CRLF file's characters as stored (\r included), and its lines and words as shown; other commands still drop the \r",
+    eq(crlf.out, ["2 3 8 crlf.txt"]) && eq(crlfHead.out, ["a b", "c"]), JSON.stringify([crlf.out, crlfHead.out]));
+  // Decision A: grep tells the filesystem which reads a walk made.
+  const walkLog: Array<[string, boolean]> = [];
+  const logFs: ShellFs = { ...fs, readText: (p, o) => { walkLog.push([p, o?.walked === true]); return fs.readText(p, o); } };
+  await run(T.grep, ["-r", "zzz", "etc", "home/notes.txt"], logFs);
+  check("grep -r marks the files its walk reaches as walked, and a file named on the command line as not",
+    eq(walkLog, [["/etc/hosts", true], ["/etc/passwd", true], ["/home/notes.txt", false]]), JSON.stringify(walkLog));
   const cwdFs = fakeFs(TREE, "/home");
   const rel = await run(T.find, ["..", "-maxdepth", "1", "-name", "e*"], cwdFs);
   check("relative paths resolve against the cwd: find .. from /home", eq(rel.out, ["../etc"]) && rel.code === 0, JSON.stringify(rel));
@@ -590,15 +612,22 @@ async function main() {
   const INTEL = "Contact AIDA via agent@corp.example\nthe FORBIDDEN word\nnothing here\n";
   const listCalls: Array<{ path: string; user: string; hidden: string | undefined; extra: unknown }> = [];
   const files: Record<string, string> = { "/data/intel.txt": INTEL, "/data/.aida_probe": "hi", "/vault_payload.enc": "payload", "/data/keys.txt": "KEY-7731 opens 10.0.0.9" };
+  /** What each read asked readFile for: `earns: false` is a read the player did not aim at. */
+  const readOpts: Array<{ path: string; earns: boolean | undefined }> = [];
+  let rootListed = false; // `/` lists /data and the vault payload once a check switches it on
   const stubFileService = {
-    readFile: async (_s: string, _u: string, path: string) =>
-      path in files ? { success: true, data: { content: files[path] } } : { success: false, message: `File not found: ${path}`, error: "NOT_FOUND" },
+    readFile: async (_s: string, _u: string, path: string, _key?: string, opts?: { earns?: boolean }) => {
+      readOpts.push({ path, earns: opts?.earns });
+      return path in files ? { success: true, data: { content: files[path] } } : { success: false, message: `File not found: ${path}`, error: "NOT_FOUND" };
+    },
     listDirectory: async (_s: string, user: string, path: string, hidden?: string, extra?: unknown) => {
       listCalls.push({ path, user, hidden, extra });
-      return { success: true, data: { entries: path === "/data" ? [{ name: ".aida_probe", type: "file" }, { name: "intel.txt", type: "file" }] : [] } };
+      const entries = path === "/data" ? [{ name: ".aida_probe", type: "file" }, { name: "intel.txt", type: "file" }]
+        : path === "/" && rootListed ? [{ name: "data", type: "directory" }, { name: "vault_payload.enc", type: "file" }] : [];
+      return { success: true, data: { entries } };
     },
     statPath: async (_s: string, _u: string, path: string) =>
-      path === "/data" ? { success: true, data: { isDirectory: true } }
+      path === "/data" || (path === "/" && rootListed) ? { success: true, data: { isDirectory: true } }
         : path in files ? { success: true, data: { isDirectory: false } } : { success: false, message: "x", error: "NOT_FOUND" },
     scanForAccessKeys: async (raw: string) => (rewarding && raw.includes("KEY-") ? ["10.0.0.9"] : []),
   };
@@ -672,10 +701,32 @@ async function main() {
   check("the fragment notice is censored like cat's (FORBIDDEN in the holder's name)",
     headProbe.output.includes("held by [CENSORED]_crew") && catProbe.output.includes("held by [CENSORED]_crew"));
   fragmentCalls = 0;
-  const grepAll = await exec(text, "grep", ["-rc", "zz", "/data"]);
+  const grepAll = await exec(text, "grep", ["-c", "zz", "/data/intel.txt", "/data/.aida_probe", "/data/keys.txt"]);
   const intelCount = grepAll.output.split("[INTEL]").length - 1;
-  check("grep -r over several files: the server's fragment is checked ONCE, its notice shown once",
+  check("grep over several NAMED files: the server's fragment is checked ONCE, its notice shown once",
     fragmentCalls === 1 && intelCount === 1, `${fragmentCalls} checks, ${intelCount} notices`);
+  // Maintainer's decision A (code review, 2026-12-24): only a file the player
+  // named earns. One `grep -r zzz /` conquered a vault, discovered .aida files
+  // and completed read objectives for up to 200 files never opened.
+  rootListed = true;
+  discoveries.length = 0;
+  conquests = 0;
+  fragmentCalls = 0;
+  readOpts.length = 0;
+  const walkAll = await exec(text, "grep", ["-rc", "zzz", "/"]);
+  const walkedPaths = readOpts.map((r) => r.path).sort();
+  check("grep -r: the files a walk reaches earn nothing — no vault conquest, no .aida discovery, no fragment check, no notices",
+    conquests === 0 && discoveries.length === 0 && fragmentCalls === 0 && !walkAll.output.includes("[") && !walkAll.output.includes("VAULT")
+      && eq(walkedPaths, ["/data/.aida_probe", "/data/intel.txt", "/vault_payload.enc"]),
+    `${conquests} conquests, ${discoveries.length} discoveries, ${fragmentCalls} fragment checks; read ${walkedPaths.join(" ")}`);
+  check("…and the walk asks readFile not to count them (earns: false — no read stat, no read objective, no faction discovery)",
+    readOpts.length === 3 && readOpts.every((r) => r.earns === false), JSON.stringify(readOpts));
+  readOpts.length = 0;
+  const namedVault = await exec(text, "grep", ["-c", "zzz", "/vault_payload.enc"]);
+  check("…while a file named on the command line earns what cat earns (the vault is conquered, readFile counts it)",
+    conquests === 1 && namedVault.output.includes("VAULT CONQUERED") && readOpts.length === 1 && readOpts[0]!.earns === true,
+    `${conquests} conquests; ${JSON.stringify(readOpts)}`);
+  rootListed = false;
   const catKeys = await exec(sys, "cat", ["/data/keys.txt"]);
   const wcKeys = await exec(text, "wc", ["-l", "keys.txt"]);
   const grepBox = await exec(text, "grep", ["-c", "CREDENTIALS", "keys.txt"]);
@@ -735,6 +786,33 @@ async function main() {
       const lineCount = T.splitLines(content).length;
       const wcOut = await run8("wc", ["-l", path]);
       check("wc -l counts the file's lines as readFile holds them", textOf(wcOut) === `${lineCount} ${path}`, textOf(wcOut));
+      // Decision A, on the real FileService: a read with earns:false (what a
+      // grep -r walk asks for) counts toward no read stat, no read objective,
+      // no faction discovery; the default read still counts all three.
+      const svc: any = realFileService;
+      const savedHooks = { m: svc.missionIntegration, f: svc.factionKnowledge };
+      const hookCalls = { mission: 0, faction: 0 };
+      svc.missionIntegration = { onFileOperation: async () => { hookCalls.mission++; } };
+      svc.factionKnowledge = { getPlayerFactionId: async () => { hookCalls.faction++; return null; } };
+      try {
+        const stat = async () => (await prisma.playerProgress.findUniqueOrThrow({ where: { userId: me.id }, select: { filesAccessed: true } })).filesAccessed;
+        const settle = () => new Promise((r) => setTimeout(r, 400)); // the stat is fire-and-forget
+        const s0 = await stat();
+        const quiet = await svc.readFile(home, me.id, path, undefined, { earns: false });
+        await settle();
+        const s1 = await stat();
+        const quietHooks = { ...hookCalls };
+        const loud = await svc.readFile(home, me.id, path);
+        await settle();
+        const s2 = await stat();
+        check("readFile earns:false (a grep -r walk) reads the file but counts nothing; the default read counts the stat, the objective hook and faction discovery",
+          quiet.success && loud.success && s1 === s0 && quietHooks.mission === 0 && quietHooks.faction === 0
+            && s2 === s0 + 1 && hookCalls.mission === 1 && hookCalls.faction === 1,
+          `stat ${s0}→${s1}→${s2}; hooks quiet ${JSON.stringify(quietHooks)} then ${JSON.stringify(hookCalls)}`);
+      } finally {
+        svc.missionIntegration = savedHooks.m;
+        svc.factionKnowledge = savedHooks.f;
+      }
       const word = /[A-Za-z]{4,}/.exec(content)![0];
       const want = T.splitLines(content).filter((l) => l.includes(word)).length;
       const gc = await run8("grep", ["-cF", word, path]);

@@ -420,14 +420,21 @@ export class FileService {
   }
 
   /**
-   * Read file contents (cat)
+   * Read file contents (cat).
+   *
+   * `opts.earns: false` — a read the player did not aim at this file (a
+   * `grep -r` walking past it, maintainer's decision A, 2026-12-24): the
+   * audit log and a honeypot still see it, but it counts toward no read stat,
+   * no "read this file" objective and no faction discovery. Default true.
    */
   async readFile(
     serverId: string,
     userId: string,
     path: string,
     decryptionKey?: string,
+    opts: { earns?: boolean } = {},
   ): Promise<FileOperationResult> {
+    const earns = opts.earns !== false;
     try {
       // Validate path for security
       if (!isPathSafe(path)) {
@@ -545,12 +552,12 @@ export class FileService {
       // Increment filesAccessed stat (fire-and-forget)
       // Fire-and-forget telemetry. `updateMany` inside the repository means a
       // player with no progress row is a no-op rather than a swallowed P2025.
-      this.playerProgress
+      if (earns) this.playerProgress
         .incrementCounter(userId, "filesAccessed")
         .catch(() => {});
 
       // Track for mission objectives
-      if (this.missionIntegration) {
+      if (earns && this.missionIntegration) {
         await this.missionIntegration.onFileOperation(
           userId,
           "read",
@@ -560,7 +567,7 @@ export class FileService {
       }
 
       // Track file discovery for faction knowledge (non-home servers only)
-      if (this.factionKnowledge) {
+      if (earns && this.factionKnowledge) {
         this.factionKnowledge
           .getPlayerFactionId(userId)
           .then((factionId) => {
@@ -2066,13 +2073,22 @@ export class FileService {
     };
   }
 
-  /** Record that a sweep revealed these hidden nodes to this player (idempotent). */
-  public async markRevealed(userId: string, nodeIds: string[]): Promise<void> {
-    if (nodeIds.length === 0) return;
+  /**
+   * Record that a sweep revealed these hidden nodes to this player
+   * (idempotent). Only nodes that still exist: one deleted between `sweep` and
+   * `sweep.reveal` (a dungeon collapse, a purge) made the whole insert fail on
+   * its foreign key, every retry with it, and the solved sweep was lost (code
+   * review, 2026-12-24). Returns the ids recorded.
+   */
+  public async markRevealed(userId: string, nodeIds: string[]): Promise<string[]> {
+    if (nodeIds.length === 0) return [];
+    const alive = (await prisma.fileSystemNode.findMany({ where: { id: { in: nodeIds } }, select: { id: true } })).map((n) => n.id);
+    if (alive.length === 0) return [];
     await prisma.revealedFile.createMany({
-      data: nodeIds.map((nodeId) => ({ userId, nodeId })),
+      data: alive.map((nodeId) => ({ userId, nodeId })),
       skipDuplicates: true,
     });
+    return alive;
   }
 
   /** A child of a directory by exact name (and type). System read: no access check. */

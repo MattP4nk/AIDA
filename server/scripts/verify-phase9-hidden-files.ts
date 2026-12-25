@@ -14,7 +14,8 @@
  *       through the real modules and a real sweep + sweep.reveal. A reveal is
  *       stored (RevealedFile), so it outlives the session — it lived on the
  *       session, which a page reload destroys — and is the revealer's alone. A
- *       second sweep asks only for what is still hidden from this player.
+ *       second sweep asks only for what is still hidden from this player. A
+ *       file deleted between sweep and reveal does not sink the sweep.
  *   H3  wiring and content: analyze's exact lookup sees everything; the
  *       tutorial teaches sweep → sweep.reveal → ls -a; the forum post agrees.
  *
@@ -249,6 +250,38 @@ async function main() {
     const third = emitted.at(-1);
     check("once everything is revealed, a sweep reports a clean directory",
       third?.success === true && /No hidden anomalies/.test(String(third?.output)) && !third?.data?.challenge, String(third?.output).slice(0, 100));
+
+    // A file deleted between sweep and sweep.reveal (a dungeon collapse, a
+    // purge): the insert failed on its foreign key, and every retry with it,
+    // so the solved sweep was lost (code review, 2026-12-24).
+    const solve = async () => {
+      emitted.length = 0;
+      await files.executeSweep(ctx, home, base, 5);
+      const sc = parseScan(emitted.filter((p) => p?.data?.challenge).pop()?.data?.challenge?.displayText ?? []);
+      const hiddenNow = (await prisma.fileSystemNode.findMany({ where: { parentId: myDir.id, isHidden: true }, select: { name: true } })).map((r) => r.name);
+      return sc.missing.map((inode) => permutations(sc.fragments.filter((f) => f.inode === inode).map((f) => f.text)).map((x) => x.join("")).find((n) => hiddenNow.includes(n)) ?? "?");
+    };
+    const dropNode = async (id: string) => {
+      await prisma.fileSystemNode.delete({ where: { id } });
+      nodeIds.splice(nodeIds.indexOf(id), 1);
+    };
+    const doomed = await mk(".doomed", true, "x\n");
+    await mk(".survivor", true, "y\n");
+    const pair = await solve();
+    await dropNode(doomed.id);
+    const partial = await exec(files, "sweep.reveal", pair);
+    check("a file deleted mid-sweep: the solved sweep still reveals the survivor and says one is gone",
+      partial.success && /1 hidden entry revealed/.test(partial.text) && /1 was deleted since the scan/.test(partial.text)
+        && (await names("revealed")).includes(".survivor") && pair.sort().join(" ") === ".doomed .survivor",
+      `${pair.join(" ")} → ${partial.text.replace(/\n/g, " ⏎ ")}`);
+    const last = await mk(".last", true, "z\n");
+    const lone = await solve();
+    await dropNode(last.id);
+    const none = await exec(files, "sweep.reveal", lone);
+    const retry = await exec(files, "sweep.reveal", lone);
+    check("…and when every file is gone: solved, nothing to reveal, the sweep ends (no endless retry)",
+      none.success && /nothing left to reveal/.test(none.text) && !retry.success && /No active sweep session/.test(retry.text),
+      `${none.text.split("\n")[0]} | ${retry.text}`);
   } catch (err) {
     check("H2 ran without throwing", false, String(err instanceof Error ? err.stack : err).slice(0, 400));
   } finally {

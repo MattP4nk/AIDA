@@ -6259,6 +6259,36 @@ challenge" while the panel counted down. Now it deletes only the session that en
 Browser-verified: two hops inside 5 s; sweep → reveal → page reload → `ls -a /etc` still lists both
 files; a second sweep says "No hidden anomalies".
 
+### Phase 9 step 4 — third code review (2026-12-24)
+
+7 findings, all fixed (maintainer: option A for the grep -r rewards).
+
+1. **A file deleted between `sweep` and `sweep.reveal` sank the solved sweep.** `RevealedFile.nodeId`
+   is a foreign key; one purged node failed the insert and every retry with it. `markRevealed` now
+   records only nodes that still exist and returns them; the reply says how many were revealed and
+   how many were deleted since the scan, and "nothing left to reveal" ends the sweep.
+2. **My `RevealedFile` model sat between `PlayerKnowledge`'s `///` comment and its model** — moved
+   above it (no DB change).
+3. **`head -n -0` printed nothing** (`Number("-0") >= 0`); the sign decides now.
+4. **`grep -r x onefile` prefixed names**; GNU shows names for several operands or a walked
+   directory. `showWalked` for walk results, `showName` for operands.
+5. **`grep -lc` printed `name:1` and the name**; -l/-L win over -c.
+6. **`wc -c` undercounted CRLF files**: `open(…, { keepCR: true })` for wc only.
+7. **DECIDED (maintainer, option A): only a file named on the command line earns.** One
+   `grep -r zzz /` conquered vaults, discovered .aida files, checked the fragment and — beyond what
+   the review saw — counted `filesAccessed`, fired "read this file" mission objectives and faction
+   discovery for up to 200 files never opened (all inside `FileService.readFile`).
+   `ShellFs.readText(path, { walked })`; grep's walk passes it; `playerShellFs` skips
+   `fileReadRewards` and calls `readFile(…, { earns: false })`, which skips the stat, the mission
+   hook and faction knowledge. The audit log and honeypot alerts still fire: the read happened.
+   The old check "grep -r: the fragment is checked once" asserted the opposite of A; it now uses
+   named files.
+
+Harnesses: `verify-phase9-text-utils` 159, `verify-phase9-hidden-files` 27.
+**11 controls RED** (six for #7: grep's flag, fileView's rewards, fileView's `earns`, and each of
+readFile's three counters; one each for the rest). The schema comment move has no control — a
+comment's placement has no behaviour to observe; checked by reading the schema.
+
 ---
 
 ## Effort summary

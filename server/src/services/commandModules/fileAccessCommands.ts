@@ -264,8 +264,11 @@ export class FileAccessCommandsModule implements CommandModule {
     if (correct) {
       // Persisted, not on the session: the session dies with the last socket,
       // and a page reload forgot every reveal (code review, 2026-12-24).
+      // Only entries that still exist are recorded; a retry after a failed
+      // write re-checks, so it cannot fail the same way forever.
+      let recorded: string[];
       try {
-        await context.fileService.markRevealed(context.userId, sweepSession.hiddenFileIds);
+        recorded = await context.fileService.markRevealed(context.userId, sweepSession.hiddenFileIds);
       } catch (err) {
         logger.error({ err, userId: context.userId }, "fileAccessCommands.handleSweepReveal: could not record the reveal");
         return errorResult("Sweep solved, but the reveal could not be recorded. Run 'sweep.reveal' again.");
@@ -278,10 +281,14 @@ export class FileAccessCommandsModule implements CommandModule {
       } catch (err) { logger.warn({ err }, "fileAccessCommands.handleSweepReveal: non-critical step failed"); }
 
       activeSweepSessions.delete(context.userId);
+      const gone = sweepSession.hiddenFileIds.length - recorded.length;
+      const goneLine = gone > 0 ? `${gone} ${gone === 1 ? "was" : "were"} deleted since the scan.\n` : "";
       return {
         success: true,
-        output: `Sweep successful! ${sweepSession.hiddenFileIds.length} hidden entries revealed.\n` +
-          "Use 'ls -a' to see them.\n" + skillAwardLine("forensics", gained),
+        output: recorded.length > 0
+          ? `Sweep successful! ${recorded.length} hidden ${recorded.length === 1 ? "entry" : "entries"} revealed.\n` + goneLine +
+            "Use 'ls -a' to see them.\n" + skillAwardLine("forensics", gained)
+          : "Sweep solved, but the hidden entries were deleted since the scan — nothing left to reveal.\n" + skillAwardLine("forensics", gained),
         data: { fileAccessResolved: true },
         timestamp: new Date(),
       };

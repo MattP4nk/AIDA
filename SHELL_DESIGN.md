@@ -219,8 +219,11 @@ interface StreamCommand {
 **As built (step 4, `server/src/services/shell/stream.ts`):** `io.fs` (a `ShellFs`: resolve /
 readText / list / stat) replaces `serverId` and the `ctx` argument — a utility reads files ONLY
 through it, so it cannot skip the permission + redaction + censorship path `cat` uses
-(`commandModules/fileView.ts`), and a harness can hand it a fake filesystem. `env` waits for step
-10. `run(argv, io)`; exit codes are GNU's (grep 1 = no match, 2 = trouble) and travel in
+(`commandModules/fileView.ts`), and a harness can hand it a fake filesystem. A read earns what
+`cat` earns only when the player named the file: `readText(path, { walked: true })` — a file
+`grep -r` walked into — earns nothing (maintainer's decision, 2026-12-24). Pipes and redirection
+must keep that line: a file a command names earns, a file a walk reaches does not. `env` waits for
+step 10. `run(argv, io)`; exit codes are GNU's (grep 1 = no match, 2 = trouble) and travel in
 `CommandResult.exitCode`.
 
 ### 6.3 The adapter

@@ -221,12 +221,18 @@ export function playerShellFs(context: CommandContext, serverId: string, cwd: st
     notices: () => [...earned],
     resolve: (word) => resolvePath(word, cwd),
 
-    async readText(path) {
-      const r = await fs.readFile(serverId, context.userId, path);
+    async readText(path, opts) {
+      // A file `grep -r` walked into was not aimed at: no rewards, no read
+      // objective (decision A, code review 2026-12-24). `grep -r zzz /` on a
+      // vault server conquered the vault without the payload ever being opened.
+      const walked = opts?.walked === true;
+      const r = await fs.readFile(serverId, context.userId, path, undefined, { earns: !walked });
       if (!r.success) return failure(r);
       const raw = String(r.data?.content ?? "");
-      for (const n of await fileReadRewards(context, serverId, path, raw, once)) {
-        if (!earned.includes(n)) earned.push(n);
+      if (!walked) {
+        for (const n of await fileReadRewards(context, serverId, path, raw, once)) {
+          if (!earned.includes(n)) earned.push(n);
+        }
       }
       const redacted = await redact(raw);
       try {

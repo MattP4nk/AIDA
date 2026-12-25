@@ -36,8 +36,14 @@ export interface FsEntry {
 export interface ShellFs {
   /** A word as typed (relative, `~`, `..`) → absolute path, against the cwd. */
   resolve(word: string): string;
-  /** File text exactly as `cat` would show it to this player. */
-  readText(path: string): Promise<FsResult<string>>;
+  /**
+   * File text exactly as `cat` would show it to this player. `walked`: the
+   * file was reached by walking a directory (`grep -r`), not named by the
+   * player — the read earns nothing, as `find` earns nothing (maintainer's
+   * decision A, 2026-12-24). A file named on the command line earns what
+   * `cat` earns.
+   */
+  readText(path: string, opts?: { walked?: boolean }): Promise<FsResult<string>>;
   /** Directory entries this player may see, hidden ones included (as `ls -a`). */
   list(path: string): Promise<FsResult<FsEntry[]>>;
   stat(path: string): Promise<FsResult<{ isDirectory: boolean }>>;

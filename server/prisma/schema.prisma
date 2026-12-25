@@ -1874,8 +1874,6 @@ model KnowledgeTopic {
   @@map("knowledge_topics")
 }
 
-/// What one player knows about one topic. Absence of a row IS level 0
-/// ("you don't know this exists"), which is why there is no level-0 value.
 /// A hidden file a player's sweep revealed to THEM (strict A, 2026-12-24: a
 /// hidden entry is listed — `ls -a`, find, grep -r, Tab — only once revealed).
 /// It lived on the in-memory PlayerSession, which is destroyed when the last
@@ -1894,6 +1892,8 @@ model RevealedFile {
   @@map("revealed_files")
 }
 
+/// What one player knows about one topic. Absence of a row IS level 0
+/// ("you don't know this exists"), which is why there is no level-0 value.
 model PlayerKnowledge {
   id      String @id @default(cuid())
   userId  String @map("user_id")
