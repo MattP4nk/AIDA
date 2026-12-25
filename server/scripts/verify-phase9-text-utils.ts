@@ -637,12 +637,17 @@ async function main() {
   const files: Record<string, string> = { "/data/intel.txt": INTEL, "/data/.aida_probe": "hi", "/vault_payload.enc": "payload", "/data/keys.txt": "KEY-7731 opens 10.0.0.9" };
   /** What each read asked readFile for: `earns: false` is a read the player did not aim at. */
   const readOpts: Array<{ path: string; earns: boolean | undefined }> = [];
+  /** Files whose read was credited (fileService.creditRead): what the player was shown. */
+  const credited: string[] = [];
   let rootListed = false; // `/` lists /data and the vault payload once a check switches it on
   const stubFileService = {
     readFile: async (_s: string, _u: string, path: string, _key?: string, opts?: { earns?: boolean }) => {
       readOpts.push({ path, earns: opts?.earns });
-      return path in files ? { success: true, data: { content: files[path] } } : { success: false, message: `File not found: ${path}`, error: "NOT_FOUND" };
+      return path in files
+        ? { success: true, data: { content: files[path], credit: { id: path, name: path, isEncrypted: false, isHidden: false, size: files[path]!.length } } }
+        : { success: false, message: `File not found: ${path}`, error: "NOT_FOUND" };
     },
+    creditRead: async (_u: string, _s: string, credit: { id: string }) => { credited.push(credit.id); },
     listDirectory: async (_s: string, user: string, path: string, hidden?: string, extra?: unknown) => {
       listCalls.push({ path, user, hidden, extra });
       const entries = path === "/data" ? [{ name: ".aida_probe", type: "file" }, { name: "intel.txt", type: "file" }]
@@ -744,19 +749,20 @@ async function main() {
   conquests = 0;
   fragmentCalls = 0;
   readOpts.length = 0;
+  credited.length = 0;
   const walkAll = await exec(text, "grep", ["-rc", "zzz", "/"]);
   const walkedPaths = readOpts.map((r) => r.path).sort();
   check("grep -r: the files a walk reaches earn nothing — no vault conquest, no .aida discovery, no fragment check, no notices",
     conquests === 0 && discoveries.length === 0 && fragmentCalls === 0 && !walkAll.output.includes("[") && !walkAll.output.includes("VAULT")
       && eq(walkedPaths, ["/data/.aida_probe", "/data/intel.txt", "/vault_payload.enc"]),
     `${conquests} conquests, ${discoveries.length} discoveries, ${fragmentCalls} fragment checks; read ${walkedPaths.join(" ")}`);
-  check("…and the walk asks readFile not to count them (earns: false — no read stat, no read objective, no faction discovery)",
-    readOpts.length === 3 && readOpts.every((r) => r.earns === false), JSON.stringify(readOpts));
+  check("…and the walk counts no read (readFile earns: false, no creditRead — no read stat, no read objective, no faction discovery)",
+    readOpts.length === 3 && readOpts.every((r) => r.earns === false) && credited.length === 0, `${JSON.stringify(readOpts)} credited ${JSON.stringify(credited)}`);
   readOpts.length = 0;
   const namedVault = await exec(text, "grep", ["-c", "zzz", "/vault_payload.enc"]);
-  check("…while a file named on the command line earns what cat earns (the vault is conquered, readFile counts it)",
-    conquests === 1 && namedVault.output.includes("VAULT CONQUERED") && readOpts.length === 1 && readOpts[0]!.earns === true,
-    `${conquests} conquests; ${JSON.stringify(readOpts)}`);
+  check("…while a file named on the command line earns what cat earns (the vault is conquered, its read credited once it was shown)",
+    conquests === 1 && namedVault.output.includes("VAULT CONQUERED") && readOpts.length === 1 && readOpts[0]!.earns === false && eq(credited, ["/vault_payload.enc"]),
+    `${conquests} conquests; ${JSON.stringify(readOpts)} credited ${JSON.stringify(credited)}`);
   rootListed = false;
   const catKeys = await exec(sys, "cat", ["/data/keys.txt"]);
   const wcKeys = await exec(text, "wc", ["-l", "keys.txt"]);
@@ -773,13 +779,21 @@ async function main() {
   // check, so a filter that was down conquered the vault and then hid the box;
   // and a filter failing on the notices threw away the whole command's output.
   conquests = 0;
+  credited.length = 0;
   censorDown = true;
   const catVaultDown = await exec(sys, "cat", ["/vault_payload.enc"]);
   const tailVaultDown = await exec(text, "tail", ["/vault_payload.enc"]);
   censorDown = false;
+  // Maintainer (2026-12-25): "if the file is withheld the player should not be
+  // able to read it" — so a withheld read is not a read either.
+  check("censorship down: a withheld file is not READ — no read stat, no read objective, no discovery (cat and tail)",
+    credited.length === 0 && readOpts.slice(-2).every((r) => r.earns === false), `credited ${JSON.stringify(credited)}`);
   check("censorship down: the vault is NOT conquered by cat or tail — the file is checked before anything is earned",
     conquests === 0 && !catVaultDown.success && /Unable to verify/.test(catVaultDown.output) && tailVaultDown.exitCode !== 0,
     `${conquests} conquests | ${catVaultDown.output} | ${tailVaultDown.output}`);
+  await exec(sys, "cat", ["/vault_payload.enc"]);
+  check("POSITIVE: with the filter up, the same cat credits the read", eq(credited, ["/vault_payload.enc"]), JSON.stringify(credited));
+  conquests = 0; // that cat conquered the vault; the next check counts its own
   const { NOTICES_WITHHELD } = await import("../src/services/commandModules/fileView");
   censorFailOn = /VAULT CONQUERED/;
   const grepNotices = await exec(text, "grep", ["-c", "nothing", "/data/intel.txt", "/vault_payload.enc"]);
@@ -860,6 +874,14 @@ async function main() {
           quiet.success && loud.success && s1 === s0 && quietHooks.mission === 0 && quietHooks.faction === 0
             && s2 === s0 + 1 && hookCalls.mission === 1 && hookCalls.faction === 1,
           `stat ${s0}→${s1}→${s2}; hooks quiet ${JSON.stringify(quietHooks)} then ${JSON.stringify(hookCalls)}`);
+        // A censoring reader (cat) reads with earns:false and credits the read
+        // itself once the text was shown: creditRead is the default read's earning.
+        await svc.creditRead(me.id, home, quiet.data.credit);
+        await settle();
+        const s3 = await stat();
+        check("creditRead(data.credit) earns exactly what the default read earns: the stat, the objective hook, faction discovery",
+          quiet.data.credit?.id === quiet.data.nodeId && s3 === s2 + 1 && hookCalls.mission === 2 && hookCalls.faction === 2,
+          `stat ${s2}→${s3}; hooks ${JSON.stringify(hookCalls)}`);
       } finally {
         svc.missionIntegration = savedHooks.m;
         svc.factionKnowledge = savedHooks.f;

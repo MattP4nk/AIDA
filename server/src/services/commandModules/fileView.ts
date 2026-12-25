@@ -250,7 +250,8 @@ export function playerShellFs(context: CommandContext, serverId: string, cwd: st
       // objective (decision A, code review 2026-12-24). `grep -r zzz /` on a
       // vault server conquered the vault without the payload ever being opened.
       const walked = opts?.walked === true;
-      const r = await fs.readFile(serverId, context.userId, path, undefined, { earns: !walked });
+      // Earns nothing yet: the file may still be withheld below.
+      const r = await fs.readFile(serverId, context.userId, path, undefined, { earns: false });
       if (!r.success) return failure(r);
       const raw = String(r.data?.content ?? "");
       // Censored BEFORE anything is earned: a filter that is down withholds
@@ -264,6 +265,8 @@ export function playerShellFs(context: CommandContext, serverId: string, cwd: st
         return { ok: false, message: CENSOR_UNAVAILABLE, code: "CENSOR_UNAVAILABLE" };
       }
       if (!walked) {
+        // Shown, so read: the stat, "read this file" objectives, discovery.
+        if (r.data?.credit) await fs.creditRead(context.userId, serverId, r.data.credit);
         for (const n of await fileReadRewards(context, serverId, path, raw, once)) {
           if (!earned.includes(n)) earned.push(n);
         }

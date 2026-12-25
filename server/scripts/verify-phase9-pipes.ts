@@ -67,6 +67,8 @@ async function main() {
   check("raw text: an apostrophe in a message still splits on spaces, as before pipes",
     eq(plan("MSG bob it's fine; really"), { kind: "command", command: "msg", args: ["bob", "it's", "fine;", "really"] }));
   check("raw text: a quoted message is one argument, as before", eq(plan(`mail bob "hi there" body`), { kind: "command", command: "mail", args: ["bob", "hi there", "body"] }));
+  check("raw text: `write` keeps its prose — an apostrophe, and > as a character (code review 2026-12-25)",
+    eq(plan("write todo.txt don't forget a > b"), { kind: "command", command: "write", args: ["todo.txt", "don't", "forget", "a", ">", "b"] }));
   check("every raw-text command named in the decision is raw",
     ["msg", "dm", "message", "mail", "forum", "chat", "contact", "calc", "expr", "math", "set"].every((c) => L.RAW_TEXT_COMMANDS.has(c)));
   const syn = plan("grep it's notes.txt");
@@ -138,6 +140,25 @@ async function main() {
     { stdin: null, fs: noFs, stopAfter: () => ++asked === 2 });
   check("stopAfter ends the line after the stage it answers true for: that stage's exit code, nothing after it runs",
     !ranThird && o8.exitCode === 1 && eq(screenOf(o8), ["!b: refused"]) && eq(o8.stdout.lines, []), show({ ranThird, code: o8.exitCode, s: screenOf(o8) }));
+  const thrower: StreamCommand = { streaming: true, name: "boom", run: async (_argv, io) => { io.stdout.write("partial"); throw new Error("kaboom"); } };
+  const errs: string[] = [];
+  // Run so that a throw escaping runPipeline is a printed FAIL, not a crash.
+  const settle = <T,>(p: Promise<T>) => p.then((v) => ({ v, e: null as unknown }), (e: unknown) => ({ v: null, e }));
+  const o9 = await settle(P.runPipeline([legacy("ls", { output: "a" }), { kind: "stream", name: "boom", cmd: thrower, argv: [] }, stream("wc", ["-l"])],
+    { stdin: null, fs: noFs, onStageError: (n, e) => errs.push(`${n}:${(e as Error).message}`) }));
+  check("a stage that throws: \"boom: command failed\" on stderr, reported to onStageError, the line goes on (was: the whole line failed)",
+    o9.v !== null && eq(screenOf(o9.v), ["!boom: command failed", "1"]) && eq(errs, ["boom:kaboom"]) && o9.v.exitCode === 0,
+    o9.v ? show({ s: screenOf(o9.v), errs }) : `threw: ${o9.e}`);
+  const o10 = await settle(P.runPipeline([{ kind: "legacy", name: "lx", run: async () => { throw new Error("legacy kaboom"); } }, stream("wc", ["-l"])], { stdin: null, fs: noFs }));
+  check("…a legacy stage too", o10.v !== null && eq(screenOf(o10.v), ["!lx: command failed", "0"]), o10.v ? show(screenOf(o10.v)) : `threw: ${o10.e}`);
+  const o11 = await P.runPipeline([{ kind: "legacy", name: "slow", run: async () => { await new Promise((r) => setTimeout(r, 80)); return { success: true, output: "unfiltered", timestamp: new Date() }; } }, stream("grep", ["zzz"])],
+    { stdin: null, fs: noFs, timeLimitMs: 30 });
+  check("stopped before the last stage: the line's stdout is EMPTY, not the middle stage's (it went to the > file)",
+    o11.exitCode === 124 && eq(o11.stdout.lines, []), show(o11.stdout));
+  const o12 = await P.runPipeline([legacy("a", { output: "x", soundEvent: "alert", suggestedCommand: "hack 1" }), legacy("b", { output: "y", soundEvent: "connected", renderMode: "cinematic", suggestedCommand: "scan" })], { stdin: null, fs: noFs });
+  const o13 = await P.runPipeline([legacy("a", { output: "x", soundEvent: "alert" }), stream("wc", ["-l"])], { stdin: null, fs: noFs });
+  check("the last legacy stage's suggestion, sound and render mode come through (were dropped); an earlier stage's do not",
+    eq(o12.extras, { suggestedCommand: "scan", soundEvent: "connected", renderMode: "cinematic" }) && eq(o13.extras, {}), show([o12.extras, o13.extras]));
   check("pipeToFile: exact text as is; lines end in \\n; nothing is empty",
     P.pipeToFile({ lines: ["one", "two"], exact: "one\ntwo" }) === "one\ntwo" && P.pipeToFile({ lines: ["a", "b"] }) === "a\nb\n" && P.pipeToFile({ lines: [] }) === "");
 
@@ -168,6 +189,44 @@ async function main() {
   check("POSITIVE: outside a stage it answers on resources, never with the pipe refusal",
     !/pipe/.test(memory.canSpawnProcess("p9-nobody", "scan").reason ?? ""));
 
+  // The processor's own handling of a pipeline's result, in-process: a fake
+  // command registered on the real CommandProcessor, a stub file service.
+  console.log("\nP3b — the processor passes the last stage's extras on");
+  const proc = getService<any>(TOKENS.COMMAND_PROCESSOR);
+  const fakeModule = { category: "p9", commands: new Set(["p9x"]), getCommandInfo: () => [],
+    execute: async () => ({ success: true, output: "body", timestamp: new Date(), soundEvent: "connected", suggestedCommand: "scan", renderMode: "cinematic" }) };
+  const savedLimit = proc.pipelineTimeLimitMs;
+  proc.commandMap.set("p9x", fakeModule);
+  // The LAST stage cut off by the time limit: its partial output is not the line's.
+  proc.commandMap.set("p9slow", { ...fakeModule, commands: new Set(["p9slow"]),
+    execute: async () => { await new Promise((r) => setTimeout(r, 150)); return { success: true, output: "late", timestamp: new Date() }; } });
+  const written: Array<{ path: string; text: string }> = [];
+  const stubFs = {
+    updateFileContent: async (_s: string, _u: string, path: string, text: string) => { if (text !== "") written.push({ path, text }); return { success: true, message: "ok" }; },
+    checkCreatable: async () => ({ success: true, message: "ok" }),
+    createFile: async () => ({ success: true, message: "ok" }),
+  };
+  const pctx: any = { userId: "u-p3b", role: "player", terminalWidth: 120, commandHistory: new Map(), modules: [], fileService: stubFs,
+    gameStateManager: { getSession: () => ({ userId: "u-p3b", currentServerId: "srv-p3b", currentDirectory: "/" }) } };
+  const rec = (command: string, args: string[] = []) => ({ id: "c", userId: "u-p3b", command, args, timestamp: new Date(), rawInput: command });
+  try {
+    const toFile = await proc.executePipeline({ stages: [{ command: "p9x", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9x")], pctx);
+    const toScreen = await proc.executePipeline({ stages: [{ command: "echo", args: ["x"] }, { command: "p9x", args: [] }] }, [rec("echo", ["x"]), rec("p9x")], pctx);
+    check("the suggestion and the sound reach the reply (were dropped); render mode only when the output is on the screen",
+      toFile.soundEvent === "connected" && toFile.suggestedCommand === "scan" && toFile.renderMode === undefined && eq(written, [{ path: "/out.txt", text: "body\n" }])
+        && toScreen.soundEvent === "connected" && toScreen.renderMode === "cinematic" && toScreen.output === "body",
+      show({ f: [toFile.soundEvent, toFile.suggestedCommand, toFile.renderMode], s: [toScreen.soundEvent, toScreen.renderMode, toScreen.output], written }));
+    written.length = 0;
+    proc.pipelineTimeLimitMs = 50;
+    const slow = await proc.executePipeline({ stages: [{ command: "p9slow", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9slow")], pctx);
+    check("a line the time limit stopped writes nothing to its file, and says so (was: whatever had arrived)",
+      eq(written, []) && slow.exitCode === 124 && /out\.txt: not written — the line was stopped/.test(slow.output), show({ written, out: slow.output }));
+  } finally {
+    proc.pipelineTimeLimitMs = savedLimit;
+    proc.commandMap.delete("p9x");
+    proc.commandMap.delete("p9slow");
+  }
+
   // ── P4 ──
   console.log("\nP4 — every minigame start site refuses inside a pipe");
   const dir = "src/services/commandModules";
@@ -196,6 +255,22 @@ async function main() {
   }
   check("PRECONDITION: the scan finds the start sites (hack, crack, crack.storm, sweep, breach, whois.crack, connect)", sites.length >= 7, sites.join(", "));
   check("each guards itself or is reached only through guarded callers", unguarded.length === 0, unguarded.join("; "));
+  // Work done before a refusal is not undone by it (code review 2026-12-25):
+  // download's read earns; connect's key redemption is permanent.
+  const before = (file: string, method: string, guard: string, work: string) => {
+    const src = readFileSync(`${dir}/${file}`, "utf8");
+    const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true);
+    let body = "";
+    sf.forEachChild(function visit(node) {
+      if (ts.isMethodDeclaration(node) && node.name.getText(sf) === method) body = stripComments(node.getText(sf));
+      node.forEachChild(visit);
+    });
+    const g = body.indexOf(`${guard}(`), w = body.indexOf(`${work}(`);
+    return { ok: g >= 0 && w >= 0 && g < w, g, w };
+  };
+  const dl = before("fileCommands.ts", "handleDownload", "backgroundRefusal", "readFile");
+  const ck = before("networkCommands.ts", "handleConnect", "minigameRefusal", "redeemAccessKey");
+  check("download refuses in a pipe BEFORE its read (which earns); connect BEFORE redeeming a key", dl.ok && ck.ok, show({ dl, ck }));
 
   // ── P5 / P6 ──
   console.log("\nP5 — end to end, on the dev server");
@@ -214,6 +289,7 @@ async function main() {
       const t = setTimeout(() => ok({ output: ["<timeout>"], exitCode: -1 }), 20000);
       socket.emit("command:execute", { command, terminalCols: 200 }, (r: any) => { clearTimeout(t); ok(r); });
     }); };
+    const runNow = (command: string) => new Promise<any>((ok) => socket.emit("command:execute", { command, terminalCols: 200 }, (r: any) => ok(r)));
     const textOf = (r: any) => (Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? ""));
     await run("cd /");
     const me = await prisma.user.findUniqueOrThrow({ where: { username: name }, select: { id: true, homeServerId: true } });
@@ -255,6 +331,31 @@ async function main() {
     const scr = await run("scan > out.txt");
     check("`scan > out.txt` is refused too, and leaves no out.txt behind", /runs in the background/.test(textOf(scr)) && (await nodeAt("out.txt")) === null);
     check("…and no scan process was started", !/scan/i.test(textOf(await run("ps")).replace(/PROCESSES/g, "")), "ps");
+    const creates = () => prisma.auditLog.count({ where: { userId: me.id, action: "file_create" } });
+    const c0 = await creates();
+    await run("scan > out2.txt");
+    await new Promise((ok) => setTimeout(ok, 300));
+    check("…and a refused line creates nothing even for a moment: no create in the file log (was: created, then removed — the create's objective credit stayed)",
+      (await creates()) === c0 && (await nodeAt("out2.txt")) === null, `${c0} → ${await creates()}`);
+    await fileFs.createFile(home, me.id, "/enc.txt", "sealed", true);
+    await fileFs.createFile(home, me.id, "/keep2.txt", "keep me too");
+    const encBefore = (await nodeAt("enc.txt"))!.content;
+    const enc = await run("rm keep2.txt >> enc.txt");
+    check("`>>` into an encrypted file is refused BEFORE the line runs: rm deleted nothing, the file is unchanged",
+      enc.exitCode === 1 && /Cannot append to encrypted file/.test(textOf(enc)) && (await nodeAt("keep2.txt")) !== null && (await nodeAt("enc.txt"))!.content === encBefore, textOf(enc));
+    await fileFs.createFile(home, me.id, "/enc2.txt", "sealed", true);
+    const encOver = await run("echo replaced > enc2.txt");
+    check("POSITIVE: `>` still replaces an encrypted file, as `write` does (only appending needs its key)",
+      encOver.exitCode === 0 && (await nodeAt("enc2.txt"))?.content === "replaced\n", textOf(encOver));
+    const emptyAppend = await run("grep zzz notes.txt >> empty.txt");
+    check("`>>` with no output still creates a missing file, empty (as a shell does)", emptyAppend.exitCode === 1 && (await nodeAt("empty.txt"))?.content === "", show((await nodeAt("empty.txt"))?.content));
+    const dlp = await run("download notes.txt | wc -l");
+    check("`download f | …` is refused as background, before anything else it does", /download: runs in the background/.test(textOf(dlp)) && dlp.exitCode === 1, textOf(dlp));
+    await run("connect home > conn.txt");
+    const hist = textOf(await run("history 2"));
+    check("history keeps the line as typed — one entry for a pipeline or a redirect (was: one per stage, no pipe, no file)",
+      hist.includes("connect home > conn.txt") && hist.split("\n").filter((l: string) => /connect/.test(l)).length === 1,
+      hist.split("\n").filter((l: string) => /connect|history/.test(l)).join(" / "));
     const cn = await run("connect 10.0.0.1 | wc -l");
     check("`connect <first visit> | …` is refused before the handshake starts", /connect: opens a minigame/.test(textOf(cn)), textOf(cn).split("\n")[0]);
     check("…so no connection challenge is waiting", /No active connection challenge/.test(textOf(await run("connect.abort"))));
@@ -273,8 +374,15 @@ async function main() {
     const alone = textOf(await run("rootkit x")), piped = textOf(await run("ls | rootkit x"));
     check("every stage passes its own skill gate: `ls | rootkit x` is refused as `rootkit x` is", alone === piped && /Hacking/.test(piped), piped);
     await new Promise((ok) => setTimeout(ok, 1100));
-    const long = await run(`cat notes.txt${" | head".repeat(11)}`);
-    check("a 12-stage line spends one rate-limit slot (10 per second)", long.exitCode === 0 && textOf(long) === "hi there\nsecond", textOf(long).slice(0, 60));
+    const ten = await runNow(`cat notes.txt${" | head".repeat(9)}`);
+    const after10 = await runNow("pwd");
+    check("each stage spends a rate-limit slot: a 10-stage line runs, and spends the second's budget (was: one slot per line)",
+      ten.exitCode === 0 && textOf(ten) === "hi there\nsecond" && /Rate limit exceeded/.test(textOf(after10)), show([textOf(ten).slice(0, 30), textOf(after10)]));
+    await new Promise((ok) => setTimeout(ok, 1100));
+    const eleven = await runNow(`cat notes.txt${" | head".repeat(10)}`);
+    check("a line of more commands than the per-second budget is refused with its own reason (waiting would not help)",
+      /Too many commands in one line: 11/.test(textOf(eleven)), textOf(eleven));
+    await new Promise((ok) => setTimeout(ok, 1100));
     const count = (a: string) => prisma.auditLog.count({ where: { userId: me.id, action: a } });
     await new Promise((ok) => setTimeout(ok, 500)); // the log is fire-and-forget: let the last line's rows land
     const before = [await count("command:cat"), await count("command:wc")];

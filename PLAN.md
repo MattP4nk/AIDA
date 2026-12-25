@@ -6368,6 +6368,10 @@ mission "read" hook and faction discovery before `cat` reaches the censorship ch
 filter down a "read this file" objective still completes on a file the player never saw. Does a
 withheld read count as a read?
 
+**DECIDED (maintainer, 2026-12-25): no.** "If the file is withheld the player should not be able to
+read it" — a withheld read earns nothing: no `filesAccessed`, no mission read, no faction discovery.
+Implemented with the step-5 review fixes (below).
+
 ### Phase 9 step 5 — pipes and redirection (2026-12-25)
 
 `cat passwd | grep root`, `ls | wc -l`, `grep -r key / > loot.txt`, `wc -l < notes.txt`,
@@ -6437,6 +6441,56 @@ and head now match exactly on the screen). `verify-command-data` (40) and `verif
 (22) used `ls;rm -rf` as their "forbidden character in a name" — `;` is an operator now, so the
 name check uses `b@d`, and a new check each asserts `ls;rm -rf` is refused as chaining.
 **37 controls RED** (one per fix and per decision rule above, each lock site separately, plus the two re-pointed checks). Suite 122 ok / 0 fail (2674 checks, check-fixture-leaks clean); golden 23/0.
+
+### Phase 9 step 5 — code review (2026-12-25)
+
+9 findings, all fixed (maintainer: "fix all nine with your recommendations"), plus the withheld-read
+decision from review 5.
+
+1. **A time-out wrote the wrong text.** Stopped before the last stage, the line's stdout was the
+   middle stage's, and `missions | grep foo > out.txt` saved the unfiltered list. `runPipeline` now
+   empties stdout when it stops before the last stage, and `executePipeline` writes nothing on a
+   time-out at all ("out.txt: not written — the line was stopped") — the last stage may have been cut
+   off mid-output. The limit is `CommandProcessor.pipelineTimeLimitMs` so the harness can shorten it.
+2. **A refused redirect line kept the create's side effects.** The target was created before the run
+   (audit row, "upload" objective credit) and purged after a refusal. Now nothing is created before
+   the line writes: `fileService.checkCreatable` runs `createFile`'s checks (shared
+   `createFilePreflight`, so they cannot drift) and the file is created by the write. `>>` with no
+   output still creates a missing file, empty, as a shell does.
+3. **`>>` into an encrypted file passed the pre-check**, so the command ran (`buy … >> secret.log`
+   spent credits) and only the write failed. `updateFileContent` refuses an encrypted append before
+   its empty-append early return; `>` still replaces an encrypted file, as `write` does.
+4. **Work before the pipe refusal.** Audited every background and minigame start site's awaited
+   calls before its refusal: two did real work. `download` read the file (which earns) before
+   spawning — it now calls the new `backgroundRefusal` first; keyed `connect` redeemed the key (for
+   good) before the handshake refused — it now refuses before redeeming. Every other pre-refusal
+   await is a read (target resolution, progress, `refreshComputerSpec`, `resolveBackdoorBypass`).
+5. **A stage that threw lost the whole line.** `runPipeline` catches per stage (stream and legacy):
+   "`<name>`: command failed" on stderr, exit 1, the line goes on, `onStageError` logs it.
+6. **DECIDED (recommendation): one rate-limit slot per stage.** One slot per line let a 16-stage
+   line run 160 commands a second, each with an audit row and a `commandsExecuted` bump.
+   `checkRateLimit(userId, cost)`; a line with more commands than the per-second budget (10) is
+   refused as "Too many commands in one line" — waiting would never let it through.
+7. **DECIDED (recommendation): `write` is raw text.** `write todo.txt don't forget` was a syntax
+   error; `write f a > b` redirected. `crack.submit` and `upload` stay on shell rules.
+8. **DECIDED (recommendation): history keeps the line.** One entry per typed line, shown as typed
+   (`rawInput`); the audit log and counters still see each stage.
+9. **The last stage's `suggestedCommand` / `soundEvent` / `renderMode` were dropped.**
+   `PipelineOutcome.extras` carries them from a legacy last stage; `renderMode` only when the output
+   is on the screen.
+
+**Withheld read (maintainer, review 5's open question):** `readFile`'s earning moved to
+`fileService.creditRead(userId, serverId, data.credit)`. `cat` and `playerShellFs.readText` read with
+`earns: false` and credit only after censorship let the text through, so with the filter down a
+"read this file" objective, `filesAccessed` and faction discovery stay untouched.
+
+Harnesses: `verify-phase9-pipes` 83 (P2 throws / time-out / extras, P3b the processor in-process with a
+fake command, P4 the two early refusals, P5 per-stage rate limit, no create on refusal, encrypted
+`>>`/`>`, empty `>>`, download refusal, history), `verify-phase9-text-utils` 168 (withheld read, real
+`creditRead`), `verify-seed1a-world-growth` 59 (its "connect redeems a typed key" check matched a
+120-character window, which the new refusal before the call outgrew; it now reads the `if` block
+itself). **23 controls RED** (one per fix and decision, the two halves of 1, 6, 8 and 9 separately,
+plus the seed1a check). Suite 122 ok / 0 fail (2692 checks, check-fixture-leaks clean); golden 23/0.
 
 ---
 

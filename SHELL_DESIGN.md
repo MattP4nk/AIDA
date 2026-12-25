@@ -271,9 +271,12 @@ Pipeline exit code = last stage's exit code.
 before. Concurrency pays only once output streams (step 8): every legacy command returns one
 finished blob, and `LineSink.write` is synchronous, so a queue could not push back on a writer.
 Each pipe is capped instead (`MAX_PIPE_LINES` 10 000, `MAX_PIPE_CHARS` 2 000 000), and a cut says so
-on the screen. One time limit (`STANDALONE_TIME_LIMIT_MS`) covers the whole line. A line spends one
-rate-limit slot; every stage passes its own skill gate; history, the audit log and
-`commandsExecuted` record each stage.
+on the screen. One time limit (`STANDALONE_TIME_LIMIT_MS`) covers the whole line; a line it stops
+writes nothing to its file. Each stage spends a rate-limit slot (a line of more than 10 commands is
+refused), passes its own skill gate, and gets its own audit row and `commandsExecuted`; history keeps
+the line as typed. A stage that throws prints "`<name>`: command failed" and the line goes on. The
+last legacy stage's `suggestedCommand` / `soundEvent` (and `renderMode`, when output is on screen)
+reach the client.
 
 ### 6.5 Redirection
 
@@ -287,10 +290,12 @@ artifact another player can steal.
 
 **As built (step 5):** `<` reads through `playerShellFs.readText` (cat's read: permission, breach
 lock, redaction, censorship; naming the file earns what `cat` earns). The `>`/`>>` target is opened
-before any stage runs — an existing file is checked writable without being changed, a missing one
-is created empty — so an unwritable target refuses the line first, as a shell does. Two deliberate
-differences from bash, both "a refusal changes nothing": a line a stage refused writes nothing and
-removes the file it created, and `>` truncates after the run, so `cat f > f` leaves f as it was.
+before any stage runs — an existing file is checked writable, a missing one creatable
+(`fileService.checkCreatable`), and nothing is created or changed yet — so an unwritable target
+refuses the line first, as a shell does. Deliberate differences from bash, all "a refusal changes
+nothing": a line a stage refused or the time limit stopped writes and creates nothing, and `>`
+truncates after the run, so `cat f > f` leaves f as it was. `>>` into an encrypted file is refused
+before the run (it needs the key); `>` replaces one, as `write` does.
 `>` writes each line with its newline (a file's exact text when it has one); `>>` starts on a new
 line when the file's text does not end in one (seeded files don't). fileService now enforces
 `MAX_FILE_SIZE_MB` on every write (it was only the HTTP body limit — `cat f f > g` doubles a file per

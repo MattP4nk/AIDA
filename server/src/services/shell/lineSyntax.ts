@@ -21,10 +21,14 @@ import type { PipelinePlan } from "../../../../shared/types";
  * Commands whose arguments are the player's prose or a math expression, where
  * `|`, `>`, `<`, `&&` and `;` are ordinary characters. The expression engine
  * itself uses `<`, `>`, `&&` and `||` (utils/expressionEngine.ts).
+ *
+ * `write <file> <text>` is prose too (code review 2026-12-25): under shell
+ * rules `write todo.txt don't forget` was a syntax error, and `write f a > b`
+ * wrote "a" and sent the confirmation into a file named b.
  */
 export const RAW_TEXT_COMMANDS: ReadonlySet<string> = new Set([
   // messages and other prose
-  "msg", "dm", "message", "mail", "forum", "chat", "contact", "key.contact", "admin",
+  "msg", "dm", "message", "mail", "forum", "chat", "contact", "key.contact", "admin", "write",
   // math
   "calc", "expr", "math", "set", "decode",
 ]);

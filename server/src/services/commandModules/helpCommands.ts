@@ -340,7 +340,9 @@ export class HelpCommandsModule implements CommandModule {
     const entries = history.map((cmd: Command, index: number) => {
       const timeStr = new Date(cmd.timestamp).toLocaleTimeString();
       const args = cmd.args as string[];
-      const cmdStr = `${cmd.command} ${args.join(" ")}`.trim();
+      // The line as typed: a pipeline is one entry, its pipes and redirects
+      // included (commandProcessor keeps one entry per line).
+      const cmdStr = cmd.rawInput?.trim() || `${cmd.command} ${args.join(" ")}`.trim();
       return { index: index + 1, time: timeStr, text: cmdStr };
     });
 

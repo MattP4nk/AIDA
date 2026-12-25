@@ -397,11 +397,9 @@ export class SystemCommandsModule implements CommandModule {
       const currentDir = session?.currentDirectory || "/";
       const filePath = resolvePath(filename, currentDir);
 
-      const result = await context.fileService.readFile(
-        serverId,
-        context.userId,
-        filePath,
-      );
+      // Earns nothing yet: censorship may still withhold the file, and a
+      // withheld file is not read (maintainer, 2026-12-25).
+      const result = await context.fileService.readFile(serverId, context.userId, filePath, undefined, { earns: false });
 
       if (!result.success) {
         return errorResult(`cat: ${filename}: ${result.message}`);
@@ -422,6 +420,8 @@ export class SystemCommandsModule implements CommandModule {
         // hands the player exactly what censorship exists to withhold.
         return errorResult(CENSOR_UNAVAILABLE);
       }
+      // Shown, so read: the stat, "read this file" objectives, discovery.
+      if (result.data?.credit) await context.fileService.creditRead(context.userId, serverId, result.data.credit);
 
       // What reading THIS file earns (vault, .aida discovery, fragment,
       // credentials hint) — shared with the text utilities, so `head` earns

@@ -11,6 +11,7 @@ import {
   spawnBackgroundProcess,
   successResult,
   errorResult,
+  backgroundRefusal,
 } from "./helpers";
 import { missionIntegration as missionIntegrationSvc, users } from "./deps";
 
@@ -157,6 +158,10 @@ export class FileCommandsModule implements CommandModule {
     if (command.args.length === 0) {
       return errorResult("Usage: download <filename>\nCopies file to your home server's /home/{user}/downloads/");
     }
+    // Before the read below, which earns: inside a pipe the spawn refuses,
+    // and the read must not have happened.
+    const inPipe = backgroundRefusal(command);
+    if (inPipe) return inPipe;
 
     const filename = command.args[0]!;
     const serverId = getServerId(context);

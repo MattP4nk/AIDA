@@ -151,11 +151,20 @@ export async function lockedPathRefusal(
 /**
  * What a minigame's start site returns inside a pipe or a redirect, before it
  * creates any game state (shell/captured.ts): the panel could not be played
- * from there. Null when the command runs on its own. Background commands need
- * no call — canSpawnProcess refuses for them.
+ * from there. Null when the command runs on its own.
  */
 export function minigameRefusal(command: Command): CommandResult | null {
   return refuseIfCaptured("minigame") ? errorResult(capturedRefusalMessage(command.command, "minigame")) : null;
+}
+
+/**
+ * The same for a background command. Most need no call — canSpawnProcess
+ * refuses for them — but one that does real work BEFORE it spawns (download
+ * reads the file, which earns) must refuse first, or the refused line has
+ * already earned (code review 2026-12-25).
+ */
+export function backgroundRefusal(command: Command): CommandResult | null {
+  return refuseIfCaptured("background") ? errorResult(capturedRefusalMessage(command.command, "background")) : null;
 }
 
 /**

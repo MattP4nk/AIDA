@@ -948,6 +948,11 @@ export class NetworkCommandsModule implements CommandModule {
     // file) is typed after the target: `connect <ip> <key>`.
     const offeredKey = args[1];
     if (!access.allowed && access.requiresKey && offeredKey) {
+      // A redeemed key cannot be given back, and the first visit it opens
+      // starts a handshake, which a pipe refuses: refuse before redeeming
+      // (code review 2026-12-25).
+      const inPipe = minigameRefusal(command);
+      if (inPipe) return inPipe;
       if (!(await topoService.redeemAccessKey(context.userId, targetServer.id, offeredKey))) {
         return errorResult(`Access key rejected by ${targetServer.name}.`);
       }

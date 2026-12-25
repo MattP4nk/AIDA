@@ -87,6 +87,15 @@ export interface FileOperationResult {
   error?: string;
 }
 
+/** What `creditRead` needs about the file read — `readFile` returns it as `data.credit`. */
+export interface ReadCredit {
+  id: string;
+  name: string;
+  isEncrypted: boolean;
+  isHidden: boolean;
+  size: number;
+}
+
 export interface PathResolution {
   nodeId: string | null;
   path: string;
@@ -447,6 +456,11 @@ export class FileService {
    * `grep -r` walking past it, maintainer's decision A, 2026-12-24): the
    * audit log and a honeypot still see it, but it counts toward no read stat,
    * no "read this file" objective and no faction discovery. Default true.
+   *
+   * A reader that may still WITHHOLD the text (censorship — `cat`,
+   * playerShellFs) passes `earns: false` and calls `creditRead` with
+   * `data.credit` once the player has actually been shown it: a withheld file
+   * is not read (maintainer, 2026-12-25).
    */
   async readFile(
     serverId: string,
@@ -570,49 +584,14 @@ export class FileService {
       // Log file access
       await this.logFileAccess(userId, serverId, file.id, "read");
 
-      // Increment filesAccessed stat (fire-and-forget)
-      // Fire-and-forget telemetry. `updateMany` inside the repository means a
-      // player with no progress row is a no-op rather than a swallowed P2025.
-      if (earns) this.playerProgress
-        .incrementCounter(userId, "filesAccessed")
-        .catch(() => {});
-
-      // Track for mission objectives
-      if (earns && this.missionIntegration) {
-        await this.missionIntegration.onFileOperation(
-          userId,
-          "read",
-          file.id,
-          serverId,
-        );
-      }
-
-      // Track file discovery for faction knowledge (non-home servers only)
-      if (earns && this.factionKnowledge) {
-        this.factionKnowledge
-          .getPlayerFactionId(userId)
-          .then((factionId) => {
-            if (factionId) {
-              this.factionKnowledge!.addEntry(factionId, {
-                assetType: "file",
-                assetId: file.id,
-                assetMeta: {
-                  name: file.name,
-                  serverId,
-                  isEncrypted: file.isEncrypted,
-                  isHidden: file.isHidden,
-                  size: file.size,
-                },
-                source: "server_discovery",
-                confidence: 0.85,
-                discoveredBy: userId,
-              });
-            }
-          })
-          .catch((err) =>
-            this.logger.error({ err }, "Faction knowledge file discovery error"),
-          );
-      }
+      const credit: ReadCredit = {
+        id: file.id,
+        name: file.name,
+        isEncrypted: file.isEncrypted,
+        isHidden: file.isHidden,
+        size: file.size,
+      };
+      if (earns) await this.creditRead(userId, serverId, credit);
 
       // NOTE: Access key detection moved to download command.
       // cat/read shows content but doesn't extract keys — must download to keep intel.
@@ -646,6 +625,7 @@ export class FileService {
           size: file.size,
           isEncrypted: file.isEncrypted,
           permissions: file.permissions as FilePermissions,
+          credit,
         },
       };
     } catch (error: any) {
@@ -656,6 +636,120 @@ export class FileService {
         error: error.message,
       };
     }
+  }
+
+  /**
+   * What reading a file earns: the filesAccessed stat, "read this file"
+   * objectives, faction discovery. `readFile` calls it unless told not to;
+   * a reader that censors calls it itself, after the text was shown.
+   */
+  async creditRead(userId: string, serverId: string, file: ReadCredit): Promise<void> {
+    // Fire-and-forget telemetry. `updateMany` inside the repository means a
+    // player with no progress row is a no-op rather than a swallowed P2025.
+    this.playerProgress.incrementCounter(userId, "filesAccessed").catch(() => {});
+
+    if (this.missionIntegration) {
+      await this.missionIntegration.onFileOperation(userId, "read", file.id, serverId);
+    }
+
+    // Track file discovery for faction knowledge
+    if (this.factionKnowledge) {
+      this.factionKnowledge
+        .getPlayerFactionId(userId)
+        .then((factionId) => {
+          if (factionId) {
+            this.factionKnowledge!.addEntry(factionId, {
+              assetType: "file",
+              assetId: file.id,
+              assetMeta: {
+                name: file.name,
+                serverId,
+                isEncrypted: file.isEncrypted,
+                isHidden: file.isHidden,
+                size: file.size,
+              },
+              source: "server_discovery",
+              confidence: 0.85,
+              discoveredBy: userId,
+            });
+          }
+        })
+        .catch((err) =>
+          this.logger.error({ err }, "Faction knowledge file discovery error"),
+        );
+    }
+  }
+
+  /**
+   * Every check `createFile` makes, without creating anything: success when
+   * this player could create a file at `path` now. A `>` redirect asks this
+   * before its line runs and creates the file only when it writes — creating
+   * it early fired the create's side effects (audit row, "upload" objective)
+   * for lines that were then refused (code review 2026-12-25).
+   */
+  async checkCreatable(serverId: string, userId: string, path: string): Promise<FileOperationResult> {
+    try {
+      const pre = await this.createFilePreflight(serverId, userId, path, 0);
+      return pre.ok ? { success: true, message: `Can create: ${path}` } : pre.result;
+    } catch (error: any) {
+      this.logger.error({ err: error }, "Create check error");
+      return { success: false, message: "Failed to check file", error: error.message };
+    }
+  }
+
+  /** createFile's checks, in its order; the parent's id when they all pass. */
+  private async createFilePreflight(
+    serverId: string,
+    userId: string,
+    path: string,
+    contentLength: number,
+  ): Promise<{ ok: true; parentId: string | null; filename: string } | { ok: false; result: FileOperationResult }> {
+    const fail = (result: FileOperationResult) => ({ ok: false as const, result });
+    // Validate path for security
+    if (!isPathSafe(path)) {
+      return fail({ success: false, message: `Invalid path: ${path}`, error: "INVALID_PATH" });
+    }
+
+    const { directory, filename } = this.splitPath(path);
+
+    // Validate filename
+    if (!isValidFilename(filename)) {
+      return fail({ success: false, message: `Invalid filename: ${filename}`, error: "INVALID_FILENAME" });
+    }
+    const tooLarge = fileTooLarge(contentLength);
+    if (tooLarge) return fail(tooLarge);
+    // Before resolving anything: inside an unbreached locked directory the
+    // answer must not depend on what exists there (lockOnPath). Writes
+    // skipped this, so `touch`/`echo >` told "Directory not found" from
+    // "Permission denied" — and redirection made it any command's
+    // (found 2026-12-25).
+    const lock = await this.lockOnPath(userId, serverId, path);
+    if (lock) return fail(this.lockedResult(lock));
+    const dirResolution = await this.resolvePath(serverId, directory);
+
+    if (!dirResolution.exists) {
+      return fail({ success: false, message: `Directory not found: ${directory}`, error: "DIRECTORY_NOT_FOUND" });
+    }
+
+    const accessLevel = await this.getUserAccessLevel(userId, serverId);
+
+    // Check write permission on the parent directory.
+    if (!(await this.canWrite(userId, dirResolution.node as unknown as FileNode, accessLevel))) {
+      return fail({
+        success: false,
+        message: `Permission denied: cannot create file in ${directory}`,
+        error: "PERMISSION_DENIED",
+      });
+    }
+
+    // Check if file already exists
+    const existing = await prisma.fileSystemNode.findFirst({
+      where: { serverId, parentId: dirResolution.nodeId, name: filename },
+    });
+    if (existing) {
+      return fail({ success: false, message: `File already exists: ${path}`, error: "FILE_EXISTS" });
+    }
+    return { ok: true, parentId: dirResolution.nodeId, filename };
   }
 
   /**
@@ -670,80 +764,9 @@ export class FileService {
     encryptionKey?: string,
   ): Promise<FileOperationResult> {
     try {
-      // Validate path for security
-      if (!isPathSafe(path)) {
-        return {
-          success: false,
-          message: `Invalid path: ${path}`,
-          error: "INVALID_PATH",
-        };
-      }
-
-      const { directory, filename } = this.splitPath(path);
-
-      // Validate filename
-      if (!isValidFilename(filename)) {
-        return {
-          success: false,
-          message: `Invalid filename: ${filename}`,
-          error: "INVALID_FILENAME",
-        };
-      }
-      const tooLarge = fileTooLarge(content.length);
-      if (tooLarge) return tooLarge;
-      // Before resolving anything: inside an unbreached locked directory the
-      // answer must not depend on what exists there (lockOnPath). Writes
-      // skipped this, so `touch`/`echo >` told "Directory not found" from
-      // "Permission denied" — and redirection made it any command's
-      // (found 2026-12-25).
-      const lock = await this.lockOnPath(userId, serverId, path);
-      if (lock) return this.lockedResult(lock);
-      const dirResolution = await this.resolvePath(serverId, directory);
-
-      if (!dirResolution.exists) {
-        return {
-          success: false,
-          message: `Directory not found: ${directory}`,
-          error: "DIRECTORY_NOT_FOUND",
-        };
-      }
-
-      const accessLevel = await this.getUserAccessLevel(userId, serverId);
-
-      // Check write permission on parent directory
-      // We need to fetch parent node to pass it, or just pass ID and let it fetch
-      // Since we have dirResolution.nodeId, but not the full node object with permissions in resolution (it has node property but type is FileNode | undefined)
-      // resolvePath returns node property.
-      if (
-        !(await this.canWrite(
-          userId,
-          dirResolution.node as unknown as FileNode,
-          accessLevel,
-        ))
-      ) {
-        return {
-          success: false,
-          message: `Permission denied: cannot create file in ${directory}`,
-          error: "PERMISSION_DENIED",
-        };
-      }
-
-      // Check if file already exists
-      const existing = await prisma.fileSystemNode.findFirst({
-        where: {
-          serverId,
-          parentId: dirResolution.nodeId,
-          name: filename,
-        },
-      });
-
-      if (existing) {
-        return {
-          success: false,
-          message: `File already exists: ${path}`,
-          error: "FILE_EXISTS",
-        };
-      }
+      const pre = await this.createFilePreflight(serverId, userId, path, content.length);
+      if (!pre.ok) return pre.result;
+      const { parentId, filename } = pre;
 
       // Handle encryption
       let finalContent = content;
@@ -758,7 +781,7 @@ export class FileService {
       const file = await prisma.fileSystemNode.create({
         data: {
           serverId,
-          parentId: dirResolution.nodeId,
+          parentId,
           name: filename,
           type: "file",
           content: finalContent,
@@ -869,6 +892,19 @@ export class FileService {
         };
       }
 
+      // Appending to an encrypted file would need its key. Refused BEFORE the
+      // empty-append check below, so `>>`'s writability check (appending
+      // nothing) refuses it too, before its line runs — it said "writable",
+      // the command ran (`buy … >> secret.log` spent the credits), and only
+      // the write failed (code review 2026-12-25).
+      if (append && file.isEncrypted) {
+        return {
+          success: false,
+          message: "Cannot append to encrypted file directly",
+          error: "ENCRYPTED_APPEND_NOT_SUPPORTED",
+        };
+      }
+
       // Appending nothing changes nothing: `>> f` with no output only had to
       // prove the file writable, which the checks above did.
       if (append && content === "") {
@@ -877,15 +913,6 @@ export class FileService {
 
       let newContent = content;
       if (append && file.content) {
-        // If encrypted, we'd need to decrypt first, append, then re-encrypt
-        // For now, assume simple append for non-encrypted or raw append
-        if (file.isEncrypted) {
-          return {
-            success: false,
-            message: "Cannot append to encrypted file directly",
-            error: "ENCRYPTED_APPEND_NOT_SUPPORTED",
-          };
-        }
         // A file whose text ends without a newline gets one first, so the
         // appended text starts on its own line. Seeded files end without one;
         // what `>` writes ends with one, and doubling it left a blank line.

@@ -155,8 +155,20 @@ async function main() {
     const granted = await prisma.serverAccessKey.findFirst({ where: { userId: u.id, serverId: locked.id }, select: { source: true } });
     check("and grants a ServerAccessKey (source known_key)", granted?.source === "known_key", granted?.source);
     const net = stripComments(readFileSync("src/services/commandModules/networkCommands.ts", "utf8"));
+    // The block of the `if` that tests for a denied, key-needing access and a
+    // typed key (args[1]) must redeem it. Matched by the block itself, not a
+    // character window: a 120-character window broke when a pipe refusal was
+    // added before the call (2026-12-25).
+    const keyBranch = (() => {
+      const m = /const (\w+) = args\[1\];[\s\S]*?if \(!access\.allowed && access\.requiresKey && (\w+)\) \{/.exec(net);
+      if (!m || m[1] !== m[2]) return "";
+      let depth = 1, i = m.index + m[0].length;
+      const start = i;
+      for (; i < net.length && depth > 0; i++) depth += net[i] === "{" ? 1 : net[i] === "}" ? -1 : 0;
+      return net.slice(start, i);
+    })();
     check("`connect` redeems a typed key when access is denied for want of one",
-      /args\[1\][\s\S]{0,120}!access\.allowed && access\.requiresKey && \w+\)[\s\S]{0,120}redeemAccessKey\(/.test(net));
+      /\bredeemAccessKey\(/.test(keyBranch), keyBranch ? `${keyBranch.length} chars in the branch` : "branch not found");
 
     // ── W4 ──
     console.log("\nW4 — materializeServer");

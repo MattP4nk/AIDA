@@ -22,7 +22,7 @@ import {
   type PipeText,
   type PipelineStage,
 } from "./shell/pipeline";
-import { ScreenCollector } from "./shell/stream";
+import { ScreenCollector, STANDALONE_TIME_LIMIT_MS } from "./shell/stream";
 import { TEXT_COMMANDS } from "./shell/textUtils";
 import { capturedRefusalMessage, runCaptured } from "./shell/captured";
 import { censoredNotices, foldNotices, playerShellFs } from "./commandModules/fileView";
@@ -81,6 +81,8 @@ class CommandProcessor {
   private rateLimitMap: Map<string, number[]>; // userId -> timestamps[]
   private readonly RATE_LIMIT_WINDOW = COMMAND_RATE_WINDOW_MS;
   private readonly MAX_COMMANDS_PER_WINDOW = COMMAND_RATE_LIMIT;
+  /** One time limit for a whole pipeline. A field so verify-phase9-pipes can shorten it in-process. */
+  private pipelineTimeLimitMs = STANDALONE_TIME_LIMIT_MS;
   private readonly rateLimitCleanupTimer: ReturnType<typeof setInterval>;
 
   // Service resolution cache (avoids ~26 DI lookups per command)
@@ -268,8 +270,11 @@ class CommandProcessor {
         return { valid: false, error: "Invalid user ID format" };
       }
 
-      // Check rate limiting
-      const rateLimitCheck = this.checkRateLimit(userId);
+      // Check rate limiting: one slot per command the line runs, so a
+      // pipeline cannot run more commands per second than typing them one by
+      // one would (code review 2026-12-25 — one slot per line let a 16-stage
+      // line run 160 commands a second, each with its audit row and counter).
+      const rateLimitCheck = this.checkRateLimit(userId, parsedCommand.pipeline?.stages.length ?? 1);
       if (!rateLimitCheck.valid) {
         return rateLimitCheck;
       }
@@ -294,9 +299,7 @@ class CommandProcessor {
         return { valid: false, error: "No active session" };
       }
 
-      // Every stage of a pipeline is checked as if typed alone; the line as a
-      // whole spent ONE rate-limit slot above (one line typed, and a 16-stage
-      // pipeline must not trip a limit of 10 per second).
+      // Every stage of a pipeline is checked as if typed alone.
       const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
       for (const stage of stages) {
         // Network commands require network context (home server or connected to remote)
@@ -354,9 +357,17 @@ class CommandProcessor {
   }
 
   /**
-   * Check rate limiting for user
+   * Check rate limiting for user. `cost`: the commands this line runs — each
+   * spends a slot. A line running more than the whole budget is refused with
+   * its own message: waiting would never let it through.
    */
-  private checkRateLimit(userId: string): ValidationResult {
+  private checkRateLimit(userId: string, cost: number = 1): ValidationResult {
+    if (cost > this.MAX_COMMANDS_PER_WINDOW) {
+      return {
+        valid: false,
+        error: `Too many commands in one line: ${cost}. At most ${this.MAX_COMMANDS_PER_WINDOW} can run per second.`,
+      };
+    }
     const now = Date.now();
     const userTimestamps = this.rateLimitMap.get(userId) || [];
 
@@ -366,7 +377,7 @@ class CommandProcessor {
     );
 
     if (
-      recentTimestamps.length >= this.MAX_COMMANDS_PER_WINDOW &&
+      recentTimestamps.length + cost > this.MAX_COMMANDS_PER_WINDOW &&
       recentTimestamps[0]
     ) {
       return {
@@ -378,8 +389,8 @@ class CommandProcessor {
       };
     }
 
-    // Add current timestamp
-    recentTimestamps.push(now);
+    // One timestamp per command the line runs
+    for (let k = 0; k < cost; k++) recentTimestamps.push(now);
     this.rateLimitMap.set(userId, recentTimestamps);
 
     return { valid: true };
@@ -454,8 +465,10 @@ class CommandProcessor {
         };
       }
 
-      // One record per stage: history, the audit log and the counters see
-      // each command a pipeline ran, as if typed one by one.
+      // One record per stage: the audit log and the counters see each command
+      // a pipeline ran, as if typed one by one. History keeps the LINE (one
+      // entry, shown as typed — `history` printed `cat log | grep x > f` as
+      // two unrelated commands and lost the file; code review 2026-12-25).
       const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
       const records: Command[] = stages.map((stage) => ({
         id: this.generateCommandId(),
@@ -467,7 +480,7 @@ class CommandProcessor {
         ...(serverId ? { serverId } : {}),
         ...(terminalId ? { terminalId } : {}),
       }));
-      for (const record of records) this.addToHistory(userId, record);
+      this.addToHistory(userId, records[0]!);
 
       let result: CommandResult;
       const unknown = records.find((r) => !this.commandMap.has(r.command));
@@ -539,17 +552,18 @@ class CommandProcessor {
    *
    * Files: `< path` is read first (through the same read `cat` makes —
    * permission, redaction, censorship — and it earns what naming a file
-   * earns). Then the `>`/`>>` target is opened: an existing file is checked
-   * writable without being touched, a missing one is created empty — so a
-   * target the player cannot write refuses the line BEFORE any command runs,
-   * as a shell refuses it. Only then do the stages run; the last stage's
-   * stdout is written at the end (`>` replaces the text, `>>` appends), and
-   * the screen gets stderr and the notices.
+   * earns). Then the `>`/`>>` target is checked: an existing file writable,
+   * a missing one creatable — so a target the player cannot write refuses
+   * the line BEFORE any command runs, as a shell refuses it. Nothing is
+   * created or changed yet. Only then do the stages run; the last stage's
+   * stdout is written at the end (`>` replaces the text, `>>` appends; a
+   * missing file is created then, empty output included), and the screen
+   * gets stderr and the notices.
    *
-   * Two deliberate differences from bash, both "a refusal changes nothing":
-   * a line a stage refused (background, minigame) writes nothing and
-   * removes the file it created; and `>` truncates at the end, not before
-   * the run, so `cat f > f` leaves f as it was instead of emptying it.
+   * Deliberate differences from bash, all "a refusal changes nothing": a
+   * line a stage refused (background, minigame) or the time limit stopped
+   * writes nothing and creates nothing; and `>` truncates at the end, not
+   * before the run, so `cat f > f` leaves f as it was instead of emptying it.
    *
    * Legacy stages run captured (shell/captured.ts): background commands and
    * minigames refuse there, and the refusal replaces whatever the command
@@ -578,11 +592,9 @@ class CommandProcessor {
       stdin = fileToPipe(read.value);
     }
     const target = plan.stdout ? fs.resolve(plan.stdout.path) : null;
-    let createdId: string | null = null;
     if (plan.stdout && target) {
-      const opened = await this.openRedirect(context, fsServerId, target);
-      if (!opened.ok) return refuse(`${plan.stdout.path}: ${opened.message}`);
-      createdId = opened.createdId;
+      const unwritable = await this.checkRedirectTarget(context, fsServerId, target, plan.stdout.append);
+      if (unwritable) return refuse(`${plan.stdout.path}: ${unwritable}`);
     }
     let refusedLine = false;
 
@@ -595,39 +607,36 @@ class CommandProcessor {
         kind: "legacy",
         name: record.command,
         run: async () => {
-          try {
-            const { value, refused } = await runCaptured(() => module.execute(record, context), { stdoutCaptured });
-            if (!refused) return value;
-            refusedLine = true;
-            return refuse(capturedRefusalMessage(record.command, refused));
-          } catch (err) {
-            // One stage failing must not take the others' output with it.
-            this.logger.error({ err, command: record.command }, "Pipeline stage threw");
-            return refuse(`${record.command}: command failed`);
-          }
+          const { value, refused } = await runCaptured(() => module.execute(record, context), { stdoutCaptured });
+          if (!refused) return value;
+          refusedLine = true;
+          return refuse(capturedRefusalMessage(record.command, refused));
         },
       };
     });
 
-    const outcome = await runPipeline(stages, { stdin, fs, stopAfter: () => refusedLine });
+    const outcome = await runPipeline(stages, {
+      stdin,
+      fs,
+      timeLimitMs: this.pipelineTimeLimitMs,
+      stopAfter: () => refusedLine,
+      onStageError: (command, err) => this.logger.error({ err, command }, "Pipeline stage threw"),
+    });
     let exitCode = outcome.exitCode;
     const screen = new ScreenCollector();
     for (const { line, err } of outcome.screen) {
       if (err) screen.err.write(line);
       else if (!plan.stdout) screen.out.write(line);
     }
-    if (plan.stdout && target && refusedLine) {
-      // Refused: nothing is written, and a file this line created goes again.
-      if (createdId && !(await context.fileService.purgeNode(createdId)).deleted) {
-        this.logger.error({ createdId, target }, "Could not remove the file a refused redirect created");
-        screen.err.write(`${plan.stdout.path}: could not remove the empty file this line created`);
-      }
-    } else if (plan.stdout && target) {
+    if (plan.stdout && target && outcome.timeoutNotice !== null) {
+      // Stopped by the time limit: the output is not the line's (the last
+      // stage may not have run at all), so the file is left as it was.
+      screen.err.write(`${plan.stdout.path}: not written — the line was stopped`);
+    } else if (plan.stdout && target && !refusedLine) {
       if (outcome.stdoutCut) screen.err.write(pipeCutMessage(records[records.length - 1]!.command));
-      const text = pipeToFile(outcome.stdout);
-      // `>` writes even nothing (it empties the file); `>>` of nothing changes nothing.
-      const failed =
-        plan.stdout.append && text === "" ? null : await this.writeRedirect(context, fsServerId, target, text, plan.stdout.append);
+      // `>` writes even nothing (it empties the file); `>>` of nothing changes
+      // an existing file not at all. Either creates a missing one.
+      const failed = await this.writeRedirect(context, fsServerId, target, pipeToFile(outcome.stdout), plan.stdout.append);
       if (failed) {
         screen.err.write(`${plan.stdout.path}: ${failed}`);
         exitCode = 1;
@@ -635,36 +644,42 @@ class CommandProcessor {
     }
     const { output, stderrLines } = screen.finish(outcome.timeoutNotice);
     const notices = outcome.notices.join("") + (await censoredNotices(context, fsServerId, fs.notices()));
+    // How to render the output applies to output on the screen only.
+    const { renderMode, ...extras } = outcome.extras;
     return {
       success: exitCode === 0,
       exitCode,
       output: output + notices,
       stderrLines,
       ...(outcome.data ? { data: outcome.data } : {}),
+      ...extras,
+      ...(renderMode !== undefined && !plan.stdout ? { renderMode } : {}),
       timestamp: new Date(),
     };
   }
 
   /**
-   * Open a redirect's target before anything runs: an existing file is
-   * checked writable WITHOUT changing it (appending nothing is a pure check —
-   * fileService.updateFileContent), a missing one is created empty. Returns
-   * the id of a file it created, for a refused line to remove.
+   * Check a redirect's target before anything runs, changing nothing: an
+   * existing file must take the write (appending nothing is a pure check —
+   * fileService.updateFileContent; it refuses `>>` into an encrypted file), a
+   * missing one must be creatable (fileService.checkCreatable — creating it
+   * here fired the create's audit row and "upload" objective for lines then
+   * refused). Returns why it cannot be written, or null.
    */
-  private async openRedirect(
+  private async checkRedirectTarget(
     context: CommandContext,
     serverId: string,
     path: string,
-  ): Promise<{ ok: true; createdId: string | null } | { ok: false; message: string }> {
+    append: boolean,
+  ): Promise<string | null> {
     const files = context.fileService;
     const check = await files.updateFileContent(serverId, context.userId, path, "", true);
-    if (check.success) return { ok: true, createdId: null };
-    if (check.error !== "NOT_FOUND") return { ok: false, message: check.message };
-    const created = await files.createFile(serverId, context.userId, path, "", false);
-    if (created.success) return { ok: true, createdId: (created.data as { id?: string } | undefined)?.id ?? null };
+    // `>` overwrites an encrypted file (as `write` does); only `>>` needs its key.
+    if (check.success || (!append && check.error === "ENCRYPTED_APPEND_NOT_SUPPORTED")) return null;
+    if (check.error !== "NOT_FOUND") return check.message;
+    const creatable = await files.checkCreatable(serverId, context.userId, path);
     // Another command created it in between: that file is the target now.
-    if (created.error === "FILE_EXISTS") return { ok: true, createdId: null };
-    return { ok: false, message: created.message };
+    return creatable.success || creatable.error === "FILE_EXISTS" ? null : creatable.message;
   }
 
   /**

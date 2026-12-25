@@ -8,8 +8,10 @@
  *
  *   - a BACKGROUND command (scan, probe, whois, upload, hack, …) answers
  *     "started, PID n" and sends its real result later, outside any pipe.
- *     Every one of them asks `memoryService.canSpawnProcess` first, so that
- *     is where the refusal lives — one place, not a list of names.
+ *     Every one of them asks `memoryService.canSpawnProcess` before it
+ *     spawns, so that is where the refusal lives — one place, not a list of
+ *     names. A command that does real work BEFORE that call (download reads
+ *     the file, which earns) refuses first with `backgroundRefusal`.
  *   - a MINIGAME (crack, crack.storm, breach, whois.crack, a connect
  *     handshake) opens a panel the player has to play. Those have no single
  *     entry point; each start site calls `refuseIfCaptured("minigame")`

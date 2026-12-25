@@ -21,7 +21,9 @@
  *   - a legacy stage's `notices` (what a read earned) are for the screen
  *     only, returned apart; never piped.
  *
- * Exit code: the last stage's.
+ * Exit code: the last stage's. A stage that throws writes "<name>: command
+ * failed" to stderr and exits 1; the line goes on (as a crashed program in a
+ * shell pipeline does), and `onStageError` hears about it for the log.
  */
 import type { CommandData, CommandResult } from "../../../../shared/types";
 import { EXIT_TIMED_OUT, STANDALONE_TIME_LIMIT_MS, type LineSink, type ShellFs, type Stdin, type StreamCommand } from "./stream";
@@ -68,6 +70,13 @@ export interface PipelineOutcome {
    * file — the screen has its own cap — so the caller says so then.
    */
   stdoutCut: boolean;
+  /**
+   * What the last stage asked of the client besides its text — a suggested
+   * next command, a sound, how to render the output — when it was a legacy
+   * command that ran last. A command typed alone sends these; in a pipeline
+   * they were dropped (code review 2026-12-25).
+   */
+  extras: Pick<CommandResult, "suggestedCommand" | "soundEvent" | "renderMode">;
 }
 
 /** A file's text as a pipe carries it: display lines (no `\r`), plus the exact text. */
@@ -153,6 +162,8 @@ export async function runPipeline(
      * line looked like it had worked.
      */
     stopAfter?: () => boolean;
+    /** A stage threw (it has already been reported on the screen). */
+    onStageError?: (stage: string, err: unknown) => void;
   },
 ): Promise<PipelineOutcome> {
   const limitMs = opts.timeLimitMs ?? STANDALONE_TIME_LIMIT_MS;
@@ -166,41 +177,63 @@ export async function runPipeline(
   let exitCode = 0;
   let stdout: PipeText = { lines: [] };
   let stdoutCut = false;
+  let extras: PipelineOutcome["extras"] = {};
 
   try {
     for (let i = 0; i < stages.length; i++) {
       const stage = stages[i]!;
       const last = i === stages.length - 1;
       const pipe = new Pipe();
-      if (stage.kind === "stream") {
-        const out: LineSink = last
-          ? { write: (line) => { pipe.sink.write(line); toScreen(line, false); } }
-          : pipe.sink;
-        exitCode = await stage.cmd.run(stage.argv, {
-          stdin: input ? toStdin(input) : null,
-          stdout: out,
-          stderr: { write: (line) => toScreen(line, true) },
-          fs: opts.fs,
-          signal: timer.signal,
-        });
-      } else {
-        const result = await stage.run();
-        const text = Array.isArray(result.output) ? result.output.join("\n") : String(result.output ?? "");
-        exitCode = result.exitCode ?? (result.success ? 0 : 1);
-        if (result.success) {
-          pipe.writeText(text, result.exactOutput === true);
-          if (last) for (const line of splitLines(text)) toScreen(line, false);
-        } else if (text !== "") {
-          toScreen(text, true);
+      try {
+        if (stage.kind === "stream") {
+          const out: LineSink = last
+            ? { write: (line) => { pipe.sink.write(line); toScreen(line, false); } }
+            : pipe.sink;
+          exitCode = await stage.cmd.run(stage.argv, {
+            stdin: input ? toStdin(input) : null,
+            stdout: out,
+            stderr: { write: (line) => toScreen(line, true) },
+            fs: opts.fs,
+            signal: timer.signal,
+          });
+        } else {
+          const result = await stage.run();
+          const text = Array.isArray(result.output) ? result.output.join("\n") : String(result.output ?? "");
+          exitCode = result.exitCode ?? (result.success ? 0 : 1);
+          if (result.success) {
+            pipe.writeText(text, result.exactOutput === true);
+            if (last) for (const line of splitLines(text)) toScreen(line, false);
+          } else if (text !== "") {
+            toScreen(text, true);
+          }
+          if (result.notices) notices.push(result.notices);
+          if (result.data) data = { ...data, ...result.data };
+          if (last) {
+            const { suggestedCommand, soundEvent, renderMode } = result;
+            extras = {
+              ...(suggestedCommand !== undefined ? { suggestedCommand } : {}),
+              ...(soundEvent !== undefined ? { soundEvent } : {}),
+              ...(renderMode !== undefined ? { renderMode } : {}),
+            };
+          }
         }
-        if (result.notices) notices.push(result.notices);
-        if (result.data) data = { ...data, ...result.data };
+      } catch (err) {
+        // One stage failing must not take the others' output with it.
+        toScreen(`${stage.name}: command failed`, true);
+        exitCode = 1;
+        opts.onStageError?.(stage.name, err);
       }
       if (pipe.cut && !last) toScreen(pipeCutMessage(stage.name), true);
       stdoutCut = last && pipe.cut;
       stdout = pipe.text();
       input = stdout;
-      if (timer.signal.aborted) break;
+      if (timer.signal.aborted) {
+        // Stopped before the last stage ran: what this stage wrote is not the
+        // line's output (it went to a `>` file as if it were — code review
+        // 2026-12-25).
+        if (!last) stdout = { lines: [] };
+        break;
+      }
       if (!last && opts.stopAfter?.()) {
         stdout = { lines: [] };
         break;
@@ -215,5 +248,5 @@ export async function runPipeline(
     timeoutNotice = `pipeline: stopped after ${limitMs / 1000}s (time limit)`;
     exitCode = EXIT_TIMED_OUT;
   }
-  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut };
+  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras };
 }
