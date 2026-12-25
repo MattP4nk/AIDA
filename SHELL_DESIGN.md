@@ -222,7 +222,10 @@ through it, so it cannot skip the permission + redaction + censorship path `cat`
 (`commandModules/fileView.ts`), and a harness can hand it a fake filesystem. A read earns what
 `cat` earns only when the player named the file: `readText(path, { walked: true })` — a file
 `grep -r` walked into — earns nothing (maintainer's decision, 2026-12-24). Pipes and redirection
-must keep that line: a file a command names earns, a file a walk reaches does not. `env` waits for
+must keep that line: a file a command names earns, a file a walk reaches does not. A stdin line
+is a whole written line: `wc` counts it a newline, as it counts each file line's stored ending
+(`open(…, { terminators: true })`). A getopt utility's options live in `textUtils.TEXT_OPTIONS`,
+which Tab completion parses with too — a new utility goes there, not into a second list. `env` waits for
 step 10. `run(argv, io)`; exit codes are GNU's (grep 1 = no match, 2 = trouble) and travel in
 `CommandResult.exitCode`.
 

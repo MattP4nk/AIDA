@@ -6289,6 +6289,43 @@ Harnesses: `verify-phase9-text-utils` 159, `verify-phase9-hidden-files` 27.
 readFile's three counters; one each for the rest). The schema comment move has no control — a
 comment's placement has no behaviour to observe; checked by reading the schema.
 
+### Phase 9 step 4 — fourth code review (2026-12-24)
+
+5 findings, all fixed (maintainer: option A for #3).
+
+1. **Two `sweep.reveal` at once both passed and both trained forensics.** The session was deleted
+   after `markRevealed` and `trainForDifficulty`; nothing serializes one player's commands, and the
+   third review's existence check had widened the gap. Now consumed before the first await (the
+   `get()` → `delete` stretch is synchronous); a failed write puts it back unless a new sweep took
+   its place, so the retry the message asks for still works.
+2. **`sweep` showed files `ls` hides** (pre-existing). `listChildrenByVisibility(serverId,
+   parentId, userId)` now does what `listDirectory` does: `canOpen` on the directory (null →
+   "Permission denied") and `canRead` on each child, so an unreadable file is neither a table row
+   nor a reveal target. Checked first, read-only: every one of the dev DB's 294 hidden nodes has
+   `others & READ`, so no sweep target is lost.
+3. **DECIDED (maintainer, A): Tab completes every revealed entry.** Hidden is the `isHidden` flag,
+   not a dot name (`trace_N.dat`, `/var/log/honeypot.log`); completion listed "revealed" only after
+   a typed ".". Now always "revealed"; a revealed DOT entry still waits for the dot.
+4. **Completion missed clustered value options** (`sort -rk`, `head -qn`, `grep -ie`) and counted
+   `grep -epat` as no pattern. Fixed at the depth it belongs: the getopt specs moved to
+   `textUtils.TEXT_OPTIONS` (the commands read them too), `CursorContext.args` hands completion
+   the words, and `positionalAt` parses them with the command's own spec — `Getopt.pending` says
+   the argv ended on a value option. `FIRST_POSITIONAL_OPTION` (grep -e) shifts the count.
+   `VALUE_OPTIONS` is now `find` only (predicates, not getopt).
+5. **`wc -c` overcounted a file without a final newline.** `open(…, { terminators: true })` yields
+   each line with its stored ending (`\n`, `\r\n`, or none); wc sums lengths. A stdin line is a
+   whole written line, so it gets `\n`. Replaces the third review's `keepCR`.
+
+Harnesses: `verify-phase9-text-utils` 163, `verify-phase9-hidden-files` 36 (my first edit to it
+dropped its `} catch (err) {` line; the "H2 ran without throwing" failure then fired
+unconditionally — caught on the first run, typecheck:scripts had not been re-run yet).
+`verify-phase9-tab-completion` asserted the old rule (blank Tab lists with "none") and went red in
+the suite; its fake now marks hidden entries with `isHidden` and the check states decision A (44).
+**13 controls RED**: the old reveal order, no put-back, unchecked scan children (two checks),
+unchecked scan directory, the old completion rule (against both harnesses), no dot wait, getopt
+parse skipped, `pending` ignored, `-e` not supplying the pattern, every line charged a newline, and
+stdin lines without one.
+
 ---
 
 ## Effort summary

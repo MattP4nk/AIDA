@@ -42,6 +42,14 @@ export interface CursorContext {
    * operand, never an option — `grep -- -e <Tab>` is a file, not -e's pattern.
    */
   afterDashes: boolean;
+  /**
+   * The command's arguments before the cursor's word, as written (unquoted),
+   * redirection targets left out. For a command that parses its own options
+   * (getopt), which words are positionals depends on which options take a
+   * value — `sort -rk 2 <Tab>` — and only that command's spec knows; this
+   * file does not, so it hands over the words.
+   */
+  args: string[];
   word: CursorWord;
 }
 
@@ -108,12 +116,14 @@ export function cursorContext(line: string, cursor: number): CursorContext | nul
   let command: string | null = null;
   let positionals = 0;
   let afterDashes = false;
+  const args: string[] = [];
   for (let i = 0; i < own.length; i++) {
     const t = own[i]!;
     if (t.type !== "WORD") continue;
     if (i > 0 && REDIRECTS.has(own[i - 1]!.type)) continue; // a redirection target
     const text = wordText(t.word!);
     if (command === null) { command = text.toLowerCase(); continue; }
+    args.push(text);
     if (!afterDashes && text === "--") { afterDashes = true; continue; }
     if (!afterDashes && isFlag(text)) continue;
     positionals++;
@@ -126,6 +136,7 @@ export function cursorContext(line: string, cursor: number): CursorContext | nul
     redirect,
     prevWord: prev && prev.type === "WORD" ? wordText(prev.word!) : null,
     afterDashes,
+    args,
     word,
   };
 }

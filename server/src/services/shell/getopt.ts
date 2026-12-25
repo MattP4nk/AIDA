@@ -36,6 +36,12 @@ export interface Getopt {
   positionals: string[];
   /** A getopt-style message (`invalid option -- 'x'`) when the argv is malformed. */
   error?: string;
+  /**
+   * The value option the argv ended on, its value not yet given (`sort -rk`).
+   * Set together with `error`; Tab completion reads it as "the next word is
+   * this option's value, not an operand".
+   */
+  pending?: string;
 }
 
 export function getopt(argv: string[], spec: GetoptSpec): Getopt {
@@ -71,6 +77,7 @@ export function getopt(argv: string[], spec: GetoptSpec): Getopt {
         const value = rest !== "" ? rest : argv[++i];
         if (value === undefined) {
           out.error = `option requires an argument -- '${c}'`;
+          out.pending = c;
           return out;
         }
         setValue(c, value);

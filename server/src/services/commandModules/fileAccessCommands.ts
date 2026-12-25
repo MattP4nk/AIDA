@@ -163,8 +163,12 @@ export class FileAccessCommandsModule implements CommandModule {
     }
 
     // Query hidden files in this directory
-    const { hidden: hiddenNodes, visible: visibleNodes } =
-      await context.fileService.listChildrenByVisibility(dirResult.nodeId, context.userId);
+    const children = await context.fileService.listChildrenByVisibility(serverId, dirResult.nodeId, context.userId);
+    if (!children) {
+      this.emitResult(context, false, `Permission denied: ${directoryPath}`);
+      return;
+    }
+    const { hidden: hiddenNodes, visible: visibleNodes } = children;
 
     if (hiddenNodes.length === 0) {
       this.emitResult(context, true, "Sweep complete. No hidden anomalies detected in this directory.");
@@ -262,6 +266,12 @@ export class FileAccessCommandsModule implements CommandModule {
     const correct = validateSweepAnswer(sweepSession.challenge, answer);
 
     if (correct) {
+      // Consumed before the first await: nothing serializes one player's
+      // commands, so two tabs submitting the answer at once both found the
+      // session and both trained forensics (code review, 2026-12-24). From the
+      // get() above to here is synchronous, so only one of them gets past it.
+      activeSweepSessions.delete(context.userId);
+
       // Persisted, not on the session: the session dies with the last socket,
       // and a page reload forgot every reveal (code review, 2026-12-24).
       // Only entries that still exist are recorded; a retry after a failed
@@ -271,6 +281,9 @@ export class FileAccessCommandsModule implements CommandModule {
         recorded = await context.fileService.markRevealed(context.userId, sweepSession.hiddenFileIds);
       } catch (err) {
         logger.error({ err, userId: context.userId }, "fileAccessCommands.handleSweepReveal: could not record the reveal");
+        // Back, so the retry this message asks for finds it — unless a new
+        // sweep was started in the meantime, which wins.
+        if (!activeSweepSessions.has(context.userId)) activeSweepSessions.set(context.userId, sweepSession);
         return errorResult("Sweep solved, but the reveal could not be recorded. Run 'sweep.reveal' again.");
       }
 
@@ -280,7 +293,6 @@ export class FileAccessCommandsModule implements CommandModule {
         gained = await trainForDifficulty(context.playerProgress, context.userId, "forensics", sweepSession.challenge.difficulty);
       } catch (err) { logger.warn({ err }, "fileAccessCommands.handleSweepReveal: non-critical step failed"); }
 
-      activeSweepSessions.delete(context.userId);
       const gone = sweepSession.hiddenFileIds.length - recorded.length;
       const goneLine = gone > 0 ? `${gone} ${gone === 1 ? "was" : "were"} deleted since the scan.\n` : "";
       return {

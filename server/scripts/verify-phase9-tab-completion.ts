@@ -94,8 +94,11 @@ async function main() {
 
   // ── C2 ──
   console.log("\nC2 — completeLine, on fake services");
-  const dirs: Record<string, Array<{ name: string; type: string }>> = {
-    "/home/p": [{ name: "docs", type: "directory" }, { name: "downloads", type: "directory" }, { name: "dossier.txt", type: "file" }, { name: "my notes.txt", type: "file" }, { name: ".vault", type: "directory" }],
+  // isHidden as listDirectory reports it: the flag, not the name. In "revealed"
+  // mode the fake returns them as revealed; in "none" mode it drops them.
+  const dirs: Record<string, Array<{ name: string; type: string; isHidden?: boolean }>> = {
+    "/home/p": [{ name: "docs", type: "directory" }, { name: "downloads", type: "directory" }, { name: "dossier.txt", type: "file" }, { name: "my notes.txt", type: "file" },
+      { name: ".vault", type: "directory", isHidden: true }, { name: "trace_0.dat", type: "file", isHidden: true }],
     "/home/p/docs": [{ name: "report.txt", type: "file" }, { name: "recon", type: "directory" }],
   };
   const listCalls: Array<{ dir: string; user: string; hidden: string; extra: unknown }> = [];
@@ -105,7 +108,7 @@ async function main() {
     fileService: {
       listDirectory: async (_s: string, user: string, dir: string, hidden: string, extra?: unknown) => {
         listCalls.push({ dir, user, hidden, extra });
-        const entries = (dirs[dir] ?? []).filter((e) => hidden !== "none" || !e.name.startsWith("."));
+        const entries = (dirs[dir] ?? []).filter((e) => hidden !== "none" || !e.isHidden);
         return dirs[dir] ? { success: true, data: { entries } } : { success: false, message: "nope" };
       },
     },
@@ -126,10 +129,15 @@ async function main() {
   check("cat docs/re<Tab>: the directory part is kept, its entries listed", same(v, ["docs/recon/[d]", "docs/report.txt"]) && listCalls.at(-1)?.dir === "/home/p/docs", `${v.join(",")} (listed ${listCalls.at(-1)?.dir})`);
   v = await values("cd /home/p/docs/r");
   check("an absolute path resolves as-is", same(v, ["/home/p/docs/recon/[d]"]), v.join(","));
-  await values("cat ");
+  // Decision A (fourth review, 2026-12-24): hidden is a flag, not a dot name,
+  // so completion always lists what `ls -a` lists (revealed entries); a
+  // revealed DOT entry still waits for the dot, as dotfiles do.
+  const blank = await values("cat ");
   const plain = listCalls.at(-1)!;
   v = await values("cat .");
-  check("hidden entries only when the word starts with a dot, and only revealed ones (like ls -a)", plain.hidden === "none" && listCalls.at(-1)!.hidden === "revealed" && same(v, [".vault/[d]"]), v.join(","));
+  check("completion lists revealed entries (like ls -a): one without a dot on a blank Tab, a dot entry only after the dot",
+    plain.hidden === "revealed" && listCalls.at(-1)!.hidden === "revealed" && same(v, [".vault/[d]"]) && blank.includes("trace_0.dat") && !blank.includes(".vault/[d]"),
+    `${blank.join(",")} | ${v.join(",")}`);
   // Reveals are stored per player (RevealedFile), not on the session, which a
   // page reload destroys: listDirectory gets the player and nothing else.
   check("…which hidden entries are offered is decided by the player's stored reveals (their id, nothing from the session)",

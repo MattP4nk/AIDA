@@ -282,6 +282,83 @@ async function main() {
     check("…and when every file is gone: solved, nothing to reveal, the sweep ends (no endless retry)",
       none.success && /nothing left to reveal/.test(none.text) && !retry.success && /No active sweep session/.test(retry.text),
       `${none.text.split("\n")[0]} | ${retry.text}`);
+
+    // Fourth review (2026-12-24). Two submissions at once: nothing serializes
+    // one player's commands, and the session was deleted only after the
+    // reveal write and the skill award, so both passed and both trained.
+    const twin = await mk(".twin", true, "t\n");
+    const twinAnswer = await solve();
+    const [r1, r2] = await Promise.all([exec(files, "sweep.reveal", twinAnswer), exec(files, "sweep.reveal", twinAnswer)]);
+    const twinRows = await prisma.revealedFile.count({ where: { userId: me, nodeId: twin.id } });
+    check("two sweep.reveal submissions at once: exactly one is accepted (forensics trained once), the other finds no session",
+      [r1, r2].filter((r) => r.success).length === 1 && [r1, r2].some((r) => !r.success && /No active sweep session/.test(r.text)) && twinRows === 1,
+      `${r1.success}:${r1.text.split("\n")[0]} | ${r2.success}:${r2.text.split("\n")[0]}`);
+    // The session is consumed up front, so a failed write must put it back,
+    // or the "run it again" the message asks for finds nothing.
+    const flaky = await mk(".flaky", true, "f\n");
+    const flakyAnswer = await solve();
+    const failingFs = Object.create(fs);
+    failingFs.markRevealed = async () => { throw new Error("simulated write failure"); };
+    const failed = await files.execute({ command: "sweep.reveal", args: flakyAnswer }, { ...ctx, fileService: failingFs });
+    const flakyRetry = await exec(files, "sweep.reveal", flakyAnswer);
+    check("a failed reveal write keeps the sweep: it says so, and the retry it asks for succeeds",
+      flakyAnswer.join(" ") === ".flaky" && !failed.success && /could not be recorded/.test(String(failed.output))
+        && flakyRetry.success && (await prisma.revealedFile.count({ where: { userId: me, nodeId: flaky.id } })) === 1,
+      `${flakyAnswer.join(" ")} → ${String(failed.output)} → ${flakyRetry.text.split("\n")[0]}`);
+
+    // The scan printed every child's name, size and date with no read check:
+    // a file `ls` hid showed in its table, and an unreadable hidden one was
+    // offered for reveal (fourth review, 2026-12-24).
+    const mkTheirs = async (name: string, type: "file" | "directory", isHidden: boolean, permissions: object) => {
+      const n = await prisma.fileSystemNode.create({
+        data: { serverId: home, parentId: myDir.id, name, type, content: type === "file" ? "theirs\n" : null, size: 7,
+          permissions, createdBy: other, isHidden },
+      });
+      nodeIds.push(n.id);
+      return n;
+    };
+    await mkTheirs("locked_visible.txt", "file", false, { owner: 15, faction: 0, others: 0 });
+    await mkTheirs(".locked_hidden", "file", true, { owner: 15, faction: 0, others: 0 });
+    check("PRECONDITION: plain ls hides the unreadable visible file", !(await exec(sys, "ls", [base])).text.includes("locked_visible.txt"));
+    emitted.length = 0;
+    await files.executeSweep(ctx, home, base, 5);
+    const onlyLocked = emitted.at(-1);
+    check("a sweep whose only hidden entry is unreadable finds nothing to reveal",
+      onlyLocked?.success === true && /No hidden anomalies/.test(String(onlyLocked?.output)), String(onlyLocked?.output).slice(0, 120));
+    const openHidden = await mk(".open_hidden", true, "o\n");
+    emitted.length = 0;
+    await files.executeSweep(ctx, home, base, 5);
+    const permScan = parseScan(emitted.filter((p) => p?.data?.challenge).pop()?.data?.challenge?.displayText ?? []);
+    const permVisible = [...permScan.visible.values()];
+    const permAnswer = permScan.missing.map((inode) => permutations(permScan.fragments.filter((f) => f.inode === inode).map((f) => f.text)).map((x) => x.join("")).find((n) => n === ".open_hidden" || n === ".locked_hidden") ?? "?");
+    check("the scan lists only what the player may read: no unreadable row in its table, no unreadable hidden entry to rebuild",
+      permScan.missing.length === 1 && permAnswer[0] === ".open_hidden" && !permVisible.includes("locked_visible.txt") && permVisible.includes("plain_notes.txt"),
+      `missing=${JSON.stringify(permAnswer)} visible=${JSON.stringify(permVisible)}`);
+    const permReveal = await exec(files, "sweep.reveal", permAnswer);
+    check("…and its answer reveals the readable one", permReveal.success && (await names("revealed")).includes(".open_hidden") && !!openHidden, permReveal.text.split("\n")[0]);
+    const vault = await mkTheirs("vault_dir", "directory", false, { owner: 15, faction: 0, others: 0, requiredAccessLevel: 99 });
+    await prisma.fileSystemNode.create({ data: { serverId: home, parentId: vault.id, name: ".inner", type: "file", content: "i\n", size: 2,
+      permissions: { owner: 15, faction: 15, others: 15 }, createdBy: other, isHidden: true } }).then((n) => nodeIds.unshift(n.id));
+    emitted.length = 0;
+    await files.executeSweep(ctx, home, `${base}/vault_dir`, 5);
+    const vaultOut = emitted.at(-1);
+    check("a sweep of a directory the player may not open is refused (ls refuses it too)",
+      vaultOut?.success === false && /Permission denied/.test(String(vaultOut?.output)) && !(await fs.listDirectory(home, me, `${base}/vault_dir`, "none")).success,
+      String(vaultOut?.output));
+
+    // Tab: hidden is a flag here, not a dot name. Revealed entries were listed
+    // only when the word began with ".", so a revealed trace_0.dat never
+    // completed (fourth review, decision A, 2026-12-24).
+    const trace = await mk("trace_0.dat", true, "trace\n");
+    await mk("secret_0.dat", true, "unrevealed\n");
+    await prisma.revealedFile.create({ data: { userId: me, nodeId: trace.id } });
+    const tabs = { tr: await complete(`cat ${base}/tr`), blank: await complete(`cat ${base}/`), dot: await complete(`cat ${base}/.`), se: await complete(`cat ${base}/se`) };
+    check("Tab completes a revealed hidden file without a dot, with or without a prefix; never an unrevealed one",
+      tabs.tr.includes(`${base}/trace_0.dat`) && tabs.blank.includes(`${base}/trace_0.dat`) && !tabs.blank.includes(`${base}/secret_0.dat`) && tabs.se.length === 0,
+      JSON.stringify(tabs));
+    check("…while a revealed dot entry still waits for the dot, as dotfiles do in every shell",
+      !tabs.blank.includes(`${base}/.stash_notes`) && tabs.dot.includes(`${base}/.stash_notes`) && tabs.blank.includes(`${base}/plain_notes.txt`),
+      JSON.stringify({ blank: tabs.blank, dot: tabs.dot }));
   } catch (err) {
     check("H2 ran without throwing", false, String(err instanceof Error ? err.stack : err).slice(0, 400));
   } finally {

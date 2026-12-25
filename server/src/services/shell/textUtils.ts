@@ -12,7 +12,7 @@
  * Exit codes follow GNU: 0 ok, 1 failure (grep: no match), 2 trouble (grep).
  */
 import { globMatch } from "../../../../shared/shell";
-import { getopt } from "./getopt";
+import { getopt, type GetoptSpec } from "./getopt";
 import { BudgetExceeded, compilePattern, Paused, PatternError, type Budget, type Matcher } from "./safeRegex";
 import { EXIT_INTERRUPTED, type FsEntry, type ShellIO, type StreamCommand } from "./stream";
 
@@ -29,6 +29,21 @@ export const SORT_MAX_LINES = 50_000;
  * It was 20M — ~2 s, held in one piece on a single long line.
  */
 export const MATCH_BUDGET = 5_000_000;
+/**
+ * Each getopt utility's options — read by the utility itself and by Tab
+ * completion (shellCompletion.ts), so completion knows `sort -rk <Tab>` wants
+ * a key and `grep -epat <Tab>` a file from the same rules the command runs by.
+ * A separate list of value options in completion missed every clustered form
+ * (code review, 2026-12-24). `find` parses predicates, not getopt.
+ */
+export const TEXT_OPTIONS = {
+  grep: { flags: "icvnlLrRwFEsHhq", values: "e" },
+  wc: { flags: "lwcm" },
+  head: { flags: "qv", values: "n", numeric: "n" },
+  tail: { flags: "qv", values: "n", numeric: "n" },
+  sort: { flags: "rnuf", values: "kt" },
+  uniq: { flags: "cdui" },
+} as const satisfies Record<string, GetoptSpec>;
 /** Lines between event-loop yields while iterating a file. */
 const YIELD_EVERY = 500;
 
@@ -64,12 +79,17 @@ function operands(io: ShellIO, files: string[]): string[] | null {
 
 /**
  * Open one operand for reading. On failure writes `cmd: name: reason` to
- * stderr and returns null. `-` is stdin. `keepCR`: lines keep a CRLF file's
- * `\r` — for `wc`, which counts characters; everyone else gets the lines as
- * the player sees them.
+ * stderr and returns null. `-` is stdin. `terminators`: each line keeps its
+ * own ending exactly as stored — `\n`, `\r\n`, or none on a last line without
+ * one — for `wc`, which counts characters (a line from stdin is a whole
+ * written line, so it ends in `\n`). Everyone else gets the lines as the
+ * player sees them. Charging every line one newline overcounted a file
+ * without a final one, and splitting on `\r?\n` lost a CRLF file's `\r`
+ * (code review, 2026-12-24).
  */
-async function open(io: ShellIO, cmd: string, operand: string, opts: { keepCR?: boolean } = {}): Promise<AsyncIterable<string> | null> {
+async function open(io: ShellIO, cmd: string, operand: string, opts: { terminators?: boolean } = {}): Promise<AsyncIterable<string> | null> {
   if (operand === "-") {
+    if (io.stdin && opts.terminators) return withNewlines(io.stdin);
     if (io.stdin) return io.stdin;
     io.stderr.write(`${cmd}: -: nothing is piped in`);
     return null;
@@ -79,12 +99,12 @@ async function open(io: ShellIO, cmd: string, operand: string, opts: { keepCR?: 
     io.stderr.write(`${cmd}: ${operand}: ${r.message}`);
     return null;
   }
-  if (opts.keepCR) {
-    const raw = r.value === "" ? [] : r.value.split("\n");
-    if (raw[raw.length - 1] === "") raw.pop();
-    return iterate(raw, io);
-  }
+  if (opts.terminators) return iterate(r.value.match(/[^\n]*\n|[^\n]+$/g) ?? [], io);
   return iterate(splitLines(r.value), io);
+}
+
+async function* withNewlines(lines: AsyncIterable<string>): AsyncGenerator<string> {
+  for await (const line of lines) yield `${line}\n`;
 }
 
 /** Run a command body, mapping Ctrl+C (the signal, or `Interrupted`) to exit 130. */
@@ -162,7 +182,7 @@ export const grep: StreamCommand = {
   name: "grep",
   run: (argv, io) =>
     guarded(io, async () => {
-      const o = getopt(argv, { flags: "icvnlLrRwFEsHhq", values: "e" });
+      const o = getopt(argv, TEXT_OPTIONS.grep);
       if (o.error) return usage(io, "grep", o.error, GREP_USAGE, 2);
       const f = o.flags;
       // Every -e is a pattern and a line is selected when ANY matches, as in
@@ -329,7 +349,7 @@ export const wc: StreamCommand = {
   name: "wc",
   run: (argv, io) =>
     guarded(io, async () => {
-      const o = getopt(argv, { flags: "lwcm" });
+      const o = getopt(argv, TEXT_OPTIONS.wc);
       if (o.error) return usage(io, "wc", o.error, WC_USAGE);
       const files = operands(io, o.positionals);
       if (!files) return usage(io, "wc", "missing file operand", WC_USAGE);
@@ -340,22 +360,21 @@ export const wc: StreamCommand = {
       const total = [0, 0, 0];
       let code = 0;
       for (const operand of files) {
-        // keepCR: splitLines drops a CRLF file's `\r`, and -c lost one
-        // character a line (code review, 2026-12-24).
-        const src = await open(io, "wc", operand, { keepCR: true });
+        // Each line with its ending as stored, so -c is exact (see open()).
+        const src = await open(io, "wc", operand, { terminators: true });
         if (!src) {
           code = 1;
           continue;
         }
         // Lines are counted as the player sees them (a last line without a
-        // newline still counts), and characters include one newline per line.
+        // newline still counts); characters are the line and its ending.
         let l = 0;
         let w = 0;
         let c = 0;
         for await (const line of src) {
           l++;
           w += line.split(/\s+/).filter(Boolean).length;
-          c += line.length + 1;
+          c += line.length;
         }
         const counts = [l, w, c];
         counts.forEach((v, i) => (total[i]! += v));
@@ -389,7 +408,7 @@ export const head: StreamCommand = {
   name: "head",
   run: (argv, io) =>
     guarded(io, async () => {
-      const o = getopt(argv, { flags: "qv", values: "n", numeric: "n" });
+      const o = getopt(argv, TEXT_OPTIONS.head);
       if (o.error) return usage(io, "head", o.error, HEAD_USAGE);
       const raw = o.values.get("n") ?? "10";
       if (!/^-?\d+$/.test(raw)) return usage(io, "head", `invalid number of lines: '${raw}'`, HEAD_USAGE);
@@ -439,7 +458,7 @@ export const tail: StreamCommand = {
   name: "tail",
   run: (argv, io) =>
     guarded(io, async () => {
-      const o = getopt(argv, { flags: "qv", values: "n", numeric: "n" });
+      const o = getopt(argv, TEXT_OPTIONS.tail);
       if (o.error) return usage(io, "tail", o.error, TAIL_USAGE);
       const raw = o.values.get("n") ?? "10";
       if (!/^[+-]?\d+$/.test(raw)) return usage(io, "tail", `invalid number of lines: '${raw}'`, TAIL_USAGE);
@@ -486,7 +505,7 @@ export const sort: StreamCommand = {
   name: "sort",
   run: (argv, io) =>
     guarded(io, async () => {
-      const o = getopt(argv, { flags: "rnuf", values: "kt" });
+      const o = getopt(argv, TEXT_OPTIONS.sort);
       if (o.error) return usage(io, "sort", o.error, SORT_USAGE, 2);
       const sep = o.values.get("t");
       if (sep !== undefined && sep.length !== 1) return usage(io, "sort", "the separator must be a single character", SORT_USAGE, 2);
@@ -570,7 +589,7 @@ export const uniq: StreamCommand = {
   name: "uniq",
   run: (argv, io) =>
     guarded(io, async () => {
-      const o = getopt(argv, { flags: "cdui" });
+      const o = getopt(argv, TEXT_OPTIONS.uniq);
       if (o.error) return usage(io, "uniq", o.error, UNIQ_USAGE);
       // GNU uniq's second operand is an OUTPUT file. Writing files belongs to
       // redirection (step 5); refusing is better than silently ignoring it.

@@ -384,6 +384,12 @@ async function main() {
   const crlfHead = await run(T.head, ["crlf.txt"], fakeFs(dir({ "crlf.txt": file("a b\r\nc\r\n") })));
   check("wc counts a CRLF file's characters as stored (\r included), and its lines and words as shown; other commands still drop the \r",
     eq(crlf.out, ["2 3 8 crlf.txt"]) && eq(crlfHead.out, ["a b", "c"]), JSON.stringify([crlf.out, crlfHead.out]));
+  // Code review 2026-12-24 (fourth): every line was charged a newline, so a
+  // file without a final one counted one character too many ("abc" → 4).
+  const exactFs = fakeFs(dir({ "abc": file("abc"), "two": file("a\nbc"), "blank": file("\n\n"), "empty": file(""), "crlfnoend": file("x\r\ny") }));
+  const exact = await Promise.all(["abc", "two", "blank", "empty", "crlfnoend"].map(async (n) => (await run(T.wc, [n], exactFs)).out[0]));
+  check("wc counts characters exactly as stored: a last line without a newline adds none (GNU: abc → 3)",
+    eq(exact, ["1 1 3 abc", "2 2 4 two", "2 0 2 blank", "0 0 0 empty", "2 2 4 crlfnoend"]), JSON.stringify(exact));
   // Decision A: grep tells the filesystem which reads a walk made.
   const walkLog: Array<[string, boolean]> = [];
   const logFs: ShellFs = { ...fs, readText: (p, o) => { walkLog.push([p, o?.walked === true]); return fs.readText(p, o); } };
@@ -458,6 +464,8 @@ async function main() {
   check("grep reads stdin when no file is given", eq(gs.out, ["b"]) && gs.code === 0);
   const ws = await run(T.wc, ["-l"], fs, lines("a", "b", "c"));
   check("wc -l on stdin: a count with no name", eq(ws.out, ["3"]));
+  const wcs = await run(T.wc, [], fs, lines("ab", "c"));
+  check("wc on stdin: each piped line is a whole line, so it counts its newline (ab⏎c⏎ = 5 chars)", eq(wcs.out, ["2 2 5"]), JSON.stringify(wcs.out));
   const ss = await run(T.sort, ["-r"], fs, lines("a", "c", "b"));
   check("sort on stdin", eq(ss.out, ["c", "b", "a"]));
   const mixed = await run(T.head, ["-n", "1", "-", "etc/hosts"], fs, lines("piped"));
@@ -557,6 +565,16 @@ async function main() {
   const dashed = { "grep -- -e ": kind("grep -- -e "), "head -- -n ": kind("head -- -n "), "grep -e ": kind("grep -e ") };
   check("completion: after --, a value option's name is an operand, so the next word completes as a path",
     eq(dashed, { "grep -- -e ": "path", "head -- -n ": "path", "grep -e ": null }), JSON.stringify(dashed));
+  // Code review 2026-12-24 (fourth): a value option clustered after flags was
+  // missed (`sort -rk <Tab>` offered files), and a pattern attached to -e was
+  // counted as no pattern (`grep -epat <Tab>` completed nothing). Completion
+  // now parses with each command's own getopt spec.
+  const clustered = Object.fromEntries(["head -qn ", "tail -vn ", "sort -rk ", "sort -nt ", "grep -ie ", "grep -rie "].map((l) => [l, kind(l)]));
+  const attached = Object.fromEntries(["grep -epat ", "grep -iepat ", "grep -epat a ", "grep -e pat -e q ", "sort -rk2 ", "head -qn5 ", "head -5 ", "grep -ie pat ", "grep -i pat "].map((l) => [l, kind(l)]));
+  check("completion: a value option clustered after flags (head -qn, sort -rk, grep -ie) is waiting for its value, not a path",
+    Object.values(clustered).every((k) => k === null), JSON.stringify(clustered));
+  check("completion: a pattern given through -e (attached or not) leaves every positional a file; attached values are not positionals",
+    Object.values(attached).every((k) => k === "path"), JSON.stringify(attached));
   const termFile = `${root}client/src/components/Terminal.svelte`;
   const term = stripComments(readFileSync(termFile, "utf8"), termFile);
   const known = /const KNOWN_COMMANDS = \[([\s\S]*?)\];/.exec(term)?.[1] ?? "";

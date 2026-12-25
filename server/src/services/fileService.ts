@@ -2057,19 +2057,29 @@ export class FileService {
    * second sweep reports a clean directory instead of asking for names they
    * already gave (code review, 2026-12-24). They count as `visible`, so the
    * scan's table matches what `ls -a` shows this player.
+   *
+   * Permission-checked as `listDirectory` is: null when the player may not
+   * open the directory, and a child they may not read is in neither list. The
+   * scan printed every child's name, size and date, so it showed files `ls`
+   * hid and offered unreadable hidden ones for reveal (code review,
+   * 2026-12-24).
    */
-  public async listChildrenByVisibility(parentId: string, userId: string) {
+  public async listChildrenByVisibility(serverId: string, parentId: string, userId: string) {
+    const accessLevel = await this.getUserAccessLevel(userId, serverId);
+    if (!(await this.canOpen(userId, parentId, accessLevel))) return null;
     const rows = await prisma.fileSystemNode.findMany({
-      where: { parentId },
-      select: {
-        id: true, name: true, type: true, size: true, createdAt: true, isHidden: true,
-        revealedTo: { where: { userId }, select: { userId: true } },
-      },
+      where: { serverId, parentId },
+      include: { revealedTo: { where: { userId }, select: { userId: true } } },
     });
-    const strip = ({ revealedTo: _r, ...rest }: (typeof rows)[number]) => rest;
+    const readable: typeof rows = [];
+    for (const r of rows) {
+      // The loaded row, not its id: an id makes canRead re-fetch (listDirectory's N+1).
+      if (await this.canRead(userId, r as unknown as FileNode, accessLevel)) readable.push(r);
+    }
+    const pick = (r: (typeof rows)[number]) => ({ id: r.id, name: r.name, type: r.type, size: r.size, createdAt: r.createdAt });
     return {
-      hidden: rows.filter((r) => r.isHidden && r.revealedTo.length === 0).map(strip),
-      visible: rows.filter((r) => !r.isHidden || r.revealedTo.length > 0).map(strip),
+      hidden: readable.filter((r) => r.isHidden && r.revealedTo.length === 0).map(pick),
+      visible: readable.filter((r) => !r.isHidden || r.revealedTo.length > 0).map(pick),
     };
   }
 

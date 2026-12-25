@@ -7,8 +7,8 @@
  * inventory. Socket event `shell:complete` (sockets/handlers.ts).
  *
  * The rule for every kind: complete only what the player could already see
- * by running the obvious command — `ls` for paths (same listDirectory call,
- * same hidden-file rule), the hosts they have discovered or been on for IPs,
+ * by running the obvious command — `ls -a` for paths (same listDirectory
+ * call, same hidden-file rule), the hosts they have discovered or been on for IPs,
  * `ps` for PIDs, `shop` / `inventory` for items. Completion is never a free
  * scan.
  */
@@ -20,6 +20,8 @@ import type GameStateManager from "./gameStateManager";
 import type { NetworkTopologyService } from "./networkTopologyService";
 import type MemoryService from "./memoryService";
 import type ShopService from "./shopService";
+import { getopt } from "./shell/getopt";
+import { TEXT_OPTIONS } from "./shell/textUtils";
 
 export type ArgKind = "path" | "dir" | "ip" | "pid" | "shop_item" | "owned_item";
 
@@ -65,30 +67,57 @@ export interface CompletionDeps {
 }
 
 /**
- * Options whose NEXT word is a value — a pattern, a number, a type — never a
- * path. The word after one completes as nothing: `find -name <Tab>` used to
- * fill in a directory (`find -name logs/`), and `head -n <Tab>` a file
- * (code review, 2026-12-24). Only the separate form: `-n5` is one word.
+ * For the commands that do not parse with getopt (`find`'s predicates): the
+ * options whose NEXT word is a value — a pattern, a number, a type — never a
+ * path. `find -name <Tab>` used to fill in a directory (code review,
+ * 2026-12-24). The getopt utilities need no list: their own spec
+ * (textUtils.ts TEXT_OPTIONS) answers it, clustered forms included.
  */
 export const VALUE_OPTIONS: Record<string, readonly string[]> = {
-  grep: ["-e"],
-  head: ["-n"],
-  tail: ["-n"],
-  sort: ["-k", "-t"],
   find: ["-name", "-iname", "-type", "-maxdepth", "-mindepth"],
 };
+
+/**
+ * An option that supplies a command's first positional: with `grep -e PAT`
+ * there is no PATTERN operand, so the first positional is already a file.
+ */
+const FIRST_POSITIONAL_OPTION: Partial<Record<keyof typeof TEXT_OPTIONS, string>> = { grep: "e" };
+
+/**
+ * Which positional the cursor's word is, or null when it is an option's value
+ * instead. A getopt utility's words are parsed with its own spec: counting
+ * every non-flag word missed `sort -rk <Tab>` (a key, not a file) and
+ * `grep -epat <Tab>` (a file, not the pattern) (code review, 2026-12-24).
+ */
+function positionalAt(ctx: CursorContext): number | null {
+  const command = ctx.command!;
+  if (Object.hasOwn(TEXT_OPTIONS, command)) {
+    const name = command as keyof typeof TEXT_OPTIONS;
+    const o = getopt(ctx.args, TEXT_OPTIONS[name]);
+    if (o.pending !== undefined) return null;
+    if (o.error === undefined) {
+      const option = FIRST_POSITIONAL_OPTION[name];
+      return o.positionals.length + (option !== undefined && o.all.has(option) ? 1 : 0);
+    }
+    // An option the command does not have: the line fails as typed, so fall
+    // back to the plain count rather than complete nothing.
+  }
+  // After `--` the previous word is an operand too, not an option (code review, 2026-12-24).
+  if (!ctx.afterDashes && ctx.prevWord !== null && VALUE_OPTIONS[command]?.includes(ctx.prevWord)) return null;
+  return ctx.argIndex;
+}
 
 /** The kind of the argument the cursor is on, or null when there is nothing to complete. */
 export function argKindAt(ctx: CursorContext): ArgKind | null {
   if (ctx.redirect) return "path";
   if (!ctx.command || ctx.argIndex < 0) return null;
-  // After `--` the previous word is an operand too, not an option (code review, 2026-12-24).
-  if (!ctx.afterDashes && ctx.prevWord !== null && VALUE_OPTIONS[ctx.command]?.includes(ctx.prevWord)) return null;
   const spec = ARG_KINDS[ctx.command];
   if (!spec) return null;
+  const index = positionalAt(ctx);
+  if (index === null) return null;
   if (typeof spec === "string") return spec;
-  if (Array.isArray(spec)) return spec[ctx.argIndex] ?? null;
-  return ctx.argIndex >= spec.from ? spec.kind : null;
+  if (Array.isArray(spec)) return spec[index] ?? null;
+  return index >= spec.from ? spec.kind : null;
 }
 
 const EMPTY = (ctx: CursorContext | null, cursor: number): CompletionReply =>
@@ -135,8 +164,13 @@ export async function completeLine(deps: CompletionDeps, userId: string, line: s
 
 /**
  * Entries of the directory the word names, through the SAME listDirectory
- * call `ls` makes (permission-checked; hidden entries only when the word
- * starts with a dot, as `ls -a` and every shell do).
+ * call `ls -a` makes (permission-checked; a hidden entry only once a sweep
+ * revealed it to this player). A revealed entry whose name starts with a dot
+ * waits for the word to start with one, as every shell does with dotfiles;
+ * one without a dot (a dungeon's `trace_0.dat`) completes like any file. Hidden
+ * in this game is a flag, not a dot name: asking for revealed entries only
+ * when the word began with "." never completed those (maintainer's decision
+ * A, code review 2026-12-24).
  */
 async function completePath(deps: CompletionDeps, userId: string, word: string, dirsOnly: boolean): Promise<CompletionCandidate[]> {
   const session = deps.gameStateManager.getSession(userId);
@@ -149,10 +183,12 @@ async function completePath(deps: CompletionDeps, userId: string, word: string, 
   const base = word.slice(slash + 1);
   const dir = dirPart === "" ? currentDir : resolvePath(dirPart, currentDir);
 
-  const listed = await deps.fileService.listDirectory(serverId, userId, dir, base.startsWith(".") ? "revealed" : "none");
+  const listed = await deps.fileService.listDirectory(serverId, userId, dir, "revealed");
   if (!listed.success) return [];
-  const entries = ((listed.data as { entries?: Array<{ name: string; type: string }> } | undefined)?.entries) ?? [];
+  const entries = ((listed.data as { entries?: Array<{ name: string; type: string; isHidden?: boolean }> } | undefined)?.entries) ?? [];
+  const dotWord = base.startsWith(".");
   return entries
+    .filter((e) => !(e.isHidden && e.name.startsWith(".") && !dotWord))
     .filter((e) => e.name.startsWith(base) && (!dirsOnly || e.type === "directory"))
     .map((e) => (e.type === "directory" ? { value: `${dirPart}${e.name}/`, dir: true } : { value: `${dirPart}${e.name}` }));
 }
