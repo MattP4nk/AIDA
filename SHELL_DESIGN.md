@@ -246,6 +246,18 @@ async function runLegacy(mod, cmd, ctx, io: ShellIO): Promise<number> {
 A legacy command in the *middle* of a pipeline silently ignores stdin — same as a real shell
 running a program that doesn't read stdin. No special case needed.
 
+**As built (step 5, `server/src/services/shell/pipeline.ts`):** a legacy stage's output goes to
+stdout when it succeeded and to the screen as stderr when it failed (`cat missing | grep x` shows
+cat's error and feeds grep nothing). `CommandResult.notices` (what a read earned, `cat` and the text
+utilities) never enters a pipe or a file; the screen shows it after the output. `exactOutput` marks
+a file's exact text (`cat`), so a pipe keeps its last newline or the lack of one (`Stdin.exact`):
+`cat f | wc -c`, `wc -c < f` and `wc -c f` agree. A legacy stage runs *captured*
+(`shell/captured.ts`): background commands refuse there at `memoryService.canSpawnProcess`, the one
+call every one of them makes first, and minigames at each start site (`minigameRefusal`;
+`verify-phase9-pipes` P4 fails on an unguarded one); a refusal ends the line there, exit 1. `ls` prints one plain name per line when its
+stdout feeds a pipe or a file, as GNU ls does off a terminal. Known gap: `cat` with no file does not
+read stdin, so `x | cat` says "missing file argument".
+
 ### 6.4 Pipeline execution
 
 Stages run **concurrently**, connected by bounded async queues (backpressure at
@@ -254,6 +266,14 @@ what makes `hack 10.0.0.5 | grep -i breach` show lines as they happen rather tha
 completes.
 
 Pipeline exit code = last stage's exit code.
+
+**As built (step 5): stages run one after another**, each reading the whole output of the one
+before. Concurrency pays only once output streams (step 8): every legacy command returns one
+finished blob, and `LineSink.write` is synchronous, so a queue could not push back on a writer.
+Each pipe is capped instead (`MAX_PIPE_LINES` 10 000, `MAX_PIPE_CHARS` 2 000 000), and a cut says so
+on the screen. One time limit (`STANDALONE_TIME_LIMIT_MS`) covers the whole line. A line spends one
+rate-limit slot; every stage passes its own skill gate; history, the audit log and
+`commandsExecuted` record each stage.
 
 ### 6.5 Redirection
 
@@ -264,6 +284,18 @@ added in R11).
 
 This is where redirection earns its keep as *gameplay*: `scan > targets.txt` produces a real
 artifact another player can steal.
+
+**As built (step 5):** `<` reads through `playerShellFs.readText` (cat's read: permission, breach
+lock, redaction, censorship; naming the file earns what `cat` earns). The `>`/`>>` target is opened
+before any stage runs — an existing file is checked writable without being changed, a missing one
+is created empty — so an unwritable target refuses the line first, as a shell does. Two deliberate
+differences from bash, both "a refusal changes nothing": a line a stage refused writes nothing and
+removes the file it created, and `>` truncates after the run, so `cat f > f` leaves f as it was.
+`>` writes each line with its newline (a file's exact text when it has one); `>>` starts on a new
+line when the file's text does not end in one (seeded files don't). fileService now enforces
+`MAX_FILE_SIZE_MB` on every write (it was only the HTTP body limit — `cat f f > g` doubles a file per
+command), and its write methods check breach locks as reads do. `echo` lost its own regex-based
+redirection. `scan > targets.txt` itself waits for streaming (step 8).
 
 ### 6.6 Signals and cancellation
 
@@ -460,7 +492,7 @@ touching the entry point of every command.
 | 2 | ✅ **DONE (compatibility form)** — `tryShellParse()` in `commandProcessor`, single-command path only | Rather than a `SHELL_V2` flag, the rollout is **fallback-based**: non-simple ASTs and parse errors degrade to the legacy split, so no input can regress. Becomes a real executor at step 5. |
 | 3 | ✅ **DONE 2026-12-24** — tab completion using the shared lexer for cursor context | `shared/shell/cursor.ts` + `complete.ts`; server `services/shellCompletion.ts` over `shell:complete`. Argument kinds: path, dir, ip, pid, shop/owned item. PLAN "Phase 9 step 3". |
 | 4 | ✅ **DONE 2026-12-24** — text utilities (`grep`, `wc`, `head`, `tail`, `sort`, `uniq`, `find`) | stream-aware from birth: `services/shell/` (`stream.ts`, `textUtils.ts`, linear-time `safeRegex.ts`), files read through `commandModules/fileView.ts` (cat's redaction + censorship). PLAN "Phase 9 step 4". |
-| 5 | Pipes + redirection | now worth having, because step 4 exists |
+| 5 | ✅ **DONE 2026-12-25** — pipes + redirection | `shell/lineSyntax.ts` (plan a line), `shell/pipeline.ts` (executor), `shell/captured.ts` (background/minigame refusal), `commandProcessor.executePipeline`. Raw-text commands (msg, mail, calc, …) keep their text; `;` `&&` `\|\|` `&` refused until steps 6/9. PLAN "Phase 9 step 5". |
 | 6 | Exit codes, `$?`, `&&` / `\|\|` | |
 | 7 | Globbing | |
 | 8 | Streaming output protocol (§10) + migrate `scan`, `hack`, `cat` | |
@@ -526,10 +558,10 @@ Practical consequences:
 
    Remaining app shortcuts (`Ctrl+S/I/M/F/T/1-9/Tab`) don't collide with readline and stay as-is.
    Ship a one-time notice on first launch after the change so the remap isn't silently surprising.
-2. **Does `hack` belong in a pipeline?** `hack 10.0.0.5 | grep breach` is evocative but invites
-   piping *interactive* commands with minigame challenges. Recommend: minigame-bearing commands
-   refuse to run non-interactively (exit 1 with a clear message), the way real tools refuse when
-   stdin isn't a TTY.
+2. ~~**Does `hack` belong in a pipeline?**~~ **DECIDED 2026-12-25: no, for now.** Minigame and
+   background commands refuse inside a pipe or a redirect (exit 1, "run it on its own"), the way
+   real tools refuse when stdin isn't a TTY. Background commands can join pipes once output
+   streams (step 8).
 3. **Do exit codes leak information?** `cat /root/secret && echo yes` reveals existence without
    contents. Recommend accepting it — that's a real technique, and this is a hacking game.
 4. **Alias recursion.** Single-pass non-recursive is proposed. Real shells allow limited

@@ -22,6 +22,7 @@ import { getSession, resolvePath } from "./helpers";
 import { darknetDiscovery, darknetDungeons, fragments } from "./deps";
 import { VAULT_PAYLOAD_FILENAME, AIDA_FILE_PREFIX } from "../../config/gameBalance";
 import type { FsResult, ShellFs } from "../shell/stream";
+import type { CommandResult } from "../../../../shared/types";
 
 /** What `cat` shows when the censorship filter cannot run (A9: fail closed). */
 export const CENSOR_UNAVAILABLE = "Unable to verify file contents right now. Try again shortly.";
@@ -286,4 +287,22 @@ export function playerShellFs(context: CommandContext, serverId: string, cwd: st
       return { ok: true, value: { isDirectory: Boolean(r.data?.isDirectory) } };
     },
   };
+}
+
+/**
+ * A module's result as the screen gets it: `notices` (what a read earned)
+ * after the output, a file's final newline dropped, and the
+ * server-internal fields gone. The pipeline
+ * executor keeps notices out of pipes and files; a command run on its own
+ * shows them right after its output, as before step 5.
+ */
+export function foldNotices(result: CommandResult): CommandResult {
+  const { notices, exactOutput, ...rest } = result;
+  if (!notices && !exactOutput) return rest;
+  let output = Array.isArray(rest.output) ? rest.output.join("\n") : String(rest.output ?? "");
+  // A file's final newline ends its last line; on the screen it is not one
+  // more, empty line — a terminal shows `cat` of "a\n" as one row. (Files
+  // `>` writes end in one, so every one of them showed a blank row.)
+  if (exactOutput && output.endsWith("\n")) output = output.slice(0, -1);
+  return { ...rest, output: output + (notices ?? "") };
 }

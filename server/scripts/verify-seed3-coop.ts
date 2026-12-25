@@ -238,6 +238,16 @@ async function main() {
     check("alone on the Gateway: refused before any prep, with a hint ('players')",
       alone.success === false && /needs a crew of 2/.test(replyText(alone)) && alone.suggestedCommand === "players", `${replyText(alone).slice(0, 60)} · hint ${alone.suggestedCommand}`);
     const walked2 = (await p2.walkTo("10.0.0.1")) && (await p2.walkTo("10.10.10.1"));
+    // The crew notice used to go out right after the crew check, ahead of the
+    // tool and resource checks: a hack refused for an unowned tool still told
+    // the partner to hold (found 2026-12-25). It goes out once the prep runs.
+    const p2BeforeRefused = p2.pushes.length;
+    const refusedTools = await p1.exec("hack", ["10.10.10.50", "--tools", "no_such_tool"]);
+    await new Promise((ok) => setTimeout(ok, 1000));
+    const toldEarly = p2.pushes.slice(p2BeforeRefused).map((r) => replyText(r)).find((t) => /\[CREW\]/.test(t)) ?? "";
+    check("a crew hack refused before its prep starts (unknown tool) tells the partner nothing",
+      walked2 && refusedTools.success === false && /Cannot use those tools/.test(replyText(refusedTools)) && toldEarly === "",
+      `${replyText(refusedTools).slice(0, 50)} · told ${JSON.stringify(toldEarly.slice(0, 40))}`);
     const p2Before = p2.pushes.length;
     const together = await p1.exec("hack", ["10.10.10.50"]);
     let told = "";

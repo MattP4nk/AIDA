@@ -3,7 +3,7 @@
  * (SHELL_DESIGN.md §6.1, §11).
  *
  * Stream-aware from birth: each reads its input as an async stream of lines —
- * a file operand, or `stdin` once step 5 pipes something in — and writes lines
+ * a file operand, or `stdin` when a pipe feeds it — and writes lines
  * to `io.stdout`. Nothing here touches the database or a CommandContext; files
  * come only through `io.fs`, whose implementation (commandModules/fileView.ts)
  * is the same permission-checked, redacted read `cat` makes. So a utility can
@@ -82,14 +82,15 @@ function operands(io: ShellIO, files: string[]): string[] | null {
  * stderr and returns null. `-` is stdin. `terminators`: each line keeps its
  * own ending exactly as stored — `\n`, `\r\n`, or none on a last line without
  * one — for `wc`, which counts characters (a line from stdin is a whole
- * written line, so it ends in `\n`). Everyone else gets the lines as the
+ * written line, so it ends in `\n`, unless stdin carries a file's exact text:
+ * `Stdin.exact`). Everyone else gets the lines as the
  * player sees them. Charging every line one newline overcounted a file
  * without a final one, and splitting on `\r?\n` lost a CRLF file's `\r`
  * (code review, 2026-12-24).
  */
 async function open(io: ShellIO, cmd: string, operand: string, opts: { terminators?: boolean } = {}): Promise<AsyncIterable<string> | null> {
   if (operand === "-") {
-    if (io.stdin && opts.terminators) return withNewlines(io.stdin);
+    if (io.stdin && opts.terminators) return io.stdin.exact ? io.stdin.exact() : withNewlines(io.stdin);
     if (io.stdin) return io.stdin;
     io.stderr.write(`${cmd}: -: nothing is piped in`);
     return null;

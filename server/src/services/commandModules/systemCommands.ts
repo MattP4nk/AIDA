@@ -11,6 +11,7 @@ import {
 } from "./helpers";
 import { viewerRedactor, censorForViewer, censoredNotices, fileReadRewards, CENSOR_UNAVAILABLE } from "./fileView";
 import { users } from "./deps";
+import { outputCaptured } from "../shell/captured";
 
 
 export class SystemCommandsModule implements CommandModule {
@@ -240,6 +241,11 @@ export class SystemCommandsModule implements CommandModule {
           ];
         });
         output = render(table(tableColumns, rows, undefined, context.terminalWidth));
+      } else if (outputCaptured()) {
+        // Into a pipe or a file: one plain name per line, no markers, no
+        // header, no summary — what GNU ls prints when stdout is not a
+        // terminal, so `ls | grep log` and `ls | wc -l` see names (step 5).
+        return successResult(entries.map((entry: any) => entry.name).join("\n"));
       } else {
         // Short format — dense, multi-column, like a real `ls`. Suffix markers
         // follow `ls -F` convention so they cost one character instead of a
@@ -419,10 +425,12 @@ export class SystemCommandsModule implements CommandModule {
 
       // What reading THIS file earns (vault, .aida discovery, fragment,
       // credentials hint) — shared with the text utilities, so `head` earns
-      // exactly what `cat` earns (maintainer's call, 2026-12-24).
-      output += await censoredNotices(context, serverId, await fileReadRewards(context, serverId, filePath, raw));
+      // exactly what `cat` earns (maintainer's call, 2026-12-24). Returned
+      // apart from the text: the screen shows it after the output, but a pipe
+      // or a redirect must carry only the file (step 5).
+      const notices = await censoredNotices(context, serverId, await fileReadRewards(context, serverId, filePath, raw));
 
-      return successResult(output);
+      return { ...successResult(output), exactOutput: true, ...(notices ? { notices } : {}) };
     } catch (error) {
       return errorResult("Failed to read file", error instanceof Error ? error.message : "Unknown error");
     }
@@ -618,67 +626,18 @@ export class SystemCommandsModule implements CommandModule {
     }
   }
 
+  /**
+   * `echo` prints its arguments. Redirection (`echo hi > notes.txt`) is the
+   * shell's job now (shell/pipeline.ts via commandProcessor); this used to
+   * find `>` / `>>` in the raw line with a regex and write the file itself.
+   * The lexer has already removed quotes, so nothing is stripped here — the
+   * old `replace(/^["']|["']$/g, "")` deleted a real quote character.
+   */
   private async handleEcho(
     command: Command,
-    context: CommandContext,
+    _context: CommandContext,
   ): Promise<CommandResult> {
-    const fullCommand = command.rawInput || command.args.join(" ");
-
-    // Check for output redirection (append first since >> contains >)
-    const appendMatch = fullCommand.match(/echo\s+(.+?)\s+>>\s+(.+)/);
-    const writeMatch = fullCommand.match(/echo\s+(.+?)\s+>\s+([^>].+)/);
-
-    if (appendMatch || writeMatch) {
-      const content = (appendMatch ? appendMatch[1] : writeMatch![1])!.replace(
-        /^["']|["']$/g,
-        "",
-      );
-      const filename = (appendMatch ? appendMatch[2] : writeMatch![2])!.trim();
-      const append = !!appendMatch;
-
-      const serverId = getServerId(context);
-      if (!serverId) {
-        return errorResult("No file system context available for write operation");
-      }
-
-      const session = getSession(context);
-      const currentDir = session?.currentDirectory || "/";
-      const filePath = resolvePath(filename, currentDir);
-
-      // Use updateFileContent if file exists, or create if not
-      // Actually updateFileContent handles both? No, I implemented it to check existence.
-      // If it's a write (overwrite) or append, we need to handle creation if it doesn't exist.
-
-      // Try to update first
-      let result = await context.fileService.updateFileContent(
-        serverId,
-        context.userId,
-        filePath,
-        content,
-        append,
-      );
-
-      // If not found and we are writing (or appending to new file), create it
-      if (!result.success && result.error === "NOT_FOUND") {
-        result = await context.fileService.createFile(
-          serverId,
-          context.userId,
-          filePath,
-          content,
-          false,
-        );
-      }
-
-      if (!result.success) {
-        return errorResult(`echo: ${result.message}`);
-      }
-
-      return successResult(`Wrote to ${filename}`);
-    } else {
-      // Just echo to stdout
-      const text = command.args.join(" ").replace(/^["']|["']$/g, "");
-      return successResult(text);
-    }
+    return successResult(command.args.join(" "));
   }
 
   private async handleWriteFile(
@@ -694,10 +653,9 @@ export class SystemCommandsModule implements CommandModule {
     }
 
     const filename = command.args[0]!;
-    const content = command.args
-      .slice(1)
-      .join(" ")
-      .replace(/^["']|["']$/g, "");
+    // Quotes are already gone (the lexer): no stripping here, which deleted
+    // a real leading or trailing quote character.
+    const content = command.args.slice(1).join(" ");
 
     const serverId = getServerId(context);
     if (!serverId) {

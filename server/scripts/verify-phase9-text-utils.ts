@@ -665,12 +665,18 @@ async function main() {
   const { TextCommandsModule } = await import("../src/services/commandModules/textCommands");
   const sys = new SystemCommandsModule();
   const text = new TextCommandsModule();
-  const exec = async (mod: any, command: string, args: string[]) =>
-    mod.execute({ id: "c", userId: "u7", command, args, timestamp: new Date(), rawInput: [command, ...args].join(" ") }, ctx);
+  // As the processor shows a command typed on its own: what a read earned
+  // (`notices`, kept apart since step 5 so a pipe never carries it) after
+  // the output — foldNotices is the processor's own call.
+  const { foldNotices } = await import("../src/services/commandModules/fileView");
+  const exec = async (mod: any, command: string, args: string[]): Promise<any> =>
+    foldNotices(await mod.execute({ id: "c", userId: "u7", command, args, timestamp: new Date(), rawInput: [command, ...args].join(" ") }, ctx));
 
-  // `cat` prints the text as stored, final newline included; the utilities
-  // print LINES. So a newline-terminated file differs by exactly that one
-  // trailing "\n" — the only difference allowed.
+  // `cat` returns the text as stored, final newline included (exactOutput);
+  // the utilities print LINES. On the screen (foldNotices, as `exec` folds)
+  // cat drops that one final "\n", so the two must then be identical.
+  const execRaw = async (mod: any, command: string, args: string[]): Promise<any> =>
+    mod.execute({ id: "c", userId: "u7", command, args, timestamp: new Date(), rawInput: [command, ...args].join(" ") }, ctx);
   const asLines = (catOutput: string) => catOutput.replace(/\n$/, "");
   const catRemote = await exec(sys, "cat", ["intel.txt"]);
   const headRemote = await exec(text, "head", ["-n", "100", "intel.txt"]);
@@ -686,7 +692,9 @@ async function main() {
   const catHome = await exec(sys, "cat", ["intel.txt"]);
   const headHome = await exec(text, "head", ["-n", "100", "intel.txt"]);
   const grepHome = await exec(text, "grep", ["-c", "AIDA", "intel.txt"]);
-  check("on the home server: no redaction, and still identical to cat (bar cat's final newline)", headHome.output === asLines(catHome.output) && catHome.output.endsWith("\n") && headHome.output.includes("AIDA") && grepHome.output === "1",
+  const rawCatHome = await execRaw(sys, "cat", ["intel.txt"]);
+  check("on the home server: no redaction, and identical to cat on the screen (cat's raw text keeps its final newline)",
+    headHome.output === catHome.output && rawCatHome.output.endsWith("\n") && rawCatHome.exactOutput === true && headHome.output.includes("AIDA") && grepHome.output === "1",
     `${grepHome.output} ${headHome.output.replace(/\n/g, "⏎")}`);
   session.currentServerId = "srv-remote";
   censorDown = true;

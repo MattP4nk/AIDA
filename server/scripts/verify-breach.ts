@@ -25,6 +25,10 @@
  *   BR-8  `protect` on a skeleton directory protects its contents (was: by
  *         a NAME rule, `protect /data` protected nothing inside), and on a
  *         provisioned node-only /etc it switches ON instead of off
+ *   BR-9  writes check the lock as reads do: touch / echo > / mkdir / rm /
+ *         mv / cp into a locked directory are refused as locked, for a real
+ *         path and a missing one alike (was: fileService's write methods
+ *         resolved first — an existence oracle, 2026-12-25)
  *
  * Fixtures: a fixture owner's home gets fixture directories (deleted by id in
  * `finally`, deepest first); the intruder's connection rows and a fixture
@@ -155,6 +159,35 @@ async function main() {
       locked(ghostCat) && ghostCat.message === realCat.message, ghostCat.message);
     const ghostLs = await fs.listDirectory(home, intruder, `${base}/box/vault/nodir/deeper`);
     check("and a missing directory two levels in", locked(ghostLs), ghostLs.message);
+
+    console.log("\nBR-9 — writes check the lock as reads do (was: only reads did)");
+    // touch/echo >/mkdir/rm/mv/cp resolved the path first, so an intruder
+    // read "Directory not found" against "Permission denied" — and a pipe
+    // redirect would have made that any command's (found 2026-12-25).
+    const writes: Record<string, any> = {
+      "touch a new file": await fs.createFile(home, intruder, `${base}/box/vault/new.txt`, "x"),
+      "touch in a missing directory": await fs.createFile(home, intruder, `${base}/box/vault/nodir/new.txt`, "x"),
+      "write a real file": await fs.updateFileContent(home, intruder, `${base}/box/vault/plan.txt`, "x", false),
+      "append to a missing file": await fs.updateFileContent(home, intruder, `${base}/box/vault/nope.txt`, "x", true),
+      "mkdir": await fs.createDirectory(home, intruder, `${base}/box/vault/newdir`),
+      "mkdir in a missing directory": await fs.createDirectory(home, intruder, `${base}/box/vault/nodir/newdir`),
+      "rm a real file": await fs.deleteNode(home, intruder, `${base}/box/vault/plan.txt`),
+      "rm a missing file": await fs.deleteNode(home, intruder, `${base}/box/vault/nope.txt`),
+      "mv out": await fs.moveNode(home, intruder, `${base}/box/vault/plan.txt`, `${base}/pub/plan.txt`),
+      "mv in": await fs.moveNode(home, intruder, `${base}/pub/loose.txt`, `${base}/box/vault/loose.txt`),
+      "cp in": await fs.copyNode(home, intruder, `${base}/pub/loose.txt`, `${base}/box/vault/copy.txt`),
+    };
+    const notLocked = Object.entries(writes).filter(([, r]) => !locked(r)).map(([k, r]) => `${k}: ${r.message}`);
+    check("every write into a locked directory is refused as locked — a real path and a missing one alike", notLocked.length === 0, notLocked.join(" | "));
+    check("…in the same words a read gets", Object.values(writes).every((r) => r.message === realCat.message), realCat.message);
+    const stray = await prisma.fileSystemNode.findMany({
+      where: { serverId: home, parentId: { in: [box.id, vault.id, pub.id] }, id: { notIn: nodeIds } },
+      select: { id: true, name: true },
+    });
+    nodeIds.push(...stray.map((n) => n.id)); // deleted first, if any
+    const planNow = await prisma.fileSystemNode.findUniqueOrThrow({ where: { id: plan.id } });
+    check("nothing was written: no new node, plan.txt unchanged and still in the vault",
+      stray.length === 0 && planNow.parentId === vault.id && planNow.content === plan.content, stray.map((n) => n.name).join(", "));
 
     console.log("\nBR-7 — the break tools need a breach first");
     const hc = await import("../src/services/commandModules/hackCommands");

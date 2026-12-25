@@ -2,8 +2,9 @@
  * AIDA Shell — public surface.
  *
  * See SHELL_DESIGN.md for the full architecture. Currently implemented:
- * lexer (quoting/escaping), parser (grammar → AST), and argv parsing.
- * Expansion and the pipeline executor are later rollout steps.
+ * lexer (quoting/escaping), parser (grammar → AST), argv parsing, cursor
+ * context and completion. The pipeline executor is server-only
+ * (server/src/services/shell/pipeline.ts); expansion is a later rollout step.
  */
 
 export {

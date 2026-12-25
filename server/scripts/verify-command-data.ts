@@ -216,9 +216,14 @@ async function main() {
     const bsInbox = await run(b, "inbox");
     const bsMail = bsInbox.data?.messages?.find((x) => x.subject === `bs-${tag}`);
     check("and arrives verbatim", bsMail?.content === slashBody, JSON.stringify(bsMail?.content ?? null));
-    const refused = await run(a, "ls;rm -rf");
+    // `;` is a shell operator since pipes (2026-12-25), not a name character:
+    // `ls;rm -rf` is refused as chaining, and the name check needs a name.
+    const refused = await run(a, "b@d -rf");
     check("CONTROL: a forbidden character in the command NAME is still refused",
       refused.success === false && /invalid characters/i.test(replyText(refused)), replyText(refused).slice(0, 60));
+    const chained = await run(a, "ls;rm -rf");
+    check("CONTROL: `ls;rm -rf` is refused too (chaining), and nothing runs",
+      chained.success === false && /Chaining commands/.test(replyText(chained)), replyText(chained).slice(0, 60));
 
     // The conversation as ChatDialog loads it: oldest first (it came newest
     // first, so every conversation rendered upside down — MD5, 2026-12-22).

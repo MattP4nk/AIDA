@@ -3,12 +3,13 @@
  * across SystemCommands, FileCommands, NetworkCommands, etc.
  */
 
-import type { CommandResult, PlayerSession } from "../../../../shared/types";
+import type { Command, CommandResult, PlayerSession } from "../../../../shared/types";
 import type { CommandContext } from "./interface";
 import type { GameProcessType } from "../memoryService";
 import { sanitizePath } from "../../utils/pathSanitizer";
 import { HARDWARE_SPECS } from "../../config/gameBalance";
 import { memory, shop } from "./deps";
+import { capturedRefusalMessage, refuseIfCaptured } from "../shell/captured";
 
 /** Catalog ids of every rig part, computed once — used to scope the inventory read. */
 const HARDWARE_ITEM_IDS = Object.keys(HARDWARE_SPECS);
@@ -145,6 +146,16 @@ export async function lockedPathRefusal(
 ): Promise<CommandResult | null> {
   const lock = await context.fileService.lockOnPath(context.userId, serverId, path);
   return lock ? errorResult(`${lock.path} is PROTECTED. Breach it first: 'breach ${lock.path}'`) : null;
+}
+
+/**
+ * What a minigame's start site returns inside a pipe or a redirect, before it
+ * creates any game state (shell/captured.ts): the panel could not be played
+ * from there. Null when the command runs on its own. Background commands need
+ * no call — canSpawnProcess refuses for them.
+ */
+export function minigameRefusal(command: Command): CommandResult | null {
+  return refuseIfCaptured("minigame") ? errorResult(capturedRefusalMessage(command.command, "minigame")) : null;
 }
 
 /**

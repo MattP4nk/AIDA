@@ -17,6 +17,14 @@
  * characters — as validateCommandArgs already does for the socket's args.
  */
 const COMMAND_NAME_REGEX = /^[a-zA-Z0-9_.:?!-]+$/;
+
+/**
+ * A command name's alphabet. validateCommandInput checks the line's first
+ * word; a pipeline checks every stage's name with this (Phase 9 step 5).
+ */
+export function isValidCommandName(name: string): boolean {
+  return COMMAND_NAME_REGEX.test(name);
+}
 /** Control characters other than tab, newline and carriage return. */
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
@@ -39,8 +47,10 @@ export function validateCommandInput(
     return { valid: false, reason: `Command exceeds maximum length of ${MAX_COMMAND_LENGTH}` };
   }
 
-  const name = trimmed.split(/\s+/, 1)[0]!;
-  if (!COMMAND_NAME_REGEX.test(name) || CONTROL_CHARS.test(trimmed)) {
+  // The name ends at a space or a shell operator: `ls|wc` and `pwd;` name
+  // `ls` and `pwd`, and the parser reports what follows (Phase 9 step 5).
+  const name = trimmed.split(/[\s|;&<>]/, 1)[0]!;
+  if (!isValidCommandName(name) || CONTROL_CHARS.test(trimmed)) {
     return { valid: false, reason: "Command contains invalid characters" };
   }
 

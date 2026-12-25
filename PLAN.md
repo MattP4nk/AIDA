@@ -5887,12 +5887,12 @@ a shell, because nothing is ever handed to a shell.
       `"…"`, `\` escapes, and `--` end-of-options. **This is a prerequisite for everything else in
       this phase**, and it also fixes G8 (flags consumed as paths) at the root instead of
       per-command.
-- [ ] **Pipes.** `cat passwd | grep root`, `ls | wc -l`, `scan | grep gateway`. The most thematic
-      missing feature in the game. Requires a pipeline executor and a convention for commands to
-      accept stdin. Pairs with the text utilities below — pipes are worthless without them.
-- [ ] **Redirection.** `scan > targets.txt`, `cat log >> notes.txt`, writing into the virtual FS
-      you already have. Combined with pipes this produces genuinely emergent play: harvest →
-      filter → save → upload → exfiltrate.
+- [x] **Pipes — DONE 2026-12-25** (SHELL_DESIGN §11 step 5; entry "Phase 9 step 5" below).
+      `cat passwd | grep root`, `ls | wc -l`. `scan | grep gateway` is refused until streaming
+      (step 8): scan answers later, outside any pipe (maintainer's decision).
+- [x] **Redirection — DONE 2026-12-25** (same entry). `cat log >> notes.txt`, `grep -r key / >
+      loot.txt`, `wc -l < f`, writing into the virtual FS through fileService. `scan > targets.txt`
+      waits for streaming, like `scan |`.
 - [ ] **Streaming output.** Commands currently return one atomic blob when finished. Real consoles
       emit lines as they happen. A `hack` that prints each layer as it breaks, or a `scan` that
       lists hosts as it finds them, *feels* alive in a way a delayed dump never does. You already
@@ -5986,7 +5986,8 @@ readline/keys → man/paging → env/rc/scripting. The tokenizer genuinely gates
 everything else composes once it exists.
 
 Done so far: tokenizer (2026-08-30), completion (2026-12-24), text utilities (2026-12-24, all
-but `diff`/`stat`). **Next: pipes + redirection** (SHELL_DESIGN §11 step 5).
+but `diff`/`stat`), pipes + redirection (2026-12-25). **Next: exit codes, `$?`, `&&` / `||`**
+(SHELL_DESIGN §11 step 6).
 
 ### Phase 9 step 3 — argument tab completion (2026-12-24)
 
@@ -6366,6 +6367,76 @@ controlled).
 mission "read" hook and faction discovery before `cat` reaches the censorship check, so with the
 filter down a "read this file" objective still completes on a file the player never saw. Does a
 withheld read count as a read?
+
+### Phase 9 step 5 — pipes and redirection (2026-12-25)
+
+`cat passwd | grep root`, `ls | wc -l`, `grep -r key / > loot.txt`, `wc -l < notes.txt`,
+`echo note >> notes.txt`. SHELL_DESIGN §6.3–6.5 carry the as-built notes.
+
+**Decisions (maintainer, 2026-12-25):**
+- **Raw-text commands keep their text.** A line that starts with `msg dm message mail forum chat
+  contact calc expr math set` — plus `key.contact`, `admin` (kick/ban reasons, broadcast) and
+  `decode`, which take prose the same way — gets exactly the argv it got before pipes: `msg alice
+  use ls | grep` sends the sentence, `calc 5 > 3` compares. Everywhere else shell rules apply, and an
+  unclosed quote is a syntax error ("write it\'s or wrap the words in double quotes") instead of
+  the old silent whitespace split.
+- **Background and minigame commands refuse inside a pipe or a redirect** ("run it on its own").
+  Background: at `memoryService.canSpawnProcess`, which every background command calls first.
+  Minigames: `minigameRefusal` at each start site (crack, crack.storm, breach, whois.crack,
+  connect's handshake); `verify-phase9-pipes` P4 finds every method handing the client a new
+  challenge and fails if neither it nor all its callers guard. Streaming (step 8) lets the
+  background ones in.
+- **`;` `&&` `||` `&` are refused** until step 6 (chaining) and step 9 (jobs). They used to reach
+  the command as stray arguments.
+
+**Built:**
+- `server/src/services/shell/lineSyntax.ts` — `planLine`: command, pipeline (`PipelinePlan` on
+  `ParsedCommand.pipeline`), or error. `<` first stage only, `>`/`>>` last only, one each.
+- `server/src/services/shell/pipeline.ts` — `runPipeline`, pure. Stages run in turn (no streaming
+  yet; `LineSink.write` is synchronous), each pipe capped (10 000 lines / 2 000 000 chars, loud).
+  A failed legacy stage's text is stderr. `CommandResult.notices` (cat, text utils) stays out of
+  pipes and files. `exactOutput` (cat) + `Stdin.exact` keep a file's last newline exact, so
+  `cat f | wc -c`, `wc -c < f` and `wc -c f` agree. Stage `data` is merged into the reply.
+- `server/src/services/shell/captured.ts` — AsyncLocalStorage: refusals, and `outputCaptured()`,
+  which makes `ls` print one plain name per line into a pipe or a file (GNU ls off a terminal).
+- `commandProcessor.executePipeline` — `<` through `playerShellFs.readText` (cat's read; naming
+  the file earns). The `>` target is opened before any stage runs (existing file: checked
+  writable, unchanged; missing: created empty), written after. Two deliberate differences from
+  bash: a refused line writes nothing and removes the file it created; `cat f > f` keeps f. One
+  rate-limit slot per line; skill gate, history, audit row and `commandsExecuted` per stage.
+
+**Found and fixed on the way:**
+1. **fileService enforced no file size.** `MAX_FILE_SIZE_MB` was only the HTTP body limit; with
+   redirection `cat f f > g` doubles a file per command. createFile/updateFileContent now refuse
+   with `FILE_TOO_LARGE`.
+2. **fileService's write methods skipped the breach lock** (pre-existing): touch/echo>/mkdir/rm/mv/cp
+   inside a locked directory answered "Directory not found" or "Permission denied" — the existence
+   oracle reads were fixed against on 2026-10-09. All six now call `lockOnPath` first (mv: both
+   ends; cp: the destination too). verify-breach BR-9.
+3. **hack told the crew "X is cracking" before its tool and resource checks** (pre-existing): a hack
+   refused for an unowned tool still told the partner to hold. The notice now goes out once the
+   prep process runs. verify-seed3-coop.
+4. **Append always added a newline**, so `>>` after `>` left a blank line. Now only when the text
+   does not end in one (seeded files don't). Appending nothing is a pure writability check.
+5. **`echo` parsed `>` itself with a regex** and stripped a real leading/trailing quote; `write`
+   stripped one too. Redirection is the shell's; neither strips quotes the lexer already removed.
+6. **The first-word check stopped only at spaces**, so `ls|wc` and `pwd;` were "invalid characters".
+7. **`cat` of a file ending in a newline showed a blank last row** — every file `>` writes ends in
+   one. `foldNotices` drops it on the screen; the pipe keeps it.
+8. **A refused stage did not end the line** (found writing the harness): `scan | wc -l` printed the
+   refusal, then wc's "0", and exited 0 — it looked like it had worked. `runPipeline` takes
+   `stopAfter`; the processor stops at the first refused stage, whose exit code (1) is the line's.
+
+**Known gap:** `cat` with no file does not read stdin (it is a legacy command; legacy commands
+ignore stdin), so `x | cat` says "missing file argument".
+
+Harnesses: `verify-phase9-pipes` (new, 68: planner, executor over fakes, captured mode, the P4
+start-site scan, end to end, fileService), `verify-breach` BR-9 (45), `verify-seed3-coop` (28),
+`verify-phase9-text-utils` (165; its in-process runs fold notices as the processor does, so cat
+and head now match exactly on the screen). `verify-command-data` (40) and `verify-socket-commands`
+(22) used `ls;rm -rf` as their "forbidden character in a name" — `;` is an operator now, so the
+name check uses `b@d`, and a new check each asserts `ls;rm -rf` is refused as chaining.
+**37 controls RED** (one per fix and per decision rule above, each lock site separately, plus the two re-pointed checks). Suite 122 ok / 0 fail (2674 checks, check-fixture-leaks clean); golden 23/0.
 
 ---
 

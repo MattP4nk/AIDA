@@ -34,6 +34,21 @@ export interface ParsedCommand {
   rawInput: string;
   isValid: boolean;
   error?: string;
+  /**
+   * Present when the line is a pipeline or carries a redirection (Phase 9
+   * step 5). `command`/`args` then repeat the first stage. Absent: one plain
+   * command, run exactly as before pipes existed.
+   */
+  pipeline?: PipelinePlan;
+}
+
+/** One line's pipeline: its stages in order, and where its input and output go. */
+export interface PipelinePlan {
+  stages: { command: string; args: string[] }[];
+  /** `< path`, as typed — the first stage's stdin. */
+  stdinPath?: string;
+  /** `> path` (append false) or `>> path` (append true), as typed — the last stage's stdout. */
+  stdout?: { path: string; append: boolean };
 }
 
 export interface CommandResult {
@@ -61,6 +76,19 @@ export interface CommandResult {
   // just printed. Dialogs are the CLIENT's call: a bare dialog command, a
   // click, a shortcut, or an incoming chat (Terminal.maybeOpenChatFor).
   terminalId?: string;
+  /**
+   * SERVER-INTERNAL, folded into `output` before the reply: what a read
+   * earned (vault, fragment, credentials), already censored. Kept apart so a
+   * pipe or a redirect never carries it — it is for the player's screen
+   * (Phase 9 step 5). Set by `cat` and the text utilities.
+   */
+  notices?: string;
+  /**
+   * SERVER-INTERNAL: `output` is a file's exact text (`cat`), so a missing
+   * final newline is real, not a display convention. A pipe passes it on
+   * as is, so `cat f | wc -c` counts what `wc -c f` counts.
+   */
+  exactOutput?: boolean;
   suggestedCommand?: string;
   soundEvent?: "submit" | "success" | "error" | "connected" | "hackSuccess" | "processComplete" | "levelUp" | "alert" | "notification";
   renderMode?: "instant" | "typewriter" | "cinematic";

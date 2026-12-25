@@ -33,6 +33,7 @@ import type MissionIntegrationService from "./missionIntegration";
 import type { FactionKnowledgeService } from "./factionKnowledgeService";
 import type { NetworkTopologyService } from "./networkTopologyService";
 import { isPathSafe, isValidFilename } from "../utils/pathSanitizer";
+import { config } from "../config/environment";
 import { FilePermissions, PermissionLevel } from "../../../shared/types";
 
 import {
@@ -98,6 +99,22 @@ export interface PathResolution {
 
 /** Which hidden entries a listing includes — see FileService.listDirectory. */
 export type HiddenEntries = "none" | "revealed" | "all";
+
+/**
+ * The largest file a player's write may leave behind: MAX_FILE_SIZE_MB, in
+ * characters (what `size` counts). It was the HTTP body limit only, so no
+ * write checked it; with redirection `cat f f > g` doubles a file per
+ * command (Phase 9 step 5).
+ */
+function fileTooLarge(chars: number): FileOperationResult | null {
+  const limit = config.MAX_FILE_SIZE_MB * 1024 * 1024;
+  if (chars <= limit) return null;
+  return {
+    success: false,
+    message: `File too large: ${chars} characters, the limit is ${config.MAX_FILE_SIZE_MB} MB`,
+    error: "FILE_TOO_LARGE",
+  };
+}
 
 @injectable()
 export class FileService {
@@ -672,6 +689,15 @@ export class FileService {
           error: "INVALID_FILENAME",
         };
       }
+      const tooLarge = fileTooLarge(content.length);
+      if (tooLarge) return tooLarge;
+      // Before resolving anything: inside an unbreached locked directory the
+      // answer must not depend on what exists there (lockOnPath). Writes
+      // skipped this, so `touch`/`echo >` told "Directory not found" from
+      // "Permission denied" — and redirection made it any command's
+      // (found 2026-12-25).
+      const lock = await this.lockOnPath(userId, serverId, path);
+      if (lock) return this.lockedResult(lock);
       const dirResolution = await this.resolvePath(serverId, directory);
 
       if (!dirResolution.exists) {
@@ -809,6 +835,8 @@ export class FileService {
           error: "INVALID_PATH",
         };
       }
+      const lock = await this.lockOnPath(userId, serverId, path);
+      if (lock) return this.lockedResult(lock);
       const resolution = await this.resolvePath(serverId, path);
 
       if (!resolution.exists || !resolution.node) {
@@ -841,6 +869,12 @@ export class FileService {
         };
       }
 
+      // Appending nothing changes nothing: `>> f` with no output only had to
+      // prove the file writable, which the checks above did.
+      if (append && content === "") {
+        return { success: true, message: `Updated file: ${path}`, data: { path, size: file.size } };
+      }
+
       let newContent = content;
       if (append && file.content) {
         // If encrypted, we'd need to decrypt first, append, then re-encrypt
@@ -852,7 +886,10 @@ export class FileService {
             error: "ENCRYPTED_APPEND_NOT_SUPPORTED",
           };
         }
-        newContent = file.content + "\n" + content;
+        // A file whose text ends without a newline gets one first, so the
+        // appended text starts on its own line. Seeded files end without one;
+        // what `>` writes ends with one, and doubling it left a blank line.
+        newContent = file.content.endsWith("\n") ? file.content + content : file.content + "\n" + content;
       } else if (file.isEncrypted) {
         // Overwriting encrypted file - re-encrypt if needed or keep as is?
         // For simplicity, let's say we just update the content and keep encryption status if we had the key,
@@ -861,6 +898,9 @@ export class FileService {
         // Let's just update content and set isEncrypted to false for now as we are writing plain text.
         // Realistically we should ask for encryption key or flag.
       }
+
+      const tooLarge = fileTooLarge(newContent.length);
+      if (tooLarge) return tooLarge;
 
       await prisma.fileSystemNode.update({
         where: { id: file.id },
@@ -921,6 +961,9 @@ export class FileService {
           error: "INVALID_DIRNAME",
         };
       }
+      // Writes check breach locks as reads do (see createFile).
+      const lock = await this.lockOnPath(userId, serverId, path);
+      if (lock) return this.lockedResult(lock);
       const parentResolution = await this.resolvePath(serverId, directory);
 
       if (!parentResolution.exists) {
@@ -1030,6 +1073,9 @@ export class FileService {
           error: "INVALID_PATH",
         };
       }
+      // Writes check breach locks as reads do (see createFile).
+      const lock = await this.lockOnPath(userId, serverId, path);
+      if (lock) return this.lockedResult(lock);
       const resolution = await this.resolvePath(serverId, path);
 
       if (!resolution.exists || !resolution.node) {
@@ -1183,7 +1229,10 @@ export class FileService {
           error: "INVALID_PATH",
         };
       }
-      const lock = await this.lockOnPath(userId, serverId, sourcePath);
+      const lock =
+        (await this.lockOnPath(userId, serverId, sourcePath)) ??
+        // The destination too: writes check breach locks as reads do (see createFile).
+        (await this.lockOnPath(userId, serverId, destPath));
       if (lock) return this.lockedResult(lock);
 
       const sourceResolution = await this.resolvePath(serverId, sourcePath);
@@ -1331,6 +1380,11 @@ export class FileService {
           error: "INVALID_PATH",
         };
       }
+      // Both ends: writes check breach locks as reads do (see createFile).
+      const lock =
+        (await this.lockOnPath(userId, serverId, sourcePath)) ??
+        (await this.lockOnPath(userId, serverId, destPath));
+      if (lock) return this.lockedResult(lock);
       const sourceResolution = await this.resolvePath(serverId, sourcePath);
 
       if (!sourceResolution.exists || !sourceResolution.node) {

@@ -1,0 +1,322 @@
+/**
+ * Phase 9 step 5 — pipes and redirection (SHELL_DESIGN.md §6.3–6.5, §11;
+ * PLAN "Phase 9 step 5").
+ *
+ *   P1  the line planner (services/shell/lineSyntax.ts): plain command,
+ *       pipeline, redirects; raw-text commands keep their text (`msg a | b`,
+ *       `calc 5 > 3`); an unclosed quote elsewhere is a syntax error; `;`
+ *       `&&` `||` `&` are refused; `<` first stage only, `>` last only, one each
+ *   P2  the executor (services/shell/pipeline.ts) over fakes: what goes where
+ *       (stdout to the next stage, stderr and notices to the screen, a failed
+ *       legacy command's text is stderr), exit code = last stage, a file's
+ *       exact text survives a pipe (`cat f | wc -c` = `wc -c f`), the pipe cap
+ *       is loud, the time limit stops it
+ *   P3  captured mode (services/shell/captured.ts): refusals inside a stage
+ *       only, recorded; canSpawnProcess refuses there; `ls` is plain only
+ *       when its stdout is captured
+ *   P4  every minigame start site refuses inside a pipe: each method that
+ *       hands the client a NEW challenge guards itself, or every caller does
+ *   P5  end to end on the dev server: a registered player's home
+ *   P6  fileService: the size cap on writes, the append join
+ *
+ * P5/P6 need the dev server. The registered player (and its home, with every
+ * file written here) is deleted by deleteRegisteredUsers.
+ */
+import "reflect-metadata";
+import { readdirSync, readFileSync } from "node:fs";
+import ts from "typescript";
+import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
+import { PrismaClient } from "@prisma/client";
+import { deleteRegisteredUsers } from "./lib/fixture-users";
+import { stripComments } from "./lib/strip-comments";
+import type { CommandResult } from "../../shared/types";
+import type { ShellFs, StreamCommand } from "../src/services/shell/stream";
+
+const BASE = "http://localhost:3001";
+const prisma = new PrismaClient();
+let pass = 0, fail = 0;
+function check(n: string, ok: boolean, d = "") {
+  if (ok) { pass++; console.log(`  [PASS] ${n}${d ? ` — ${d}` : ""}`); }
+  else { fail++; console.log(`  [FAIL] ${n}${d ? ` — ${d}` : ""}`); }
+}
+const eq = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const show = (x: unknown) => JSON.stringify(x);
+
+async function main() {
+  const L = await import("../src/services/shell/lineSyntax");
+  const L_REFUSED = (c: string) => `${c}: runs in the background, so its output can't go into a pipe or a file yet. Run it on its own.`;
+  const P = await import("../src/services/shell/pipeline");
+  const T = await import("../src/services/shell/textUtils");
+  const C = await import("../src/services/shell/captured");
+
+  // ── P1 ──
+  console.log("\nP1 — the line planner");
+  const plan = L.planLine;
+  check("a plain command stays a plain command", eq(plan("ls -l /etc"), { kind: "command", command: "ls", args: ["-l", "/etc"] }));
+  check("a pipeline: stages in order, quotes removed, names lowercased",
+    eq(plan(`CAT "a b.txt" | grep -i 'x y' | wc -l`), { kind: "pipeline", plan: { stages: [
+      { command: "cat", args: ["a b.txt"] }, { command: "grep", args: ["-i", "x y"] }, { command: "wc", args: ["-l"] }] } }),
+    show(plan(`CAT "a b.txt" | grep -i 'x y' | wc -l`)));
+  check("> and >> are the last stage's stdout; < the first stage's stdin",
+    eq(plan("echo hi > notes.txt"), { kind: "pipeline", plan: { stages: [{ command: "echo", args: ["hi"] }], stdout: { path: "notes.txt", append: false } } })
+      && eq(plan("sort < in.txt | uniq >> out.txt"), { kind: "pipeline", plan: { stages: [{ command: "sort", args: [] }, { command: "uniq", args: [] }], stdinPath: "in.txt", stdout: { path: "out.txt", append: true } } }),
+    show(plan("sort < in.txt | uniq >> out.txt")));
+  check("raw text: `msg` keeps | as words of the message",
+    eq(plan("msg alice use ls | grep x"), { kind: "command", command: "msg", args: ["alice", "use", "ls", "|", "grep", "x"] }));
+  check("raw text: `calc 5 > 3` compares — no redirect", eq(plan("calc 5 > 3"), { kind: "command", command: "calc", args: ["5", ">", "3"] }));
+  check("raw text: an apostrophe in a message still splits on spaces, as before pipes",
+    eq(plan("MSG bob it's fine; really"), { kind: "command", command: "msg", args: ["bob", "it's", "fine;", "really"] }));
+  check("raw text: a quoted message is one argument, as before", eq(plan(`mail bob "hi there" body`), { kind: "command", command: "mail", args: ["bob", "hi there", "body"] }));
+  check("every raw-text command named in the decision is raw",
+    ["msg", "dm", "message", "mail", "forum", "chat", "contact", "calc", "expr", "math", "set"].every((c) => L.RAW_TEXT_COMMANDS.has(c)));
+  const syn = plan("grep it's notes.txt");
+  check("elsewhere an unclosed quote is a syntax error that says how to type an apostrophe",
+    syn.kind === "error" && /unterminated single quote/.test(syn.message) && /it\\'s/.test(syn.message), syn.kind === "error" ? syn.message : show(syn));
+  check("`;` `&&` `||` `&` are refused until chaining exists",
+    ["ls; pwd", "ls && pwd", "ls || pwd", "scan &"].every((l) => eq(plan(l), { kind: "error", message: L.CHAINING_NOT_YET })));
+  check("POSITIVE: a trailing `;` alone is one command (the parser drops it)", eq(plan("ls;"), { kind: "command", command: "ls", args: [] }));
+  const err = (l: string) => { const p = plan(l); return p.kind === "error" ? p.message : `<${p.kind}>`; };
+  check("< only on the first stage", /first command/.test(err("cat a | grep x < f")), err("cat a | grep x < f"));
+  check("> only on the last stage", /last command/.test(err("ls > a | wc")), err("ls > a | wc"));
+  check("one > and one < per line", /Only one >/.test(err("ls > a >> b")) && /Only one </.test(err("wc < a < b")));
+  check("an empty command name or file name is an error", /empty command/.test(err(`"" | wc`)) && /empty file name/.test(err(`ls > ""`)));
+  check("a redirect with no command is a syntax error", /^syntax error/.test(err("> f")), err("> f"));
+
+  // ── P2 ──
+  console.log("\nP2 — the executor, over fakes");
+  const noFs: ShellFs = {
+    resolve: (w) => w,
+    readText: async () => ({ ok: false, message: "no fs" }),
+    list: async () => ({ ok: false, message: "no fs" }),
+    stat: async () => ({ ok: false, message: "no fs" }),
+  };
+  const legacy = (name: string, r: Partial<CommandResult>) =>
+    ({ kind: "legacy" as const, name, run: async () => ({ success: true, output: "", timestamp: new Date(), ...r }) });
+  const stream = (name: string, argv: string[] = []) => ({ kind: "stream" as const, name, cmd: T.TEXT_COMMANDS[name]!, argv });
+  const screenOf = (o: { screen: { line: string; err: boolean }[] }) => o.screen.map((s) => (s.err ? `!${s.line}` : s.line));
+
+  const o1 = await P.runPipeline([legacy("ls", { output: "alpha\nbeta\ngamma" }), stream("grep", ["et"])], { stdin: null, fs: noFs });
+  check("legacy → stream: grep sees ls's lines; only the last stage's stdout reaches the screen",
+    eq(screenOf(o1), ["beta"]) && o1.exitCode === 0 && eq(o1.stdout.lines, ["beta"]), show(screenOf(o1)));
+  const o2 = await P.runPipeline([legacy("ls", { output: "alpha" }), stream("grep", ["zzz"])], { stdin: null, fs: noFs });
+  check("exit code is the last stage's (grep: 1, no match)", o2.exitCode === 1 && eq(screenOf(o2), []));
+  const o3 = await P.runPipeline([legacy("cat", { success: false, output: "cat: x: File not found" }), stream("wc", ["-l"])], { stdin: null, fs: noFs });
+  check("a failed legacy stage: its text is stderr on the screen, the pipe gets nothing",
+    eq(screenOf(o3), ["!cat: x: File not found", "0"]) && o3.exitCode === 0, show(screenOf(o3)));
+  const exactCat = legacy("cat", { output: "one\ntwo", exactOutput: true });
+  const wc = async (stages: any[], stdin: any = null) => screenOf(await P.runPipeline(stages, { stdin, fs: noFs }))[0];
+  // wc -l counts a last line without a newline (step 4's rule, as the player
+  // sees lines); -c is where the exact text shows.
+  check("a file's exact text survives the pipe: `cat f | wc -c` of \"one\\ntwo\" is 7 (as wc on the file), `wc -l` 2",
+    (await wc([exactCat, stream("wc", ["-c"])])) === "7" && (await wc([exactCat, stream("wc", ["-l"])])) === "2");
+  check("…and so does `< f`: fileToPipe keeps the text exact, CRLF included",
+    (await wc([stream("wc", ["-c"])], P.fileToPipe("a\r\nb\r\n"))) === "6" && (await wc([stream("wc", ["-c"])], P.fileToPipe("one\ntwo"))) === "7");
+  check("POSITIVE: command output is whole lines — `ls | wc -c` counts a newline after its last line too",
+    (await wc([legacy("ls", { output: "one\ntwo" }), stream("wc", ["-c"])])) === "8");
+  check("a stream stage writes whole lines, so the exact text stops there (`cat f | grep x | wc -c` counts newlines)",
+    (await wc([exactCat, stream("grep", ["o"]), stream("wc", ["-c"])])) === "8");
+  const o4 = await P.runPipeline([legacy("cat", { output: "payload", exactOutput: true, notices: "\n[+] VAULT CONQUERED", data: { hackResolved: true } as any }), stream("wc", ["-l"])], { stdin: null, fs: noFs });
+  check("notices are returned apart, never piped: wc counts the file only", eq(screenOf(o4), ["1"]) && eq(o4.notices, ["\n[+] VAULT CONQUERED"]), show(screenOf(o4)));
+  check("a stage's data still reaches the client (a panel's state)", (o4.data as any)?.hackResolved === true);
+  const big = Array.from({ length: P.MAX_PIPE_LINES + 50 }, (_, i) => `l${i}`).join("\n");
+  const o5 = await P.runPipeline([legacy("ls", { output: big }), stream("wc", ["-l"])], { stdin: null, fs: noFs });
+  check("the pipe cap is loud: wc gets MAX_PIPE_LINES lines, and the screen says the output was cut",
+    screenOf(o5).includes(String(P.MAX_PIPE_LINES)) && screenOf(o5).some((l) => l.startsWith("!ls: output cut at")), show(screenOf(o5).slice(0, 3)));
+  const o6 = await P.runPipeline([legacy("ls", { output: big })], { stdin: null, fs: noFs });
+  check("a cut LAST stage says nothing on the screen (it has its own cap) but tells the caller", o6.stdoutCut === true && !screenOf(o6).some((l) => l.includes("output cut")));
+  const forever: StreamCommand = {
+    streaming: true, name: "forever",
+    run: (_argv, io) => new Promise((ok) => { io.signal.addEventListener("abort", () => ok(130)); }),
+  };
+  let ranAfter = false;
+  const o7 = await P.runPipeline([{ kind: "stream", name: "forever", cmd: forever, argv: [] }, { kind: "legacy", name: "after", run: async () => { ranAfter = true; return { success: true, output: "", timestamp: new Date() }; } }],
+    { stdin: null, fs: noFs, timeLimitMs: 50 });
+  check("the time limit stops it: exit 124, a notice, later stages not run", o7.exitCode === 124 && /time limit/.test(o7.timeoutNotice ?? "") && !ranAfter, o7.timeoutNotice ?? "");
+  let ranThird = false;
+  let asked = 0;
+  const o8 = await P.runPipeline([legacy("a", { output: "x" }), legacy("b", { success: false, output: "b: refused" }), { kind: "legacy", name: "c", run: async () => { ranThird = true; return { success: true, output: "0", timestamp: new Date() }; } }],
+    { stdin: null, fs: noFs, stopAfter: () => ++asked === 2 });
+  check("stopAfter ends the line after the stage it answers true for: that stage's exit code, nothing after it runs",
+    !ranThird && o8.exitCode === 1 && eq(screenOf(o8), ["!b: refused"]) && eq(o8.stdout.lines, []), show({ ranThird, code: o8.exitCode, s: screenOf(o8) }));
+  check("pipeToFile: exact text as is; lines end in \\n; nothing is empty",
+    P.pipeToFile({ lines: ["one", "two"], exact: "one\ntwo" }) === "one\ntwo" && P.pipeToFile({ lines: ["a", "b"] }) === "a\nb\n" && P.pipeToFile({ lines: [] }) === "");
+
+  // ── P3 ──
+  console.log("\nP3 — captured mode");
+  check("outside a pipeline nothing refuses", C.refuseIfCaptured("background") === false && C.outputCaptured() === false);
+  let late: boolean | null = null;
+  const r1 = await C.runCaptured(async () => {
+    setTimeout(() => { late = C.refuseIfCaptured("minigame"); }, 20);
+    return C.refuseIfCaptured("minigame");
+  }, { stdoutCaptured: false });
+  await new Promise((ok) => setTimeout(ok, 60));
+  check("inside a stage a refusal is recorded; a timer the stage left behind is not captured after it returns",
+    r1.value === true && r1.refused === "minigame" && late === false, show({ r1, late }));
+  const r2 = await C.runCaptured(async () => C.outputCaptured(), { stdoutCaptured: false });
+  const r3 = await C.runCaptured(async () => C.outputCaptured(), { stdoutCaptured: true });
+  check("outputCaptured: only when the stage's stdout feeds a pipe or a file", r2.value === false && r3.value === true);
+
+  const { setupContainer, getService } = await import("../src/di/container");
+  const TOKENS = await import("../src/di/tokens");
+  const { Server: SocketIOServer } = await import("socket.io");
+  const loggerMod: any = await import("../src/logger");
+  setupContainer(new SocketIOServer() as any, prisma as any, (loggerMod.default ?? loggerMod) as any);
+  const memory = getService<any>(TOKENS.MEMORY_SERVICE);
+  const r4 = await C.runCaptured(async () => memory.canSpawnProcess("p9-nobody", "scan"), { stdoutCaptured: false });
+  check("canSpawnProcess refuses inside a stage, and the refusal is recorded as background",
+    r4.value.allowed === false && r4.refused === "background", show(r4));
+  check("POSITIVE: outside a stage it answers on resources, never with the pipe refusal",
+    !/pipe/.test(memory.canSpawnProcess("p9-nobody", "scan").reason ?? ""));
+
+  // ── P4 ──
+  console.log("\nP4 — every minigame start site refuses inside a pipe");
+  const dir = "src/services/commandModules";
+  const sites: string[] = [];
+  const unguarded: string[] = [];
+  const GUARD = /\bminigameRefusal\(|\bcanSpawnProcess\(|\bspawnBackgroundProcess\(/;
+  for (const f of readdirSync(dir).filter((n) => n.endsWith(".ts"))) {
+    const src = readFileSync(`${dir}/${f}`, "utf8");
+    const sf = ts.createSourceFile(f, src, ts.ScriptTarget.Latest, true);
+    const methods = new Map<string, string>();
+    sf.forEachChild(function visit(node) {
+      if (ts.isMethodDeclaration(node) && node.name && ts.isIdentifier(node.name)) {
+        methods.set(node.name.text, stripComments(node.getText(sf)));
+      }
+      node.forEachChild(visit);
+    });
+    for (const [name, body] of methods) {
+      // A NEW challenge for the client: `challenge:` or `connectionChallenge:`
+      // (an answer's `nextChallenge` continues a panel already open).
+      if (!/\b(challenge|connectionChallenge):\s*publicChallenge\(/.test(body)) continue;
+      sites.push(`${f}:${name}`);
+      if (GUARD.test(body)) continue;
+      const callers = [...methods].filter(([, b]) => b.includes(`this.${name}(`));
+      if (callers.length === 0 || !callers.every(([, b]) => GUARD.test(b))) unguarded.push(`${f}:${name} (callers: ${callers.map(([n]) => n).join(", ") || "none"})`);
+    }
+  }
+  check("PRECONDITION: the scan finds the start sites (hack, crack, crack.storm, sweep, breach, whois.crack, connect)", sites.length >= 7, sites.join(", "));
+  check("each guards itself or is reached only through guarded callers", unguarded.length === 0, unguarded.join("; "));
+
+  // ── P5 / P6 ──
+  console.log("\nP5 — end to end, on the dev server");
+  let socket: any = null;
+  try {
+    const name = `p9p${Date.now().toString(36)}`;
+    const res = await fetch(`${BASE}/api/auth/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: name, email: `${name}@example.test`, password: "Passw0rd!p9p" }) });
+    const body: any = await res.json();
+    if (!res.ok) throw new Error(`register failed ${res.status}: ${JSON.stringify(body)}`);
+    socket = ioClient(BASE, { auth: { token: body.token }, transports: ["websocket"] });
+    await new Promise<void>((ok, bad) => { socket.on("connect", () => ok()); socket.on("connect_error", (e: Error) => bad(e)); setTimeout(() => bad(new Error("connect timeout")), 15000); });
+    await new Promise((ok) => socket.emit("authenticated", (x: any) => ok(x)));
+    // Paced: the socket allows 20 commands per 10 s per player (and the
+    // processor 10 per second).
+    const run = async (command: string) => { await new Promise((r) => setTimeout(r, 520)); return new Promise<any>((ok) => {
+      const t = setTimeout(() => ok({ output: ["<timeout>"], exitCode: -1 }), 20000);
+      socket.emit("command:execute", { command, terminalCols: 200 }, (r: any) => { clearTimeout(t); ok(r); });
+    }); };
+    const textOf = (r: any) => (Array.isArray(r?.output) ? r.output.join("\n") : String(r?.output ?? ""));
+    await run("cd /");
+    const me = await prisma.user.findUniqueOrThrow({ where: { username: name }, select: { id: true, homeServerId: true } });
+    const home = me.homeServerId!;
+    const fileFs = getService<any>(TOKENS.FILE_SERVICE);
+    const nodeAt = async (n: string) => prisma.fileSystemNode.findFirst({ where: { serverId: home, name: n, parent: { parentId: null } } });
+
+    const w1 = await run("echo hi there > notes.txt");
+    check("`echo hi there > notes.txt`: silent, exit 0, the file holds the line and its newline",
+      w1.exitCode === 0 && textOf(w1) === "" && (await nodeAt("notes.txt"))?.content === "hi there\n", show((await nodeAt("notes.txt"))?.content));
+    const w2 = await run("echo second >> notes.txt");
+    check("`>>` appends on its own line", w2.exitCode === 0 && (await nodeAt("notes.txt"))?.content === "hi there\nsecond\n", show((await nodeAt("notes.txt"))?.content));
+    check("cat shows it without a blank last row", textOf(await run("cat notes.txt")) === "hi there\nsecond");
+    const c1 = textOf(await run("cat notes.txt | wc -l")), c2 = textOf(await run("wc -l < notes.txt")), c3 = textOf(await run("wc -l notes.txt"));
+    check("`cat f | wc -l`, `wc -l < f` and `wc -l f` agree", c1 === "2" && c2 === "2" && c3 === "2 notes.txt", show([c1, c2, c3]));
+    await fileFs.createFile(home, me.id, "/exact.txt", "one\ntwo");
+    await fileFs.createFile(home, me.id, "/crlf.txt", "a\r\nb\r\n");
+    const e = [textOf(await run("wc -c exact.txt")), textOf(await run("cat exact.txt | wc -c")), textOf(await run("wc -c < exact.txt")),
+      textOf(await run("wc -c crlf.txt")), textOf(await run("cat crlf.txt | wc -c")), textOf(await run("wc -c < crlf.txt"))];
+    check("…and with no final newline, or CRLF lines, `wc -c` counts the same three ways", eq(e, ["7 exact.txt", "7", "7", "6 crlf.txt", "6", "6"]), show(e));
+    const g1 = await run("cat notes.txt | grep sec"), g2 = await run("cat notes.txt | grep zzz");
+    check("`cat f | grep x` filters; exit code is grep's", textOf(g1) === "second" && g1.exitCode === 0 && g2.exitCode === 1 && textOf(g2) === "");
+    const listed = await fileFs.listDirectory(home, me.id, "/", "none");
+    const names = (listed.data?.entries ?? []).map((x: any) => x.name);
+    const lw = textOf(await run("ls | wc -l")), lg = textOf(await run("ls | grep notes"));
+    check("`ls |` prints one plain name per line: `ls | wc -l` counts entries, `ls | grep` matches a name",
+      lw === String(names.length) && lg === "notes.txt", show({ lw, lg, n: names.length }));
+    const cm = await run("cat missing | wc -l");
+    check("a failing first stage: its error is stderr (row 0), wc still prints 0", eq(cm.output, ["cat: missing: File not found: /missing", "0"]) && eq(cm.stderrLines, [0]), show(cm.output));
+    const cp1 = await run("cat notes.txt > copy.txt");
+    check("`cat f > g` copies the exact text", cp1.exitCode === 0 && (await nodeAt("copy.txt"))?.content === "hi there\nsecond\n");
+    await run("cat notes.txt > notes.txt");
+    check("`cat f > f` leaves f as it was (truncation comes after the run)", (await nodeAt("notes.txt"))?.content === "hi there\nsecond\n");
+    const sc = await run("scan | grep x");
+    check("`scan | grep x` is refused: background, run it on its own", sc.exitCode === 1 && /scan: runs in the background/.test(textOf(sc)), textOf(sc));
+    const sw = await run("scan | wc -l");
+    check("…and a refusal ends the line: no `wc` \"0\", exit 1 (was: wc ran on nothing and the line exited 0)",
+      sw.exitCode === 1 && eq(sw.output, [L_REFUSED("scan")]), show(sw.output));
+    const scr = await run("scan > out.txt");
+    check("`scan > out.txt` is refused too, and leaves no out.txt behind", /runs in the background/.test(textOf(scr)) && (await nodeAt("out.txt")) === null);
+    check("…and no scan process was started", !/scan/i.test(textOf(await run("ps")).replace(/PROCESSES/g, "")), "ps");
+    const cn = await run("connect 10.0.0.1 | wc -l");
+    check("`connect <first visit> | …` is refused before the handshake starts", /connect: opens a minigame/.test(textOf(cn)), textOf(cn).split("\n")[0]);
+    check("…so no connection challenge is waiting", /No active connection challenge/.test(textOf(await run("connect.abort"))));
+    const calc = await run("calc 5 > 3");
+    check("`calc 5 > 3` still compares, and writes no file named 3", textOf(calc) === "true" && (await nodeAt("3")) === null, textOf(calc));
+    check("an apostrophe outside raw text is a syntax error", /syntax error: unterminated single quote/.test(textOf(await run("grep it's notes.txt"))));
+    check("`pwd; ls` and `ls|wc` reach the planner (the first-word check stops at operators)",
+      textOf(await run("pwd; ls")) === L.CHAINING_NOT_YET && /^\d+$/.test(textOf(await run("ls|wc -l"))));
+    const nd = await run("echo x > /nope/f.txt");
+    check("a target that cannot be written refuses the line", nd.exitCode === 1 && /^\/nope\/f\.txt: Directory not found/.test(textOf(nd)), textOf(nd));
+    await fileFs.createFile(home, me.id, "/keep.txt", "keep me");
+    const rmNope = await run("rm keep.txt > /nope/f.txt");
+    check("…BEFORE it runs: `rm keep.txt > /nope/f.txt` deletes nothing", rmNope.exitCode === 1 && (await nodeAt("keep.txt")) !== null, textOf(rmNope));
+    check("a later stage's name is held to the command-name alphabet", textOf(await run("ls | b@d")) === "Command contains invalid characters");
+    check("a directory is not a target", /is a directory/.test(textOf(await run("echo x > /etc"))), textOf(await run("echo x > /etc")));
+    const alone = textOf(await run("rootkit x")), piped = textOf(await run("ls | rootkit x"));
+    check("every stage passes its own skill gate: `ls | rootkit x` is refused as `rootkit x` is", alone === piped && /Hacking/.test(piped), piped);
+    await new Promise((ok) => setTimeout(ok, 1100));
+    const long = await run(`cat notes.txt${" | head".repeat(11)}`);
+    check("a 12-stage line spends one rate-limit slot (10 per second)", long.exitCode === 0 && textOf(long) === "hi there\nsecond", textOf(long).slice(0, 60));
+    const count = (a: string) => prisma.auditLog.count({ where: { userId: me.id, action: a } });
+    await new Promise((ok) => setTimeout(ok, 500)); // the log is fire-and-forget: let the last line's rows land
+    const before = [await count("command:cat"), await count("command:wc")];
+    await run("cat notes.txt | wc -l");
+    await new Promise((ok) => setTimeout(ok, 500));
+    const after = [await count("command:cat"), await count("command:wc")];
+    check("the audit log records each stage", after[0] === before[0]! + 1 && after[1] === before[1]! + 1, show({ before, after }));
+
+    console.log("\nP6 — fileService: the size cap, the append join");
+    const { config } = await import("../src/config/environment");
+    const limit = config.MAX_FILE_SIZE_MB * 1024 * 1024;
+    const tooBig = await fileFs.createFile(home, me.id, "/big.txt", "x".repeat(limit + 1));
+    check("createFile refuses past MAX_FILE_SIZE_MB (was: no write checked it)", tooBig.success === false && tooBig.error === "FILE_TOO_LARGE" && (await nodeAt("big.txt")) === null, tooBig.message);
+    await fileFs.createFile(home, me.id, "/grow.txt", "x".repeat(limit - 2));
+    const grow = await fileFs.updateFileContent(home, me.id, "/grow.txt", "abc", true);
+    check("an append that would pass it is refused, the file unchanged", grow.success === false && grow.error === "FILE_TOO_LARGE" && (await nodeAt("grow.txt"))?.content?.length === limit - 2, grow.message);
+    const atLimit = await fileFs.updateFileContent(home, me.id, "/grow.txt", "y", true);
+    check("POSITIVE: up to the limit is fine (join newline + 1 = limit)", atLimit.success === true && (await nodeAt("grow.txt"))?.content?.length === limit);
+    await fileFs.createFile(home, me.id, "/j.txt", "seeded");
+    await fileFs.updateFileContent(home, me.id, "/j.txt", "more\n", true);
+    const j1 = (await nodeAt("j.txt"))?.content;
+    await fileFs.updateFileContent(home, me.id, "/j.txt", "last\n", true);
+    const j2 = (await nodeAt("j.txt"))?.content;
+    check("append: a newline is added only when the text does not end in one", j1 === "seeded\nmore\n" && j2 === "seeded\nmore\nlast\n", show([j1, j2]));
+    const t0 = (await nodeAt("j.txt"))!.modifiedAt.getTime();
+    await new Promise((ok) => setTimeout(ok, 20));
+    const noop = await fileFs.updateFileContent(home, me.id, "/j.txt", "", true);
+    check("appending nothing is a pure writability check: no write", noop.success === true && (await nodeAt("j.txt"))!.modifiedAt.getTime() === t0);
+  } catch (e) {
+    fail++; console.log(`  [FAIL] P5 — ${e instanceof Error ? e.stack : e}`);
+  } finally {
+    socket?.disconnect();
+    await deleteRegisteredUsers(prisma).catch((e) => { fail++; console.log(`  [FAIL] cleanup — registered users: ${e}`); });
+  }
+
+  console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);
+  await prisma.$disconnect();
+  process.stdout.write("", () => process.exit(fail > 0 ? 1 : 0));
+}
+
+main().catch(async (e) => {
+  console.error(e);
+  await deleteRegisteredUsers(prisma).catch((err) => console.error("cleanup — registered users:", err));
+  process.exit(1);
+});

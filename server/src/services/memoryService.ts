@@ -4,6 +4,7 @@ import type { Logger } from "pino";
 import type { GameIO } from "../sockets/types";
 import { LOGGER, SOCKET_IO } from "../di/tokens";
 import { DETECTION_AGGRESSIVE_BONUS, DETECTION_STEALTH_REDUCTION, resolveInstalledHardware } from "../config/gameBalance";
+import { refuseIfCaptured } from "./shell/captured";
 
 /**
  * MemoryService — Player Computer Resource Management
@@ -386,8 +387,14 @@ class MemoryService extends EventEmitter {
 
   /**
    * Check if a player has enough free resources to spawn a process.
+   *
+   * Also refuses inside a pipe or a redirect: every background command asks
+   * here before it starts, so this is the one place that can (shell/captured.ts).
    */
   canSpawnProcess(userId: string, type: GameProcessType): { allowed: boolean; reason?: string } {
+    if (refuseIfCaptured("background")) {
+      return { allowed: false, reason: "a background process cannot run inside a pipe or a redirect" };
+    }
     const spec = this.getComputerSpec(userId);
     const cost = PROCESS_COSTS[type];
 

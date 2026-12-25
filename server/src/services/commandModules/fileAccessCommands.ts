@@ -10,7 +10,7 @@
 
 import type { Command, CommandResult, MinigameChallenge } from "../../../../shared/types";
 import type { CommandContext, CommandInfo, CommandModule } from "./interface";
-import { errorResult, getSession, resolvePath, spawnBackgroundProcess, successResult } from "./helpers";
+import { errorResult, getSession, minigameRefusal, resolvePath, spawnBackgroundProcess, successResult } from "./helpers";
 import {
   generateAnomalyScanChallenge,
   generateDiskSectorChallenge,
@@ -362,6 +362,8 @@ export class FileAccessCommandsModule implements CommandModule {
   // ═══════════════════════════════════════════════════════════════
 
   private async handleBreach(command: Command, context: CommandContext): Promise<CommandResult> {
+    const inPipe = minigameRefusal(command);
+    if (inPipe) return inPipe;
     const session = getSession(context);
     if (!session?.currentServerId) return errorResult("Not connected to any server.");
     const target = command.args[0];

@@ -2,7 +2,7 @@ import { Command, CommandResult } from "../../../../shared/types";
 import { CommandModule, CommandContext } from "./interface";
 import logger from "../../logger";
 import { publicChallenge } from "../../utils/publicChallenge";
-import { spawnBackgroundProcess, successResult, errorResult, refreshComputerSpec } from "./helpers";
+import { minigameRefusal, spawnBackgroundProcess, successResult, errorResult, refreshComputerSpec } from "./helpers";
 import { redactSensitiveContent } from "../../utils/contentRedaction";
 import { TAP_ALL_EVENTS, TAP_ITEMS, MAX_ACTIVE_TAPS } from "../../config/gameBalance";
 import {
@@ -1003,6 +1003,10 @@ export class NetworkCommandsModule implements CommandModule {
     const check = challengeService.shouldChallenge(context.userId, targetServer, isFirstVisit, hasBackdoorOnServer);
 
     if (check.needed) {
+      // A handshake is a minigame: refuse it inside a pipe before it starts.
+      // A connection that needs none still runs there.
+      const inPipe = minigameRefusal(command);
+      if (inPipe) return inPipe;
       // Get player networking skill
       const prog = await context.playerProgress.get(context.userId);
 

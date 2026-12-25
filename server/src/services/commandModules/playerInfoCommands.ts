@@ -1,6 +1,6 @@
 import { Command, CommandResult } from "../../../../shared/types";
 import { CommandModule, CommandContext } from "./interface";
-import { successResult, errorResult, lockedPathRefusal, spawnBackgroundProcess } from "./helpers";
+import { successResult, errorResult, lockedPathRefusal, minigameRefusal, spawnBackgroundProcess } from "./helpers";
 import logger from "../../logger";
 import type { FactionService } from "../factionService";
 import {
@@ -704,6 +704,8 @@ export class PlayerInfoCommandsModule implements CommandModule {
   // ==================== WALLET CRACK (MD6) ====================
 
   private async handleWhoisCrack(command: Command, context: CommandContext): Promise<CommandResult> {
+    const inPipe = minigameRefusal(command);
+    if (inPipe) return inPipe;
     const targetName = command.args?.[0];
     if (!targetName) return errorResult("Usage: whois.crack <username>");
     // A timed-out crack is dead, not running: the prune sweep only runs every

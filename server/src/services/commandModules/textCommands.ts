@@ -2,10 +2,10 @@
  * Phase 9 step 4 — `grep`, `wc`, `head`, `tail`, `sort`, `uniq`, `find`.
  *
  * The commands themselves are stream commands (shell/textUtils.ts). This
- * module is their bridge to today's one-command-one-result protocol: it builds
- * the player's filesystem view (fileView.ts — the same read path as `cat`) and
- * runs the command standalone. Step 5's pipeline executor will call the same
- * `StreamCommand.run` with a real stdin instead.
+ * module runs one typed on its own: it builds the player's filesystem view
+ * (fileView.ts — the same read path as `cat`) and runs the command
+ * standalone. In a pipeline, commandProcessor calls the same
+ * `StreamCommand.run` with a real stdin instead (shell/pipeline.ts).
  */
 import type { Command, CommandResult } from "../../../../shared/types";
 import type { CommandContext, CommandInfo, CommandModule } from "./interface";
@@ -42,12 +42,11 @@ export class TextCommandsModule implements CommandModule {
     const cwd = getSession(context)?.currentDirectory || "/";
     const fs = playerShellFs(context, serverId, cwd);
     const result = await runStandalone(cmd, command.args, fs);
-    // What the reads earned (vault, fragment, credentials …) follows the
-    // output, as it follows `cat`'s — censored as `cat` censors it. In a
-    // pipeline (step 5) this belongs on the terminal, not in the pipe.
-    const notices = fs.notices();
-    if (notices.length === 0) return result;
-    return { ...result, output: String(result.output) + (await censoredNotices(context, serverId, notices)) };
+    // What the reads earned (vault, fragment, credentials …), censored as
+    // `cat` censors it, apart from the output as `cat` returns it: the
+    // processor shows it after the output (foldNotices).
+    const notices = await censoredNotices(context, serverId, fs.notices());
+    return notices ? { ...result, notices } : result;
   }
 
   public getCommandInfo(): CommandInfo[] {

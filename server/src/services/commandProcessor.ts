@@ -11,34 +11,24 @@ import { createAllModules } from "./commandModules/registry";
 import { checkSkillRequirement } from "./commandModules/skillRequirements";
 import { TERM_WIDTH } from "./commandModules/asciiBox";
 import { formatCommandOutput, remapLineIndices } from "./commandModules/outputFormatter";
-import {
-  tokenize,
-  parse,
-  isSimpleCommand,
-  wordText,
-} from "../../../shared/shell";
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
-
-/**
- * Tokenize with the shell lexer, returning null when the input is anything the
- * current executor can't handle cleanly (so the caller falls back to the legacy
- * whitespace split). Never throws.
- */
-function tryShellParse(
-  trimmed: string,
-): { command: string; args: string[] } | null {
-  try {
-    const ast = parse(tokenize(trimmed));
-    if (!isSimpleCommand(ast)) return null;
-    const argv = ast.words.map(wordText);
-    const name = argv[0];
-    if (!name) return null;
-    return { command: name.toLowerCase(), args: argv.slice(1) };
-  } catch {
-    return null;
-  }
-}
+import { planLine } from "./shell/lineSyntax";
+import {
+  fileToPipe,
+  pipeCutMessage,
+  pipeToFile,
+  runPipeline,
+  type PipeText,
+  type PipelineStage,
+} from "./shell/pipeline";
+import { ScreenCollector } from "./shell/stream";
+import { TEXT_COMMANDS } from "./shell/textUtils";
+import { capturedRefusalMessage, runCaptured } from "./shell/captured";
+import { censoredNotices, foldNotices, playerShellFs } from "./commandModules/fileView";
+import { getServerId, getSession } from "./commandModules/helpers";
+import { isValidCommandName } from "../utils/inputValidation";
+import type { PipelinePlan } from "../../../shared/types";
 import {
   LOGGER,
   SOCKET_IO,
@@ -216,83 +206,50 @@ class CommandProcessor {
       };
     }
 
-    // ── Tokenize ──────────────────────────────────────────────────────────
-    // Prefer the shell lexer (quoting, escaping, correct flag/word splitting).
-    // Fall back to the legacy whitespace split whenever the shell can't handle
-    // the input *cleanly*, so this change can never make an existing input
-    // worse. See SHELL_DESIGN.md §11.
-    //
-    // Fallback cases, both deliberate:
-    //   1. Non-simple AST (pipe / redirect / && / ; / &). The executor for
-    //      those doesn't exist yet, so we keep today's behaviour of passing the
-    //      metacharacter through as a plain argument rather than erroring.
-    //   2. ShellParseError. Overwhelmingly this is an apostrophe in free text —
-    //      `msg alice it's fine` — which players type constantly. Erroring on
-    //      that would be a severe regression, so we degrade to the old split.
-    //      Once pipes land and quoting is expected, this becomes a real error.
-    let command: string;
-    let args: string[];
+    // ── Tokenize and plan ─────────────────────────────────────────────────
+    // shell/lineSyntax.ts decides: one plain command (exactly the path it took
+    // before pipes), a pipeline or redirect (Phase 9 step 5), or an error
+    // shown before anything runs — a syntax error, or `;`/`&&`/`||`/`&`, not
+    // available yet. A line starting with a raw-text command (msg, mail,
+    // calc, …) keeps today's argv: its `|` and `>` are prose or math.
+    const planned = planLine(trimmed);
+    if (planned.kind === "error") {
+      return { command: "", args: [], rawInput, isValid: false, error: planned.message };
+    }
+    const stages =
+      planned.kind === "pipeline" ? planned.plan.stages : [{ command: planned.command, args: planned.args }];
 
-    const shellParsed = tryShellParse(trimmed);
-    if (shellParsed) {
-      command = shellParsed.command;
-      args = shellParsed.args;
-    } else {
-      const parts = trimmed.split(/\s+/);
-      command = parts[0]?.toLowerCase() || "";
-      args = parts.slice(1);
+    for (const { command, args } of stages) {
+      if (!command) {
+        return { command: "", args: [], rawInput, isValid: false, error: "Invalid command format" };
+      }
+      if (command.length > 50) {
+        return { command, args, rawInput, isValid: false, error: "Command name too long" };
+      }
+      // The line's first word was checked by validateCommandInput; a later
+      // stage's name gets the same alphabet.
+      if (!isValidCommandName(command)) {
+        return { command, args, rawInput, isValid: false, error: "Command contains invalid characters" };
+      }
+      if (args.length > 100) {
+        return { command, args, rawInput, isValid: false, error: "Too many arguments" };
+      }
+      const argsValidation = validateArgs(args);
+      if (!argsValidation.isValid) {
+        return { command, args, rawInput, isValid: false, error: argsValidation.error || "Invalid arguments" };
+      }
     }
 
-    // Validate command exists
-    if (!command) {
-      return {
-        command: "",
-        args: [],
-        rawInput,
-        isValid: false,
-        error: "Invalid command format",
-      };
+    const first = stages[0]!;
+    if (planned.kind === "pipeline") {
+      const paths = [planned.plan.stdinPath, planned.plan.stdout?.path].filter((p): p is string => p !== undefined);
+      const pathsValidation = validateArgs(paths);
+      if (!pathsValidation.isValid) {
+        return { command: first.command, args: first.args, rawInput, isValid: false, error: pathsValidation.error || "Invalid file name" };
+      }
+      return { command: first.command, args: first.args, rawInput, isValid: true, pipeline: planned.plan };
     }
-
-    // Basic validation
-    if (command.length > 50) {
-      return {
-        command,
-        args,
-        rawInput,
-        isValid: false,
-        error: "Command name too long",
-      };
-    }
-
-    if (args.length > 100) {
-      return {
-        command,
-        args,
-        rawInput,
-        isValid: false,
-        error: "Too many arguments",
-      };
-    }
-
-    // Validate arguments for security
-    const argsValidation = validateArgs(args);
-    if (!argsValidation.isValid) {
-      return {
-        command,
-        args,
-        rawInput,
-        isValid: false,
-        error: argsValidation.error || "Invalid arguments",
-      };
-    }
-
-    return {
-      command,
-      args,
-      rawInput,
-      isValid: true,
-    };
+    return { command: first.command, args: first.args, rawInput, isValid: true };
   }
 
   // ==================== COMMAND VALIDATION ====================
@@ -337,20 +294,20 @@ class CommandProcessor {
         return { valid: false, error: "No active session" };
       }
 
-      // Validate command requirements based on category
-      const command = parsedCommand.command;
-
-      // Get module for command
-      const module = this.commandMap.get(command);
-
-      // Network commands require network context (home server or connected to remote)
-      if (module?.category === "network") {
-        const hasNetworkContext = !!(session.currentServerId || session.homeServerId);
-        if (!hasNetworkContext) {
-          return {
-            valid: false,
-            error: "Network access required. No server context available.",
-          };
+      // Every stage of a pipeline is checked as if typed alone; the line as a
+      // whole spent ONE rate-limit slot above (one line typed, and a 16-stage
+      // pipeline must not trip a limit of 10 per second).
+      const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
+      for (const stage of stages) {
+        // Network commands require network context (home server or connected to remote)
+        if (this.commandMap.get(stage.command)?.category === "network") {
+          const hasNetworkContext = !!(session.currentServerId || session.homeServerId);
+          if (!hasNetworkContext) {
+            return {
+              valid: false,
+              error: "Network access required. No server context available.",
+            };
+          }
         }
       }
 
@@ -367,12 +324,14 @@ class CommandProcessor {
       // The requirement map is already the single source of truth — a command
       // absent from it has no gate — so the category filter added nothing except
       // a second place to forget to register something.
-      const validation = await this.validateSkillRequirements(
-        parsedCommand,
-        user.progress,
-      );
-      if (!validation.valid) {
-        return validation;
+      for (const stage of stages) {
+        const validation = await this.validateSkillRequirements(
+          { ...parsedCommand, command: stage.command, args: stage.args },
+          user.progress,
+        );
+        if (!validation.valid) {
+          return validation;
+        }
       }
 
       // Server-specific commands require being connected
@@ -495,35 +454,35 @@ class CommandProcessor {
         };
       }
 
-      // Create command record
-      const command: Command = {
+      // One record per stage: history, the audit log and the counters see
+      // each command a pipeline ran, as if typed one by one.
+      const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
+      const records: Command[] = stages.map((stage) => ({
         id: this.generateCommandId(),
         userId,
-        command: parsedCommand.command,
-        args: parsedCommand.args,
+        command: stage.command,
+        args: stage.args,
         timestamp: new Date(),
         rawInput: parsedCommand.rawInput,
         ...(serverId ? { serverId } : {}),
         ...(terminalId ? { terminalId } : {}),
-      };
+      }));
+      for (const record of records) this.addToHistory(userId, record);
 
-      // Add to history
-      this.addToHistory(userId, command);
-
-      // Route to appropriate handler
       let result: CommandResult;
-
-      if (this.commandMap.has(command.command)) {
-        const module = this.commandMap.get(command.command)!;
-        const context = await this.buildCommandContext(userId, terminalCols, userRole);
-        result = await module.execute(command, context);
-      } else {
+      const unknown = records.find((r) => !this.commandMap.has(r.command));
+      if (unknown) {
         result = {
           success: false,
-          output: `Command not found: ${command.command}\nType 'help' for available commands.`,
+          output: `Command not found: ${unknown.command}\nType 'help' for available commands.`,
           error: "Unknown command",
           timestamp: new Date(),
         };
+      } else {
+        const context = await this.buildCommandContext(userId, terminalCols, userRole);
+        result = parsedCommand.pipeline
+          ? await this.executePipeline(parsedCommand.pipeline, records, context)
+          : foldNotices(await this.commandMap.get(records[0]!.command)!.execute(records[0]!, context));
       }
 
       // Reformat output to fit client terminal width. stderrLines index rows,
@@ -538,23 +497,25 @@ class CommandProcessor {
         result.terminalId = terminalId;
       }
 
-      // Increment command counter (fire-and-forget)
-      Promise.resolve()
-        .then(() =>
-          getService<PlayerProgressRepository>(TOKENS.PLAYER_PROGRESS_REPOSITORY)
-            .incrementCounter(userId, "commandsExecuted"),
-        )
-        .catch((err) => {
-          this.logger.debug({ err, userId }, "Failed to increment commandsExecuted");
-        });
+      for (const record of records) {
+        // Increment command counter (fire-and-forget)
+        Promise.resolve()
+          .then(() =>
+            getService<PlayerProgressRepository>(TOKENS.PLAYER_PROGRESS_REPOSITORY)
+              .incrementCounter(userId, "commandsExecuted"),
+          )
+          .catch((err) => {
+            this.logger.debug({ err, userId }, "Failed to increment commandsExecuted");
+          });
 
-      // Log to database (async, don't wait)
-      this.logCommandExecution(userId, command, clientIp).catch((err) =>
-        this.logger.error({ err }, "Failed to log command"),
-      );
+        // Log to database (async, don't wait)
+        this.logCommandExecution(userId, record, clientIp).catch((err) =>
+          this.logger.error({ err }, "Failed to log command"),
+        );
+      }
 
       // Trigger progress save if needed
-      if (result.success && this.shouldTriggerSave(command.command)) {
+      if (result.success && records.some((r) => this.shouldTriggerSave(r.command))) {
         this.progressService.saveOnEvent(userId, "command_executed");
       }
 
@@ -570,6 +531,165 @@ class CommandProcessor {
         executionTime: Date.now() - startTime,
       };
     }
+  }
+
+  /**
+   * Run a pipeline, or one command with a redirect (Phase 9 step 5;
+   * shell/pipeline.ts holds the executor and what goes where).
+   *
+   * Files: `< path` is read first (through the same read `cat` makes —
+   * permission, redaction, censorship — and it earns what naming a file
+   * earns). Then the `>`/`>>` target is opened: an existing file is checked
+   * writable without being touched, a missing one is created empty — so a
+   * target the player cannot write refuses the line BEFORE any command runs,
+   * as a shell refuses it. Only then do the stages run; the last stage's
+   * stdout is written at the end (`>` replaces the text, `>>` appends), and
+   * the screen gets stderr and the notices.
+   *
+   * Two deliberate differences from bash, both "a refusal changes nothing":
+   * a line a stage refused (background, minigame) writes nothing and
+   * removes the file it created; and `>` truncates at the end, not before
+   * the run, so `cat f > f` leaves f as it was instead of emptying it.
+   *
+   * Legacy stages run captured (shell/captured.ts): background commands and
+   * minigames refuse there, and the refusal replaces whatever the command
+   * returned, so its own wording ("Insufficient resources: …") never shows.
+   */
+  private async executePipeline(
+    plan: PipelinePlan,
+    records: Command[],
+    context: CommandContext,
+  ): Promise<CommandResult> {
+    const refuse = (message: string): CommandResult => ({
+      success: false,
+      output: message,
+      exitCode: 1,
+      error: message,
+      timestamp: new Date(),
+    });
+    const fsServerId = getServerId(context);
+    if (!fsServerId) return refuse("No file system context available");
+    const fs = playerShellFs(context, fsServerId, getSession(context)?.currentDirectory || "/");
+
+    let stdin: PipeText | null = null;
+    if (plan.stdinPath !== undefined) {
+      const read = await fs.readText(fs.resolve(plan.stdinPath));
+      if (!read.ok) return refuse(`${plan.stdinPath}: ${read.message}`);
+      stdin = fileToPipe(read.value);
+    }
+    const target = plan.stdout ? fs.resolve(plan.stdout.path) : null;
+    let createdId: string | null = null;
+    if (plan.stdout && target) {
+      const opened = await this.openRedirect(context, fsServerId, target);
+      if (!opened.ok) return refuse(`${plan.stdout.path}: ${opened.message}`);
+      createdId = opened.createdId;
+    }
+    let refusedLine = false;
+
+    const stages: PipelineStage[] = records.map((record, i) => {
+      const stdoutCaptured = i < records.length - 1 || plan.stdout !== undefined;
+      const stream = TEXT_COMMANDS[record.command];
+      if (stream) return { kind: "stream", name: record.command, cmd: stream, argv: record.args };
+      const module = this.commandMap.get(record.command)!;
+      return {
+        kind: "legacy",
+        name: record.command,
+        run: async () => {
+          try {
+            const { value, refused } = await runCaptured(() => module.execute(record, context), { stdoutCaptured });
+            if (!refused) return value;
+            refusedLine = true;
+            return refuse(capturedRefusalMessage(record.command, refused));
+          } catch (err) {
+            // One stage failing must not take the others' output with it.
+            this.logger.error({ err, command: record.command }, "Pipeline stage threw");
+            return refuse(`${record.command}: command failed`);
+          }
+        },
+      };
+    });
+
+    const outcome = await runPipeline(stages, { stdin, fs, stopAfter: () => refusedLine });
+    let exitCode = outcome.exitCode;
+    const screen = new ScreenCollector();
+    for (const { line, err } of outcome.screen) {
+      if (err) screen.err.write(line);
+      else if (!plan.stdout) screen.out.write(line);
+    }
+    if (plan.stdout && target && refusedLine) {
+      // Refused: nothing is written, and a file this line created goes again.
+      if (createdId && !(await context.fileService.purgeNode(createdId)).deleted) {
+        this.logger.error({ createdId, target }, "Could not remove the file a refused redirect created");
+        screen.err.write(`${plan.stdout.path}: could not remove the empty file this line created`);
+      }
+    } else if (plan.stdout && target) {
+      if (outcome.stdoutCut) screen.err.write(pipeCutMessage(records[records.length - 1]!.command));
+      const text = pipeToFile(outcome.stdout);
+      // `>` writes even nothing (it empties the file); `>>` of nothing changes nothing.
+      const failed =
+        plan.stdout.append && text === "" ? null : await this.writeRedirect(context, fsServerId, target, text, plan.stdout.append);
+      if (failed) {
+        screen.err.write(`${plan.stdout.path}: ${failed}`);
+        exitCode = 1;
+      }
+    }
+    const { output, stderrLines } = screen.finish(outcome.timeoutNotice);
+    const notices = outcome.notices.join("") + (await censoredNotices(context, fsServerId, fs.notices()));
+    return {
+      success: exitCode === 0,
+      exitCode,
+      output: output + notices,
+      stderrLines,
+      ...(outcome.data ? { data: outcome.data } : {}),
+      timestamp: new Date(),
+    };
+  }
+
+  /**
+   * Open a redirect's target before anything runs: an existing file is
+   * checked writable WITHOUT changing it (appending nothing is a pure check —
+   * fileService.updateFileContent), a missing one is created empty. Returns
+   * the id of a file it created, for a refused line to remove.
+   */
+  private async openRedirect(
+    context: CommandContext,
+    serverId: string,
+    path: string,
+  ): Promise<{ ok: true; createdId: string | null } | { ok: false; message: string }> {
+    const files = context.fileService;
+    const check = await files.updateFileContent(serverId, context.userId, path, "", true);
+    if (check.success) return { ok: true, createdId: null };
+    if (check.error !== "NOT_FOUND") return { ok: false, message: check.message };
+    const created = await files.createFile(serverId, context.userId, path, "", false);
+    if (created.success) return { ok: true, createdId: (created.data as { id?: string } | undefined)?.id ?? null };
+    // Another command created it in between: that file is the target now.
+    if (created.error === "FILE_EXISTS") return { ok: true, createdId: null };
+    return { ok: false, message: created.message };
+  }
+
+  /**
+   * Write a redirect's text: overwrite (`>`) or append (`>>`), creating the
+   * file when it does not exist — through fileService, so the write
+   * permission, breach-lock and size checks apply as they do to `touch`.
+   * Returns the reason it failed, or null.
+   */
+  private async writeRedirect(
+    context: CommandContext,
+    serverId: string,
+    path: string,
+    text: string,
+    append: boolean,
+  ): Promise<string | null> {
+    const files = context.fileService;
+    let r = await files.updateFileContent(serverId, context.userId, path, text, append);
+    if (!r.success && r.error === "NOT_FOUND") {
+      r = await files.createFile(serverId, context.userId, path, text, false);
+      // Another command created it in between: write into that one.
+      if (!r.success && r.error === "FILE_EXISTS") {
+        r = await files.updateFileContent(serverId, context.userId, path, text, append);
+      }
+    }
+    return r.success ? null : r.message;
   }
 
   // ==================== UTILITY METHODS ====================

@@ -186,9 +186,15 @@ async function main() {
     console.log("\nSC-3 — refusals are replies too");
     // The allowlist covers the command NAME since 2026-12-22 (free text may
     // carry any printable character), so the forbidden character is in it.
-    const bad = await run("ls;rm -rf");
+    // `;` is a shell operator since pipes (2026-12-25), so the forbidden
+    // character goes in a name; a chained line is a refusal of its own.
+    const bad = await run("b@d -rf");
     check("a command with a forbidden character is refused through the ack",
       bad.success === false && /invalid characters/i.test(replyText(bad)) && wellFormed(bad) === null, first(bad));
+    await sleep(gap);
+    const chained = await run("ls;rm -rf");
+    check("a chained line is refused through the ack too",
+      chained.success === false && /Chaining commands/.test(replyText(chained)) && wellFormed(chained) === null, first(chained));
     await sleep(gap);
     const badServer = await runSocketCommand(s, "pwd", { serverId: "../../etc" });
     check("a malformed server id is refused (the REST route validated it; the socket did not)",

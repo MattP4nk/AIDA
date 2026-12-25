@@ -24,7 +24,7 @@ import {
   progressBar,
   render,
 } from "./asciiBox";
-import { successResult, errorResult, lockedPathRefusal, refreshComputerSpec } from "./helpers";
+import { successResult, errorResult, lockedPathRefusal, minigameRefusal, refreshComputerSpec } from "./helpers";
 import logger from "../../logger";
 import { publicChallenge } from "../../utils/publicChallenge";
 import { backdoors as backdoorsSvc, hacks, memory, messageEncryption, missionIntegration, presence, servers, shop, traces } from "./deps";
@@ -351,8 +351,8 @@ export class HackCommandsModule implements CommandModule {
 
     const { serverId, ownerId } = targetResolution;
 
-    // SEED3: a crew server — refuse a short crew now, not after the prep, and
-    // tell the crew standing by that the hack is on.
+    // SEED3: a crew server — refuse a short crew now, not after the prep. The
+    // crew standing by is told once the prep process has started (below).
     const crew = await hacks().crewCheck(context.userId, serverId!);
     if (crew.error) {
       return {
@@ -361,17 +361,6 @@ export class HackCommandsModule implements CommandModule {
         ...(crew.crew.includes(context.userId) ? { suggestedCommand: "players" } : crew.standOn ? { suggestedCommand: `connect ${crew.standOn}` } : {}),
         timestamp: new Date(),
       };
-    }
-    if (crew.need !== null && context.io) {
-      const me = presence().getOnlinePlayers().find((p) => p.userId === context.userId)?.username ?? "Your partner";
-      for (const id of crew.crew) {
-        if (id === context.userId) continue;
-        context.io.to(`player:${id}`).emit("command:result", {
-          success: true,
-          output: `[CREW] ${me} is cracking ${targetIp}. Stay connected where you are until it gives — if you leave, the lock resets.`,
-          timestamp: new Date(),
-        });
-      }
     }
     const method = this.parseHackMethod(command.args);
     const requestedTools = this.parseTools(command.args);
@@ -533,6 +522,22 @@ export class HackCommandsModule implements CommandModule {
 
     if (!proc) {
       return errorResult("Failed to start hack process. Insufficient resources.");
+    }
+
+    // Tell the crew standing by only now that the hack is really on. This sat
+    // right after crewCheck, ahead of the tool and resource checks, so a hack
+    // refused for an unowned tool, a full rig or a pipe still told the crew
+    // "X is cracking" (found 2026-12-25 placing the pipe refusal).
+    if (crew.need !== null && context.io) {
+      const me = presence().getOnlinePlayers().find((p) => p.userId === context.userId)?.username ?? "Your partner";
+      for (const id of crew.crew) {
+        if (id === context.userId) continue;
+        context.io.to(`player:${id}`).emit("command:result", {
+          success: true,
+          output: `[CREW] ${me} is cracking ${targetIp}. Stay connected where you are until it gives — if you leave, the lock resets.`,
+          timestamp: new Date(),
+        });
+      }
     }
 
     // Return immediately — hack runs in background
@@ -862,6 +867,11 @@ export class HackCommandsModule implements CommandModule {
     command: Command,
     context: CommandContext,
   ): Promise<CommandResult> {
+    // Before the readFile probe below: that read counts toward stats and
+    // missions. A message id leads to a background decrypt instead, which a
+    // pipe refuses as well — so the whole command is refused here.
+    const inPipe = minigameRefusal(command);
+    if (inPipe) return inPipe;
     const target = command.args?.[0];
     if (!target) {
       return errorResult("Usage: crack <filename> or crack <message_id>");
@@ -1191,6 +1201,8 @@ export class HackCommandsModule implements CommandModule {
     command: Command,
     context: CommandContext,
   ): Promise<CommandResult> {
+    const inPipe = minigameRefusal(command);
+    if (inPipe) return inPipe;
     const fileName = command.args?.[0];
     if (!fileName) return errorResult("Usage: crack.storm <filename>");
 
