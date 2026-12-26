@@ -29,6 +29,7 @@ import { PrismaClient } from "@prisma/client";
 import { deleteFixtureUsers } from "./lib/delete-fixture-user";
 import { freeIp } from "./lib/free-ip";
 import { MODERATION_CASES } from "./lib/moderation-cases";
+import { keyed } from "./lib/moderation-reply";
 
 const prisma = new PrismaClient();
 let pass = 0, fail = 0;
@@ -154,7 +155,8 @@ async function main() {
   ai.generateResponse = async (prompt: string, systemPrompt?: string) => {
     if (!systemPrompt?.startsWith("You moderate messages")) return { success: false, response: "", error: "stubbed" };
     modCalls.push(prompt);
-    return answer(prompt);
+    const a = answer(prompt);
+    return { ...a, response: keyed(systemPrompt, a.response) };
   };
   const unsafeIf = (needle: string) => (p: string) => ({
     success: true,

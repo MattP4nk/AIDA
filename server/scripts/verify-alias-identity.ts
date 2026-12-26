@@ -161,7 +161,7 @@ async function main() {
         const realPrisma = (aliases as any).prisma;
         (aliases as any).prisma = new Proxy(realPrisma, {
           get: (t, k) => k === "playerAlias"
-            ? new Proxy(t.playerAlias, { get: (d, m) => m === "update" ? async () => { throw new Error("db down"); } : Reflect.get(d, m) })
+            ? new Proxy(t.playerAlias, { get: (d, m) => m === "updateMany" ? async () => { throw new Error("db down"); } : Reflect.get(d, m) })
             : Reflect.get(t, k),
         });
         let threw = "";
@@ -187,6 +187,20 @@ async function main() {
           const rA = await pA; releaseB(); const rB = await pB;
           const saved = (await prisma.playerAlias.findUniqueOrThrow({ where: { id: alias.id }, select: { revealedBy: true } })).revealedBy.filter((x) => x === c.id).length;
           check("an attempt overlapping a success does not roll again: the reveal is saved ONCE", rA.success && !rB.success && saved === 1, `${rA.message} | ${rB.message} | saved ${saved}×`);
+          check("…and it is told \"you already know\", not that its lead went cold (review 16)", /already know this is/.test(rB.message), rB.message);
+          // The in-memory wait is per process; the WRITE refuses a second copy
+          // on its own. A stale alias read (another process, say) rolls and
+          // saves again: the reveal must still be stored once.
+          (aliases as any).revealCooldowns.clear();
+          (aliases as any).prisma = new Proxy(realPrisma, {
+            get: (t, k) => k === "playerAlias"
+              ? new Proxy(t.playerAlias, { get: (d, m) => m === "findFirst" ? async (q: any) => { const got = await d.findFirst(q); return got && q?.where?.aliasName ? { ...got, revealedBy: [] } : got; } : Reflect.get(d, m) })
+              : Reflect.get(t, k),
+          });
+          const stale = await aliases.attemptReveal(c.id, aliasName);
+          (aliases as any).prisma = realPrisma;
+          const savedAfterStale = (await prisma.playerAlias.findUniqueOrThrow({ where: { id: alias.id }, select: { revealedBy: true } })).revealedBy.filter((x) => x === c.id).length;
+          check("a stale read that rolls again still leaves the reveal stored ONCE (the write guards itself)", stale.success && savedAfterStale === 1, `${stale.message} | saved ${savedAfterStale}×`);
         } finally {
           (aliases as any).prisma = realPrisma;
         }
@@ -287,7 +301,9 @@ async function main() {
       const shown = next(sb, "typing:start", 4000);
       sa.emit("typing:start", { recipientId: b.id });
       const shownEv = await shown;
-      for (let i = 0; i < 40; i++) sa.emit("typing:start", { recipientId: `nobody-${process.pid}-${i}` });
+      // Spend the shared budget on the other event that draws on it: starts
+      // refused by the waiting cap no longer cost anything (review 16).
+      for (let i = 0; i < 40; i++) sa.emit("state:request");
       const cleared = next(sb, "typing:stop", 3000);
       sa.emit("typing:stop", { recipientId: b.id });
       const clearedEv = await cleared;

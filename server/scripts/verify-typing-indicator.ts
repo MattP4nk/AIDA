@@ -9,6 +9,7 @@
  *   TI-1  B, the recipient, gets `typing:start` with exactly `{ userId: A }`
  *   TI-2  and `typing:stop` with exactly `{ userId: A }`
  *   TI-3  a socket that closes mid-typing sends the stop itself (review 15)
+ *   TI-4  …but not while another tab of the same user still shows it (review 16)
  *
  * Needs the dev server. Fixture accounts are registered and deleted.
  * Run: npx tsx scripts/verify-typing-indicator.ts
@@ -77,6 +78,27 @@ async function main() {
     sa2.close();
     const s4 = await cleared;
     check("TI-3 A starts typing then closes the tab: B gets typing:stop", !!s3 && JSON.stringify(s4) === JSON.stringify({ userId: a.id }), JSON.stringify([s3, s4]));
+
+    // TI-4 (review 16): closing ONE tab cleared the indicator while another
+    // tab of the same user was still typing.
+    // Both tabs show typing to B (the first one never sent its stop), then
+    // the first closes while the second is still typing.
+    const idle = await connect(a.token); sockets.push(idle);
+    const typer = await connect(a.token); sockets.push(typer);
+    const first = next(sb, "typing:start");
+    idle.emit("typing:start", { recipientId: b.id });
+    await first;
+    const on = next(sb, "typing:start");
+    typer.emit("typing:start", { recipientId: b.id });
+    const s5 = await on;
+    const early = new Promise<unknown>((res) => { const t = setTimeout(() => res(null), 1200); sb.once("typing:stop", (d: unknown) => { clearTimeout(t); res(d); }); });
+    idle.close();
+    const s6 = await early;
+    check("TI-4 A types in one tab and closes ANOTHER that also showed it: B gets no typing:stop", !!s5 && s6 === null, JSON.stringify([s5, s6]));
+    const off = next(sb, "typing:stop");
+    typer.close();
+    const s7 = await off;
+    check("…and closing the typing tab still clears it", JSON.stringify(s7) === JSON.stringify({ userId: a.id }), JSON.stringify(s7));
   } finally {
     for (const s of sockets) s.close();
     await deleteRegisteredUsers(prisma).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${e}`); });

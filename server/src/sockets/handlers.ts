@@ -33,7 +33,7 @@ import type { FileService } from "../services/fileService";
 import type { NetworkTopologyService } from "../services/networkTopologyService";
 import type MemoryService from "../services/memoryService";
 import type ShopService from "../services/shopService";
-import { createTypingQueue, type TypingEvent } from "./typingQueue";
+import { createTypingQueue, type TypingEvent, type TypingQueue } from "./typingQueue";
 import type { CommandReply } from "../../../shared/types";
 
 /**
@@ -162,6 +162,8 @@ const LIMITER_IDLE_MS = 60_000;
 const userLimiters = new Map<string, UserLimiters>();
 /** userId -> that user's live socket ids. */
 const userSockets = new Map<string, Set<string>>();
+/** Each user's live typing queues, one per socket — so closing one tab does not clear what another still shows. */
+const typingQueuesByUser = new Map<string, Set<TypingQueue>>();
 /** client IP -> live socket ids, so one host cannot open unbounded sockets. */
 const ipSockets = new Map<string, Set<string>>();
 
@@ -224,20 +226,20 @@ const limiterSweep = setInterval(() => {
 }, LIMITER_IDLE_MS);
 limiterSweep.unref?.();
 
-function addToIndex(map: Map<string, Set<string>>, key: string, socketId: string): number {
+function addToIndex<T>(map: Map<string, Set<T>>, key: string, value: T): number {
   let set = map.get(key);
   if (!set) {
     set = new Set();
     map.set(key, set);
   }
-  set.add(socketId);
+  set.add(value);
   return set.size;
 }
 
-function removeFromIndex(map: Map<string, Set<string>>, key: string, socketId: string): void {
+function removeFromIndex<T>(map: Map<string, Set<T>>, key: string, value: T): void {
   const set = map.get(key);
   if (!set) return;
-  set.delete(socketId);
+  set.delete(value);
   // Drop the key when it drains, so these maps cannot grow with lifetime player
   // count the way memoryService's per-user maps do.
   if (set.size === 0) map.delete(key);
@@ -547,7 +549,7 @@ export function setupSocketHandlers(io: GameIO): void {
     // alias, or the indicator would show under their real id — and the
     // recipient may be such a key too (the chat keys hidden contacts so).
     // Ordering, coalescing and every cap live in typingQueue.ts.
-    const typing = createTypingQueue({
+    const typing: TypingQueue = createTypingQueue({
       rateLimit: generalRateLimit,
       resolve: (key) => getService<AliasService>(ALIAS_SERVICE).resolveKey(key),
       deliver: async (recipientId, event) => {
@@ -560,13 +562,18 @@ export function setupSocketHandlers(io: GameIO): void {
       const key = data?.recipientId;
       if (typeof key === "string" && key.length <= 128) typing.queue(event, key);
     };
+    addToIndex(typingQueuesByUser, userId, typing);
     socket.on("typing:start", (data) => onTyping("typing:start", data));
     socket.on("typing:stop", (data) => onTyping("typing:stop", data));
 
     // ── Disconnection ────────────────────────────────────────────
     socket.on("disconnect", () => {
-      // Clear every indicator this socket left on (typingQueue.ts, review 15).
-      typing.clearAll();
+      // Clear every indicator this socket left on (typingQueue.ts, review 15)
+      // — but not one another of this user's tabs still shows: that tab is
+      // still typing, and its client will not send a new start (review 16).
+      removeFromIndex(typingQueuesByUser, userId, typing);
+      const others = typingQueuesByUser.get(userId);
+      typing.clearAll((key) => !!others && [...others].some((q) => q.shows(key)));
       // S9: drop the socket from both indexes. The limiter is NOT released
       // here — see `limiterSweep` for why releasing it on disconnect handed
       // the user a fresh budget on every reconnect.

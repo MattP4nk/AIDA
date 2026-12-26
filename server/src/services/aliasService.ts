@@ -278,6 +278,13 @@ export default class AliasService {
     const cooldownKey = `${observerId}:${alias.id}`;
     const waitUntil = this.revealCooldowns.get(cooldownKey) ?? 0;
     if (waitUntil > Date.now()) {
+      // A wait kept after a SUCCESS means an overlapping attempt just revealed
+      // it: say so, not "went cold" (review 16). One read, only on this path.
+      const nowKnown = await this.prisma.playerAlias.findFirst({
+        where: { id: alias.id, revealedBy: { has: observerId } },
+        select: { id: true },
+      });
+      if (nowKnown) return { success: false, message: `You already know this is ${alias.user.username}.` };
       const minutes = Math.ceil((waitUntil - Date.now()) / 60000);
       return { success: false, message: `Your last lead on "${alias.aliasName}" went cold. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.` };
     }
@@ -329,9 +336,10 @@ export default class AliasService {
         };
       }
 
-      // Reveal successful
-      await this.prisma.playerAlias.update({
-        where: { id: alias.id },
+      // Reveal successful. The write refuses a second copy itself — the wait
+      // is in memory and per process; the database is the one owner (review 16).
+      await this.prisma.playerAlias.updateMany({
+        where: { id: alias.id, NOT: { revealedBy: { has: observerId } } },
         data: { revealedBy: { push: observerId } },
       });
       keepWait = true;

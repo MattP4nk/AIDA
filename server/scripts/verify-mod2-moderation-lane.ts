@@ -25,6 +25,7 @@
  * Run: npx tsx scripts/verify-mod2-moderation-lane.ts
  */
 import "reflect-metadata";
+import { keyed } from "./lib/moderation-reply";
 
 let pass = 0, fail = 0;
 function check(n: string, ok: boolean, d = "") {
@@ -62,7 +63,12 @@ async function main() {
     const system = body.messages.find((m: any) => m.role === "system")?.content ?? "";
     const user = body.messages.find((m: any) => m.role === "user")?.content ?? "";
     calls.push({ model: body.model, temperature: body.options?.temperature, system, user });
-    if (system.startsWith("You moderate messages")) return reply('{"safe": true, "reason": null}');
+    // A real moderation prompt names its verdict key; the cache probe below
+    // only borrows the prefix, so its reply stays as written.
+    if (system.startsWith("You moderate messages")) {
+      const verdict = '{"safe": true, "reason": null}';
+      return reply(/Use exactly the key/.test(system) ? keyed(system, verdict) : verdict);
+    }
     // Generation: held open until the harness releases it.
     await new Promise<void>((resolve) => held.push(resolve));
     return reply("generated text");

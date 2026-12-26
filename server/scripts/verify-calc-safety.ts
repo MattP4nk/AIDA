@@ -172,6 +172,12 @@ console.log("\nC6 — `set` stores as typed, `=` calculates, calc's name rule ho
   check("ordinary numbers are numbers: 0.50, 1.0, 1e3, .5, 0, 15 digits (calc can use them)",
     decimals.every((o) => o.ok) && val("rate * 2") === "1" && val("one + 1") === "2" && val("k") === "1000" && val("half + half") === "1" && val("zero + 1") === "1" && val("safe - 1") === "900719925474098",
     JSON.stringify(["rate * 2", "one + 1", "k", "half + half", "zero + 1", "safe - 1"].map(val)));
+  // Review 16: review 15 counted EVERY digit, so an exact 16-digit whole
+  // number and a tiny decimal became text.
+  const exactLong = [await set("e15", "1000000000000000"), await set("tiny", "0.0000000000000001"), await set("max", "9007199254740991")];
+  check("exact long numbers stay numbers: 1000000000000000, 0.0000000000000001, 2^53-1",
+    exactLong.every((o) => o.ok) && val("e15 * 2") === "2000000000000000" && engine.getVariable("tiny")?.value === 1e-16 && val("max - 1") === "9007199254740990",
+    JSON.stringify(["e15 * 2", "tiny", "max - 1"].map(val)));
   const over = [await set("big", "9007199254740993"), await set("inf", "1e999"), await set("phone", "+15551234567"), await set("idf", "12345678901234567890.0"), await set("plus", "+5")];
   check("identifiers Number() would change stay text: 16+ digits (with or without .0), an overflowing exponent, a leading + (review 15)",
     over.every((o) => o.ok) && val("big") === '"9007199254740993"' && val("inf") === '"1e999"' && val("phone") === '"+15551234567"' && val("idf") === '"12345678901234567890.0"' && val("plus") === '"+5"',

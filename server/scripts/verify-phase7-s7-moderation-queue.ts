@@ -23,6 +23,7 @@ import { deleteFixtureUsers } from "./lib/delete-fixture-user";
 import "reflect-metadata";
 import { PrismaClient } from "@prisma/client";
 import { stripComments } from "./lib/strip-comments";
+import { keyed } from "./lib/moderation-reply";
 
 const prisma = new PrismaClient();
 
@@ -120,7 +121,7 @@ async function main() {
     ai.queueModerationRecheck("some content", () => {}, esc.fn);
     await new Promise((r) => setTimeout(r, 50)); // deferred through a dynamic import
     check("queued as critical", q().length === 1 && q()[0].critical === true);
-    await q()[0].onSuccess('{"safe": "maybe"}');
+    await q()[0].onSuccess(keyed(q()[0].systemPrompt, '{"safe": "maybe"}'));
     check("escalated as illegible", esc.calls.some((c) => c.includes("illegible")), JSON.stringify(esc.calls));
   }
 
@@ -136,7 +137,7 @@ async function main() {
     const esc = spy();
     ai.queueModerationRecheck("some content", () => { throw new Error("hide action blew up"); }, esc.fn);
     await new Promise((r) => setTimeout(r, 50));
-    await q()[0].onSuccess('{"safe": false, "reason": "hate speech"}');
+    await q()[0].onSuccess(keyed(q()[0].systemPrompt, '{"safe": false, "reason": "hate speech"}'));
     ai.logger = realLogger;
 
     check("reported at error level", errors.some((m) => m.includes("hide/notify action FAILED")));
@@ -278,7 +279,7 @@ async function main() {
       check("PRECONDITION: re-check queued", !!entry);
       if (!entry) throw new Error("S7-11 precondition failed — stopping this section (see the FAIL above)");
       // Deliver the re-check's answer the way S7-5 does: the entry's onSuccess.
-      await entry.onSuccess('{"safe": false, "reason": "hate speech"}');
+      await entry.onSuccess(keyed(entry.systemPrompt, '{"safe": false, "reason": "hate speech"}'));
       check("a re-check's failed hide is filed exactly once, naming the verdict",
         esc.calls.length === 1 && esc.calls[0]!.includes("judged unsafe (hate speech)"), JSON.stringify(esc.calls));
     } catch (err) {

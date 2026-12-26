@@ -12,17 +12,23 @@ import logger from "../../logger";
  *  - a leading zero (`0042`, `02134`) — the zeros would go;
  *  - a leading `+` (`+15551234567`, a phone number) — the `+` would go
  *    (review 15);
- *  - more than 15 digits before any exponent (a 20-digit id, with or without
- *    `.0`) — past what a double holds exactly, the last digits would go.
+ *  - a whole number past 2^53, or any other form with more than 15
+ *    SIGNIFICANT digits (a 20-digit id, with or without `.0`) — past what a
+ *    double holds exactly, the last digits would go. Leading zeros do not
+ *    count (`0.0000000000000001` is a number), and a whole number up to 2^53
+ *    is exact however long (`1000000000000000`) — review 15 counted every
+ *    digit and turned both into text (review 16).
  * Review 13 asked for "reads back exactly as typed", which also made `0.50`
  * and `1.0` text, so `calc rate * 2` refused them (review 14).
  */
 function isPlainNumber(v: string): boolean {
   if (!/^-?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(v)) return false;
   if (/^-?0\d/.test(v)) return false;
-  const mantissaDigits = v.split(/e/i)[0]!.replace(/\D/g, "").length;
-  if (mantissaDigits > 15) return false;
-  return Number.isFinite(Number(v));
+  const n = Number(v);
+  if (!Number.isFinite(n)) return false;
+  if (/^-?\d+$/.test(v)) return Number.isSafeInteger(n);
+  const significant = v.split(/e/i)[0]!.replace(/\D/g, "").replace(/^0+/, "").replace(/0+$/, "");
+  return significant.length <= 15;
 }
 
 export class MathCommandsModule implements CommandModule {

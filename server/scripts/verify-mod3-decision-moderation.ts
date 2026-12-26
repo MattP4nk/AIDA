@@ -37,6 +37,7 @@ import "reflect-metadata";
 import { PrismaClient } from "@prisma/client";
 import { deleteFixtureUsers } from "./lib/delete-fixture-user";
 import { freeIp } from "./lib/free-ip";
+import { keyed } from "./lib/moderation-reply";
 
 const prisma = new PrismaClient();
 let pass = 0, fail = 0;
@@ -275,7 +276,7 @@ async function main() {
       // A chat model's `review` key is not honoured: it cannot soften its own "unsafe".
       ai.moderationApi = "chat";
       const realGen2 = ai.generateResponse;
-      ai.generateResponse = async () => ({ success: true, response: '{"safe": false, "reason": "spam", "review": true}' });
+      ai.generateResponse = async (_p: string, sys?: string) => ({ success: true, response: keyed(sys, '{"safe": false, "reason": "spam", "review": true}') });
       let got: string | undefined;
       try {
         ai.queueModerationRecheck("chat-mode re-check fixture", (v: any) => { got = v.verdict; }, async () => {});

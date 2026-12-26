@@ -63,6 +63,19 @@ export interface ToolDefinition {
    * ALIAS_NAME, the handle rule) — no spaces, no dots, so no sentence and no
    * address — and names built from them ("<username>'s Terminal"). The
    * Architect's own prompt carries those names already.
+   *
+   * KNOWN GAP, not chased route by route (maintainer decision, review 16):
+   * text the AI itself wrote — Architect reasoning, epoch titles, story arcs,
+   * mission titles — may paraphrase a post the writing run had read, and it
+   * reaches cleared tools (get_recent_events, get_current_epoch,
+   * get_story_arcs) and the Architect's own prompt. Reviews 15-16 found one
+   * such route each; closing them one at a time cannot end. What bounds it:
+   * an instruction has to survive the model's own rewording, and create_server
+   * builds only a hackable world server in a faction range (homes and training
+   * refused), name cut to 40 characters, security clamped 1-10, under the
+   * world-growth cap (past it, a draft an admin approves). New routes of this
+   * shape are this gap, not new findings. Closing the whole class would mean
+   * tainting every output of a run that read player text.
    */
   playerTextFree?: true;
 }

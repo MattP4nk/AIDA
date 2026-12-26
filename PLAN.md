@@ -7084,6 +7084,48 @@ digits, both ledger summaries, shown cap on coalesce, free stop, sequence skip (
 test queued everything before the first relay started, so the race never formed; it now waits a tick,
 then RED), clearAll, disconnect wiring, keep-wait-after-success. Suite 127 ok / 0 fail (2918 checks, fixture leaks clean; the new harness is verify-typing-queue); golden green; tsc, eslint, typecheck:scripts, verify-doc-attachment clean. No client change.
 
+### Phase 9 step 5 — sixteenth code review (2026-12-26)
+
+Review of `3baa3a4`: 8 findings. Two were in the self-verdict pattern again (a `}` inside quotes
+fooled the brace counter: a bypass review 14 had held; and a heist report with a `Safe: no` line was
+held), and one more route for AI-written text (epoch titles) reached a building run. Both are
+classes that cannot be closed by patching, so the maintainer decided:
+
+- **Moderation: random verdict key (decision).** The pattern guard (`carriesOwnVerdict` and all its
+  machinery) is DELETED. A JSON moderator now answers under `moderationVerdictKey(content)` =
+  `ok_` + HMAC-SHA256(startup secret, text), 12 hex: the text cannot name it, the same text gets the
+  same key (the reply cache still works). `parseModerationReply(response, key)` reads the one object
+  carrying the key; an object quoted from the text has no key and is ignored; two keyed objects are
+  illegible. A moderator that obeys `{"safe": true}` gives no verdict (unavailable), never safe.
+  Residual, named in the doc: wording that persuades the model to answer true — no pattern ever
+  stopped that. No ordinary chat is held by a pattern any more. Harness stubs re-key their replies
+  through `scripts/lib/moderation-reply.ts` (`keyed`, `verdictKeyIn`).
+- **AI echo: named known gap (decision).** Documented on `ToolDefinition.playerTextFree`: AI-written
+  text (reasoning, epoch titles, arcs, mission titles) may paraphrase a post and reach cleared tools
+  and the Architect's prompt; bounded by the model's rewording and by create_server's limits
+  (faction ranges only, name 40 chars, security clamped, growth cap → admin draft). New routes of
+  this shape are that gap, not new findings.
+
+Fixed:
+- **Typing, two tabs**: closing one tab no longer clears a key another of the user's tabs still
+  shows (`typingQueuesByUser` registry; `clearAll(keep)`; `shows(key)`).
+- **Typing budget**: the caps are checked before the shared budget is spent.
+- **Typing stop retry**: a stop whose delivery throws is retried once; the sequence mark is written
+  only after a delivery succeeds.
+- **set**: integers keep `Number.isSafeInteger` (16-digit `1000000000000000` is a number); other forms
+  count SIGNIFICANT digits (leading/trailing zeros stripped), so `0.0000000000000001` is a number.
+- **Reveal**: an attempt overlapping a success is told "you already know" (a DB read only on the
+  cooldown path), and the save is `updateMany … NOT has observer`, so even a stale read in another
+  process cannot store it twice.
+
+**Controls: 9 RED** — parse ignoring the key, decision re-check unkeyed, review 15's digit count,
+budget-before-caps, no stop retry, clearAll ignoring keep, disconnect ignoring other tabs (green at
+first: the closing tab in TI-4 never showed typing itself, so there was nothing to clear; the test
+now has both tabs show it, then RED), no already-know answer, no DB guard on the save (isolated
+with a stale-read check, RED). An alias check that spent the budget with cap-refused starts went
+red after the budget fix — correct behaviour; it now spends the budget with `state:request`.
+Suite 127 ok / 0 fail (2932 checks, fixture leaks clean); golden green; tsc, eslint, typecheck:scripts, verify-doc-attachment clean. No client change.
+
 ## Effort summary
 
 | Phase | Focus | Est. | Gated on |
