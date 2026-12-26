@@ -240,7 +240,7 @@
             // By id alone: the handler reads only args[1]. The name sent after
             // it was never read, and went unquoted ("The Architect").
             const response = await terminalService.executeCommand(
-                `chat history ${contactId}`,
+                `chat history ${quoteText(contactId)}`,
             );
 
             if (response.success && response.data?.messages) {
@@ -353,7 +353,7 @@
         if (!reason || !reason.trim()) return;
         try {
             const response = await terminalService.executeCommand(
-                `mail report ${messageId} ${quoteText(reason.trim())}`,
+                `mail report ${quoteText(messageId)} ${quoteText(reason.trim())}`,
             );
             if (response.success) {
                 error = ""; // clear any existing error

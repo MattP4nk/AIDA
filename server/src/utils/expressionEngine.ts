@@ -125,12 +125,13 @@ export class ExpressionEngine {
   } {
     const cleanExpr = this.preprocessExpression(expression);
 
-    // Handle string literals
-    if (
-      (cleanExpr.startsWith('"') && cleanExpr.endsWith('"')) ||
-      (cleanExpr.startsWith("'") && cleanExpr.endsWith("'"))
-    ) {
-      return { value: cleanExpr.slice(1, -1), type: "string" };
+    // ONE string literal — no quote of its kind inside. Any line that started
+    // and ended with a quote was taken whole: `"Hello " + "Alice"` answered
+    // itself, and `"hello" == "world"` (the help's own example) was a string
+    // (code review 2026-12-26).
+    const literal = /^"([^"]*)"$/.exec(cleanExpr) ?? /^'([^']*)'$/.exec(cleanExpr);
+    if (literal) {
+      return { value: literal[1], type: "string" };
     }
 
     // Handle boolean literals
@@ -303,43 +304,9 @@ export class ExpressionEngine {
     return { value: result, type: "string" };
   }
 
-  /**
-   * Safe mathematical evaluation using Function constructor
-   */
+  /** Arithmetic on numbers only — see evaluateArithmetic. */
   private safeMathEval(expression: string): number {
-    // Replace mathematical functions
-    const safeExpr = expression
-      .replace(/\bsin\b/g, "Math.sin")
-      .replace(/\bcos\b/g, "Math.cos")
-      .replace(/\btan\b/g, "Math.tan")
-      .replace(/\basin\b/g, "Math.asin")
-      .replace(/\bacos\b/g, "Math.acos")
-      .replace(/\batan\b/g, "Math.atan")
-      .replace(/\batan2\b/g, "Math.atan2")
-      .replace(/\bsqrt\b/g, "Math.sqrt")
-      .replace(/\babs\b/g, "Math.abs")
-      .replace(/\bfloor\b/g, "Math.floor")
-      .replace(/\bceil\b/g, "Math.ceil")
-      .replace(/\bround\b/g, "Math.round")
-      .replace(/\blog\b/g, "Math.log")
-      .replace(/\blog10\b/g, "Math.log10")
-      .replace(/\blog2\b/g, "Math.log2")
-      .replace(/\bexp\b/g, "Math.exp")
-      .replace(/\bpow\b/g, "Math.pow")
-      .replace(/\bmin\b/g, "Math.min")
-      .replace(/\bmax\b/g, "Math.max")
-      .replace(/\brandom\b/g, "Math.random");
-
-    // Validate expression contains only safe characters
-    if (!/^[0-9+\-*/().\s,Math\w]+$/.test(safeExpr)) {
-      throw new Error("Invalid mathematical expression");
-    }
-
-    try {
-      return Function(`"use strict"; return (${safeExpr})`)();
-    } catch (error) {
-      throw new Error("Mathematical evaluation failed");
-    }
+    return evaluateArithmetic(expression);
   }
 
   /**
@@ -511,4 +478,95 @@ Examples:
   calc x > 5 && y < 30        → true
   calc random() * 100         → Random 0-100`;
   }
+}
+
+/**
+ * The functions calc knows, by name — looked up as own keys only, so
+ * `constructor` or `__proto__` is an unknown name, not Object's member.
+ */
+const MATH_FUNCTIONS: Readonly<Record<string, (...xs: number[]) => number>> = {
+  sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan, atan2: Math.atan2,
+  sqrt: Math.sqrt, abs: Math.abs, floor: Math.floor, ceil: Math.ceil, round: Math.round,
+  log: Math.log, log10: Math.log10, log2: Math.log2, exp: Math.exp, pow: Math.pow,
+  min: Math.min, max: Math.max, random: Math.random,
+};
+
+/**
+ * Evaluate arithmetic — numbers, `+ - * / **`, parentheses, unary signs,
+ * `true`/`false` (1/0, as before), Infinity/NaN and MATH_FUNCTIONS calls — by parsing it.
+ *
+ * It replaced `Function("return (" + expr + ")")()` guarded by a character
+ * allowlist that admitted every letter, dot and parenthesis (code review
+ * 2026-12-26): `calc process.exit()` stopped the game server, and
+ * `process.mainModule.require(String.fromCharCode(…))` loaded any module.
+ * Nothing a player types is ever run as code here; any other word is an error.
+ */
+export function evaluateArithmetic(expression: string): number {
+  const tokens: string[] = [];
+  const re = /\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_]\w*)|(\*\*|[-+*/(),]))/y;
+  let at = 0;
+  while (at < expression.length) {
+    if (/^\s*$/.test(expression.slice(at))) break;
+    re.lastIndex = at;
+    const m = re.exec(expression);
+    if (!m) throw new Error("Invalid mathematical expression");
+    tokens.push(m[1] ?? m[2] ?? m[3]!);
+    at = re.lastIndex;
+  }
+  let i = 0;
+  const peek = () => tokens[i];
+  const take = (t: string) => {
+    if (tokens[i] !== t) throw new Error("Invalid mathematical expression");
+    i++;
+  };
+  // sum := product (("+" | "-") product)*
+  const sum = (): number => {
+    let v = product();
+    while (peek() === "+" || peek() === "-") v = tokens[i++] === "+" ? v + product() : v - product();
+    return v;
+  };
+  // product := unary (("*" | "/") unary)*
+  const product = (): number => {
+    let v = unary();
+    while (peek() === "*" || peek() === "/") v = tokens[i++] === "*" ? v * unary() : v / unary();
+    return v;
+  };
+  // unary := ("-" | "+") unary | power   (so -2**2 is -(2**2))
+  const unary = (): number => {
+    if (peek() === "-") { i++; return -unary(); }
+    if (peek() === "+") { i++; return +unary(); }
+    return power();
+  };
+  // power := primary ("**" unary)?   (right-associative)
+  const power = (): number => {
+    const base = primary();
+    if (peek() !== "**") return base;
+    i++;
+    return base ** unary();
+  };
+  const primary = (): number => {
+    const t = tokens[i++];
+    if (t === undefined) throw new Error("Invalid mathematical expression");
+    if (t === "(") { const v = sum(); take(")"); return v; }
+    if (/^[\d.]/.test(t)) return Number(t);
+    if (t === "true") return 1;
+    if (t === "false") return 0;
+    // A stored result (`x = 1/0`) is substituted back as its text.
+    if (t === "Infinity") return Infinity;
+    if (t === "NaN") return NaN;
+    if (/^[A-Za-z_]/.test(t) && Object.hasOwn(MATH_FUNCTIONS, t)) {
+      take("(");
+      const args: number[] = [];
+      if (peek() !== ")") {
+        args.push(sum());
+        while (peek() === ",") { i++; args.push(sum()); }
+      }
+      take(")");
+      return MATH_FUNCTIONS[t]!(...args);
+    }
+    throw new Error(`Unknown name in expression: ${t}`);
+  };
+  const v = sum();
+  if (i !== tokens.length) throw new Error("Invalid mathematical expression");
+  return v;
 }

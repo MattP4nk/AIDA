@@ -61,7 +61,7 @@ const SEND_WITH_ARGS = new Set(["msg", "message", "dm", "mail"]);
 
 export function resolveDialogCommand(
   command: string,
-): { dialog: DialogName; data?: { command: string[] } } | null {
+): { dialog: DialogName; data?: { command: string[]; line: string } } | null {
   const cmdParts = command.trim().split(/\s+/);
   // Own keys only: a plain object answers `constructor` / `__proto__` with
   // Object's own members, which routed to `{ dialog: undefined }` and left the
@@ -70,7 +70,9 @@ export function resolveDialogCommand(
   if (!Object.prototype.hasOwnProperty.call(DIALOG_COMMANDS, name)) return null;
   if (SEND_WITH_ARGS.has(name) && cmdParts.length > 1) return null;
   const route = DIALOG_COMMANDS[name]!;
-  return route.passCommand ? { dialog: route.dialog, data: { command: cmdParts } } : { dialog: route.dialog };
+  // `line`: the command as typed — a dialog that runs it sends that, not its
+  // words rejoined (that collapsed the spacing inside quoted text).
+  return route.passCommand ? { dialog: route.dialog, data: { command: cmdParts, line: command.trim() } } : { dialog: route.dialog };
 }
 
 /** Which conversation the chat dialog should open on. */

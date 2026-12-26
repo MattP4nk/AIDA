@@ -49,6 +49,9 @@ async function main() {
   const forums = getService<any>(TOKENS.FORUM_SERVICE);
 
   const tag = `__feed_probe_${process.pid}`;
+  // Handles meet the forum handle rule (3-20 of [A-Za-z0-9_-]); the tag is
+  // too long to be one.
+  const hp = `fp${process.pid.toString(36)}`;
   const madeForums: string[] = [];
   let userId: string | null = null;
 
@@ -86,10 +89,10 @@ async function main() {
 
     await prisma.forumMember.createMany({
       data: [
-        { userId: user.id, forumId: ok.id, handle: `${tag}_h1` },
-        { userId: user.id, forumId: banned.id, handle: `${tag}_h2`, isBanned: true },
-        { userId: user.id, forumId: inactive.id, handle: `${tag}_h3` },
-        { userId: user.id, forumId: proxied.id, handle: `${tag}_h4` },
+        { userId: user.id, forumId: ok.id, handle: `${hp}_h1` },
+        { userId: user.id, forumId: banned.id, handle: `${hp}_h2`, isBanned: true },
+        { userId: user.id, forumId: inactive.id, handle: `${hp}_h3` },
+        { userId: user.id, forumId: proxied.id, handle: `${hp}_h4` },
       ],
     });
 
@@ -162,10 +165,10 @@ async function main() {
           data: { isAdmin: true },
         });
         await prisma.forumMember.create({
-          data: { userId: victim.id, forumId: ok.id, handle: `${tag}_vh` },
+          data: { userId: victim.id, forumId: ok.id, handle: `${hp}_vh` },
         });
 
-        await forums.moderation.banMember(user.id, ok.id, `${tag}_vh`);
+        await forums.moderation.banMember(user.id, ok.id, `${hp}_vh`);
 
         check(
           "PRECONDITION: the ban was recorded",
@@ -194,7 +197,7 @@ async function main() {
 
         // ── The other direction ──────────────────────────────────────
         joined.length = 0;
-        await forums.moderation.unbanMember(user.id, ok.id, `${tag}_vh`);
+        await forums.moderation.unbanMember(user.id, ok.id, `${hp}_vh`);
         check(
           "PRECONDITION: the unban was recorded",
           (await prisma.forumMember.findUnique({
@@ -282,7 +285,7 @@ async function main() {
           ],
         });
 
-        await forums.access.registerForumAccount(joiner.id, ok.id, `${tag}_jh`);
+        await forums.access.registerForumAccount(joiner.id, ok.id, `${hp}_jh`);
         check(
           "POSITIVE CONTROL: registering on an ordinary forum DOES join the room",
           joined.some((j) => j.room === `forum:${ok.id}` && j.from === `user:${joiner.id}`),
@@ -296,7 +299,7 @@ async function main() {
         joined.length = 0;
         let proxyErr: any = null;
         try {
-          await forums.access.registerForumAccount(joiner.id, proxied.id, `${tag}_jp`);
+          await forums.access.registerForumAccount(joiner.id, proxied.id, `${hp}_jp`);
         } catch (e) { proxyErr = e; }
         check(
           "registering on a requiresProxy forum without a proxy is refused",
@@ -318,7 +321,7 @@ async function main() {
 
         // Even with a membership forced into place, the feed predicate holds.
         await prisma.forumMember.create({
-          data: { userId: joiner.id, forumId: proxied.id, handle: `${tag}_jf` },
+          data: { userId: joiner.id, forumId: proxied.id, handle: `${hp}_jf` },
         });
         check(
           "and the live feed still excludes it even if a membership exists",
@@ -336,7 +339,7 @@ async function main() {
         await prisma.forum.update({ where: { id: undiscovered.id }, data: { securityLevel: 3 } });
         let discErr: any = null;
         try {
-          await forums.access.registerForumAccount(joiner.id, undiscovered.id, `${tag}_ju`);
+          await forums.access.registerForumAccount(joiner.id, undiscovered.id, `${hp}_ju`);
         } catch (e) { discErr = e; }
         const leaked = await prisma.forumDiscovery.count({ where: { userId: joiner.id, forumId: undiscovered.id } })
           + await prisma.forumMember.count({ where: { userId: joiner.id, forumId: undiscovered.id } });
@@ -353,7 +356,7 @@ async function main() {
         const inReach = await mkForum("inreach", true);
         let reachErr: any = null;
         try {
-          await forums.access.registerForumAccount(joiner.id, inReach.id, `${tag}_jr`);
+          await forums.access.registerForumAccount(joiner.id, inReach.id, `${hp}_jr`);
         } catch (e) { reachErr = e; }
         const how = await prisma.forumDiscovery.findFirst({ where: { userId: joiner.id, forumId: inReach.id }, select: { method: true } });
         check(

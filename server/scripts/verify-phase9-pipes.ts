@@ -59,7 +59,7 @@ async function main() {
       { command: "cat", args: ["a b.txt"] }, { command: "grep", args: ["-i", "x y"] }, { command: "wc", args: ["-l"] }] } }),
     show(plan(`CAT "a b.txt" | grep -i 'x y' | wc -l`)));
   check("> and >> are the last stage's stdout; < the first stage's stdin",
-    eq(plan("echo hi > notes.txt"), { kind: "pipeline", plan: { stages: [{ command: "echo", args: ["hi"] }], stdout: { path: "notes.txt", append: false } } })
+    eq(plan("echo hi > notes.txt"), { kind: "pipeline", plan: { stages: [{ command: "echo", args: ["hi"], textFrom: 0 }], stdout: { path: "notes.txt", append: false } } })
       && eq(plan("sort < in.txt | uniq >> out.txt"), { kind: "pipeline", plan: { stages: [{ command: "sort", args: [] }, { command: "uniq", args: [] }], stdinPath: "in.txt", stdout: { path: "out.txt", append: true } } }),
     show(plan("sort < in.txt | uniq >> out.txt")));
   check("raw text: `msg` keeps | as words of the message",
@@ -98,6 +98,14 @@ async function main() {
       && eq(args(`forum reply general p1 "yes" 'no'`), ["reply", "general", "p1", "yes", "'no'"])
       && eq(plan(`msg bob "hello there" --encrypt`), { kind: "command", command: "msg", args: ["bob", "hello there"], flags: { "--encrypt": true }, textFrom: 1 }),
     show([args(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), args(`forum reply general p1 "yes" 'no'`)]));
+  // The dialogs quote every value, ids included (quoteText, ninth review
+  // 2026-12-26): each id must reach the handler bare, whatever the layout.
+  check("ids the dialogs quote reach the handler unquoted — forum read/access/vote/reply, mail read/report, chat history",
+    eq(args(`forum read "general" "p1"`), ["read", "general", "p1"]) && eq(args(`forum access "general"`), ["access", "general"])
+      && eq(args(`forum vote "general" "p1" up`), ["vote", "general", "p1", "up"]) && eq(args(`forum reply "general" "p1" "hi there"`), ["reply", "general", "p1", "hi there"])
+      && eq(args(`forum search "general" "a b"`), ["search", "general", "a b"]) && eq(args(`mail read "m1"`), ["read", "m1"])
+      && eq(args(`mail report "m1" "spam bot"`), ["report", "m1", "spam bot"]) && eq(args(`chat history "c1"`), ["history", "c1"]),
+    show([args(`forum read "general" "p1"`), args(`mail report "m1" "spam bot"`), args(`chat history "c1"`)]));
   const cut = (l: string) => { const p = plan(l); return p.kind === "command" ? { args: p.args, flags: p.flags ?? {} } : `<${p.kind}>`; };
   check("raw text: a declared flag before the values is taken out into flags — the recipient, subject and title stay where the handler reads them (was: `msg -e bob \"hi\"` sent the quotes)",
     eq(cut(`msg -e bob "hello there"`), { args: ["bob", "hello there"], flags: { "-e": true } })
@@ -527,7 +535,12 @@ async function main() {
       ["CONTROL: a 501-character recipient in a later stage is still refused", refused(`echo x | msg ${"r".repeat(501)} hi`, /too long/)],
       ["CONTROL: a raw-text command with no free text (chat) caps every word", refused(`chat ${"c".repeat(501)}`, /too long/)],
       ["CONTROL: any other command caps every word (cat)", refused(`cat ${"f".repeat(501)}`, /too long/)],
-      ["CONTROL: any other command caps the word count (echo, 60 words)", refused(`echo ${words}`, /Too many/)],
+      ["CONTROL: any other command caps the word count (cat, 60 words)", refused(`cat ${words}`, /Too many/)],
+      // Ninth review: echo and upload's text is free text too (SHELL_TEXT_FROM).
+      ["echo: a quoted 600-character text, redirected", ok(`echo "${big}" > notes.txt`)],
+      ["echo: 60 words into a pipeline", ok(`echo ${words} | msg bob`)],
+      ["upload: a 600-character content after the file name", ok(`upload notes.txt "${big}"`)],
+      ["CONTROL: upload's file name is still capped", refused(`upload ${"f".repeat(501)} hi`, /too long/)],
       ["CONTROL: free text with a null byte is refused", refused(`msg bob a\0b`, /null/)],
       ["the line itself is still capped, and says so in numbers", refused(`msg bob ${"z".repeat(1000)}`, /1008 characters.*at most 1000/)],
     ];
@@ -758,6 +771,19 @@ async function main() {
     for (const [cmd, l] of L.RAW_TEXT_COMMANDS) {
       if (!entries.some((e) => e.cmd === cmd)) problems.push(`${cmd}: in RAW_TEXT_COMMANDS, not checked here — add its handler`);
       for (const f of [...declaredOf(l.flags), ...declaredOf(l.valueFlags)]) if (!flagsSeen.get(cmd)?.has(f)) problems.push(`${cmd}: declares the flag ${f}, no handler reads it`);
+    }
+    // Shell-parsed free text (SHELL_TEXT_FROM, ninth review): each index is
+    // where its handler's one join starts.
+    const shellText: Record<string, [string, string]> = { echo: ["systemCommands.ts", "handleEcho"], upload: ["fileCommands.ts", "handleUpload"] };
+    for (const [cmd, from] of L.SHELL_TEXT_FROM) {
+      const at = Object.hasOwn(shellText, cmd) ? shellText[cmd] : undefined;
+      if (!at) { problems.push(`${cmd}: in SHELL_TEXT_FROM, not checked here — add its handler`); continue; }
+      const m = methodOf(at[0], at[1]);
+      if (!m) { problems.push(`${cmd}: no method ${at[1]}`); continue; }
+      if (dispatched(at[0], cmd) !== at[1]) problems.push(`${cmd}: \`case "${cmd}"\` dispatches to ${dispatched(at[0], cmd)}`);
+      const sites = sitesOf(at[0], m).filter((x) => ROOTS.has(x.root));
+      siteCount += sites.length;
+      if (sites.length !== 1 || sites[0]!.index !== from) problems.push(`${cmd}: declares free text from ${from}, the handler joins from ${sites.map((x) => x.index).join(",") || "nowhere"}`);
     }
     const adminSubs = entries.filter((e) => e.cmd === "admin").length;
     check(`each raw-text handler slices its free text where its layout says, and reads only declared flags (${entries.length} handlers, ${adminSubs} of them admin subcommands)`,

@@ -6744,6 +6744,50 @@ losing textFrom; old line message; ForumDialog report bare; chat history with th
 recipient unquoted; forum search bare), 0 restore failures. Suite 122 ok / 0 fail (2765
 checks, check-fixture-leaks clean); golden 23/0; svelte-check 0 errors / 25 warnings (baseline).
 
+### Phase 9 step 5 — ninth code review (2026-12-26)
+
+1 critical (pre-existing), 2 nits, 4 pre-existing. Maintainer: "do all of it" (finding 3 — a
+multi-word tag search matches nothing — kept as is: tags may hold spaces, so the exact phrase is
+the right query; the old first-word search dropped words silently).
+
+- **`calc` ran player input as JavaScript** (critical, pre-existing): `safeMathEval` was
+  `Function("return (" + expr + ")")()` behind a regex admitting `\w`, `.`, `(`, `)`.
+  `calc process.exit()` stopped the server for everyone; `process.mainModule.require(...)` was
+  remote code execution. Proven over the real socket before the fix (`calc process.version.length`
+  answered 8). Now `evaluateArithmetic`, a recursive-descent parser: numbers, `+ - * / **`,
+  parentheses, unary signs, `true`/`false`, `Infinity`/`NaN`, and `MATH_FUNCTIONS` by own key —
+  any other word is an error. Found alongside: the string-literal check took any line that started
+  and ended with a quote as ONE string, so calc's own help examples (`"Hello " + name`,
+  `"hello" == "world"`) answered themselves — now one literal only.
+- **Forum list advertised a search it refused** (nit, my last fix): `/` and its hint only inside
+  a forum.
+- **Forum lines typed in the terminal lost their spacing** (pre-existing): `resolveDialogCommand`
+  passes `data.line`; ForumDialog runs it with only the name made `forum`.
+- **A flag became the forum id** (pre-existing): `client/src/utils/forumNav.ts`
+  `forumNavigation` skips flags and unquotes ids, and runs only on `result.success` (the comment
+  said so; the code did not check). The wiring check's "name ends in Id" exception is gone: every
+  dialog value, ids included, is `quoteText` (the server unquotes quoted values).
+- **`echo`/`upload` text still capped per word** (pre-existing; my last harness asserted it as a
+  CONTROL): `SHELL_TEXT_FROM` gives them `textFrom`; P8 holds each index to its handler's join.
+- **Forum handles unvalidated** (pre-existing): `FORUM_HANDLE` — the username rule — checked first
+  in `registerForumAccount`; every seeded handle meets it.
+
+Harnesses: new `verify-calc-safety` (11: the help's arithmetic; 21 non-calc inputs refused with a
+planted global never called; `process.pid` not the pid; no `Function(`/`eval(`/`vm.run*` in 252
+server/client/shared files; the help's string examples). `verify-command-data` +7 (line exact,
+`/` gated, forumNavigation table, nav only on success, ids quoted, calc over the socket refused
+and still calculating). `verify-phase9-pipes` +5 (echo/upload free text, upload's name capped,
+quoted ids reach handlers bare, SHELL_TEXT_FROM in P8). `verify-fa-forum-access` +2 (bad handles
+refused; a valid one passes the rule). **15 controls RED** (Function back — in-process and on the
+dev server, which answered 8; `in` lookup; whole-line literal; eval planted in client; nav keeping
+flags; nav keeping quotes; `/` ungated; line rejoined in the route; a bare id; echo not free text;
+upload index drifting — P8; no handle rule; nav on failure; onMount rejoining), 0 restore failures.
+The first suite run failed `verify-forum-feed-access`: its fixture handles were built from
+`__feed_probe_<pid>`, over 20 characters, so the new rule refused them — the harness now uses a
+short `fp<pid>` handle prefix (cleanup had run: 0 leaked accounts, 0 leftover probe forums).
+Re-run: suite 123 ok / 0 fail (2790 checks, check-fixture-leaks clean); golden 23/0; svelte-check
+0 errors / 25 warnings (baseline).
+
 ---
 
 ## Effort summary

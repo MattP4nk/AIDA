@@ -28,6 +28,7 @@ import { deleteRegisteredUsers } from "./lib/fixture-users";
 import { runSocketCommand, replyText, type SocketCommandReply } from "./lib/socket-command";
 import { stripComments } from "./lib/strip-comments";
 import { quoteText } from "../../client/src/utils/quoteText";
+import { forumNavigation } from "../../client/src/utils/forumNav";
 
 const prisma = new PrismaClient();
 const BASE = "http://localhost:3001";
@@ -141,7 +142,7 @@ async function main() {
     check("ChatDialog loads its contacts with `chat`", /executeCommand\("chat"\)/.test(chat));
     check("ChatDialog no longer reads initialData", !/initialData/.test(chat));
     check("MailDialog decrypts with `mail decrypt`, not `crack`",
-      /mail decrypt \$\{messageId\}/.test(mail) && !/`crack \$\{messageId\}`/.test(mail));
+      /mail decrypt \$\{quoteText\(messageId\)\}/.test(mail) && !/`crack /.test(mail));
     check("MailDialog loads the same contacts with `chat`", /executeCommand\("chat"\)/.test(mail));
     check("and completes TO: from them on TAB",
       /on:keydown=\{completeRecipient\}/.test(mail) && /event\.key !== "Tab"/.test(mail) && /event\.preventDefault\(\)/.test(mail));
@@ -149,6 +150,33 @@ async function main() {
     check("the dialog focus trap leaves a Tab a field already handled",
       /case "Tab":\s*if \(event\.defaultPrevented\) break;/.test(dialog));
     check("ForumDialog runs the typed command", /initialData\?\.command/.test(forumSrc) && !/initialData\?\.forumId/.test(forumSrc));
+    // Ninth review 2026-12-26: rebuilt from its words, the typed line lost
+    // the spacing inside quoted text.
+    const spaced = `forums reply f p1 "col1    col2"  end`;
+    check("the forum route carries the line exactly as typed, spacing included", resolveDialogCommand(spaced)?.data?.line === spaced.trim(),
+      JSON.stringify(resolveDialogCommand(spaced)?.data));
+    check("ForumDialog runs that line, only its name made `forum` (was: its words rejoined)",
+      /runCommand\(line\.replace\(\/\^\\S\+\/, "forum"\)\)/.test(forumSrc) && !/typed\.slice\(1\)\]\.join/.test(forumSrc));
+    check("the forum list offers no search — a search is within a forum (`/` and its hint were there, every search refused)",
+      /case "\/":\s*if \(nav\.forumId\)/.test(forumSrc) && /return "\[S\]can \[F\]orums \[ESC\]Close \[:\]Cmd";/.test(forumSrc));
+    // Where a command leaves the dialog: forumNavigation (client/src/utils/forumNav.ts).
+    const navs: Array<[string, ReturnType<typeof forumNavigation>]> = [
+      ["forum access general", { forumId: "general", postId: "" }],
+      ["forum access --proxy general", { forumId: "general", postId: "" }],
+      ["forum --proxy access general", { forumId: "general", postId: "" }],
+      [`forum read "general" "p1"`, { forumId: "general", postId: "p1" }],
+      ["forum READ general p1", { forumId: "general", postId: "p1" }],
+      ["forum scan --proxy", { forumId: "", postId: "" }],
+      ["forum", { forumId: "", postId: "" }],
+      ["forum search general x", null],
+      ["forum access", null],
+      ["mail read 5", null],
+    ];
+    const navBad = navs.filter(([c, want]) => JSON.stringify(forumNavigation(c)) !== JSON.stringify(want)).map(([c]) => `${c} → ${JSON.stringify(forumNavigation(c))}`);
+    check("forum navigation reads the command's values: a flag is never the forum, a quoted id is unquoted (was: `access --proxy general` → forum \"--proxy\")",
+      navBad.length === 0, navBad.join(" | "));
+    check("ForumDialog navigates with it, and only when the command worked",
+      /if \(result\.success\) extractNavContext\(cmd\)/.test(forumSrc) && /forumNavigation\(cmd\)/.test(forumSrc));
   }
 
   // ── CD-3 the real wire ─────────────────────────────────────────────
@@ -279,6 +307,17 @@ async function main() {
       check("typed bare in the terminal: a 61-word message arrives whole (was: \"Too many arguments (max 50)\")",
         typed?.content === manyWords, JSON.stringify(typed?.content));
     }
+    // calc over the real wire (code review 2026-12-26): the engine ran what
+    // it was given as JavaScript — `calc process.exit()` stopped this server.
+    // A harmless read stands in: it answered 8, the length of Node's version.
+    {
+      const probe = await run(a, "calc process.version.length");
+      const text = JSON.stringify(probe.output);
+      check("`calc process.version.length` over the socket is an error, not the server's answer (was: 8)",
+        probe.success === false && /Cannot evaluate/.test(text), text);
+      const sum = await run(a, "calc sqrt(16) + pow(2,3)");
+      check("CONTROL: calc still calculates over the socket", JSON.stringify(sum.output).includes("12") && sum.success === true, JSON.stringify(sum.output));
+    }
     // The dialogs must really build their lines with it (the client is not run here).
     {
       const dlg = (f: string) => stripComments(readFileSync(`../client/src/components/${f}`, "utf8"), f);
@@ -289,13 +328,13 @@ async function main() {
       const handEscaped = [chatSrc, mailSrc, forumSrc].filter((x) => /replace\(\/"\/g/.test(x)).length;
       // EVERY value a dialog puts in a social command line (eighth review
       // 2026-12-26: five report/search/register/tag lines still went bare):
-      // text through quoteText, or an id, or a choice between string
-      // literals; a bare name is followed to its `const` and judged by what
-      // it holds. Anything else is text that may arrive changed.
+      // quoteText, or a choice between string literals; a bare name is
+      // followed to its `const` and judged by what it holds. Ids too (ninth
+      // review): "a name ending in Id" passed nav.forumId, which held a typed
+      // "--proxy".
       const judge = (expr: string, src: string, depth = 0): boolean => {
         const e = expr.trim();
         if (/^quoteText\([^]*\)$/.test(e)) return true;
-        if (/^[\w.]*Id$/.test(e)) return true; // an id, never typed text
         if (/^[^?]+\? "[^"]*" : "[^"]*"$/.test(e)) return true; // " --encrypt" or "", "up" or "down"
         const def = /^\w+$/.test(e) && depth < 3 ? new RegExp(`const ${e} = ([^;\\n]+);`).exec(src) : null;
         return def ? judge(def[1]!, src, depth + 1) : false;
@@ -304,7 +343,7 @@ async function main() {
         [...src!.matchAll(/`(?:msg|dm|message|mail|forum|chat|contact)\b[^`]*`/g)].map((m) => ({ f: f!, src: src!, line: m[0] })));
       const unquoted = lines.flatMap(({ f, src, line }) =>
         [...line.matchAll(/\$\{([^{}]*)\}/g)].filter((m) => !judge(m[1]!, src)).map((m) => `${f}: ${line} — \${${m[1]}}`));
-      check(`every value in the dialogs' ${lines.length} social command lines is quoteText(…), an id or a literal choice — no hand-rolled escaping left`,
+      check(`every value in the dialogs' ${lines.length} social command lines is quoteText(…) or a literal choice — ids included; no hand-rolled escaping left`,
         lines.length >= 20 && handEscaped === 0 && unquoted.length === 0,
         `hand-escaping files ${handEscaped}; ${lines.length} lines; unquoted ${JSON.stringify(unquoted)}`);
     }

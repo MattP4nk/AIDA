@@ -1,5 +1,6 @@
 <script lang="ts">
     import { quoteText } from "../utils/quoteText";
+    import { forumNavigation } from "../utils/forumNav";
     import { onMount, tick, createEventDispatcher } from "svelte";
     import AsciiDialog from "./AsciiDialog.svelte";
     import { terminalService } from "../services/terminal";
@@ -8,7 +9,7 @@
 
     export let visible: boolean = false;
     /** The command typed in the terminal (commandResult.ts DIALOG_COMMANDS). */
-    export let initialData: { command?: string[] } | null = null;
+    export let initialData: { command?: string[]; line?: string } | null = null;
 
     // ==================== EVENTS ====================
 
@@ -49,9 +50,12 @@
         // looked for `forumId` / `postId`, which nothing sent — the terminal
         // passes `{ command }` — so every forum command opened the index
         // (2026-12-22). runCommand sets the navigation from the command.
+        // The line as typed, the name aside (`forums` → `forum`): rebuilt from
+        // its words, `forum reply f p "a    b"` lost its spacing.
         const typed = initialData?.command;
-        if (typed && typed.length > 1) {
-            runCommand(["forum", ...typed.slice(1)].join(" "));
+        const line = initialData?.line;
+        if (typed && typed.length > 1 && line) {
+            runCommand(line.replace(/^\S+/, "forum"));
         } else {
             runCommand("forum");
         }
@@ -66,8 +70,9 @@
             const text = Array.isArray(result.output) ? result.output.join("\n") : String(result.output);
             outputLines = text.split("\n");
 
-            // Extract nav context from successful responses
-            extractNavContext(cmd, result);
+            // Navigate only on a command that worked: a refused `forum access
+            // x` left the dialog inside a forum that never opened.
+            if (result.success) extractNavContext(cmd);
         } catch {
             outputLines = ["ERROR: Command failed. Try again or press ESC."];
         } finally {
@@ -77,22 +82,12 @@
         }
     }
 
-    function extractNavContext(cmd: string, result: any) {
-        const parts = cmd.trim().split(/\s+/);
-        if (parts[0] !== "forum") return;
-        const sub = parts[1];
-
-        if (sub === "access" && parts[2]) {
-            nav.forumId = parts[2];
-            nav.postId = "";
-            nav.postTitle = "";
-        } else if (sub === "read" && parts[2] && parts[3]) {
-            nav.forumId = parts[2];
-            nav.postId = parts[3];
-        } else if (!sub || sub === "scan" || sub === "list") {
-            nav.forumId = "";
-            nav.postId = "";
-        }
+    function extractNavContext(cmd: string) {
+        const to = forumNavigation(cmd);
+        if (!to) return;
+        nav.forumId = to.forumId;
+        nav.postId = to.postId;
+        if (!to.postId) nav.postTitle = "";
     }
 
     function scrollToBottom() {
@@ -132,9 +127,9 @@
                 mode = "browse";
                 return;
             }
-            await runCommand(`forum reply ${nav.forumId} ${nav.postId} ${quoteText(val)}`);
+            await runCommand(`forum reply ${quoteText(nav.forumId)} ${quoteText(nav.postId)} ${quoteText(val)}`);
             // Refresh post to show new reply
-            await runCommand(`forum read ${nav.forumId} ${nav.postId}`);
+            await runCommand(`forum read ${quoteText(nav.forumId)} ${quoteText(nav.postId)}`);
             mode = "browse";
         } else if (inputAction === "post") {
             if (!nav.forumId) {
@@ -151,8 +146,8 @@
                 return;
             }
             // Step 2: got content, submit
-            await runCommand(`forum post ${nav.forumId} ${quoteText(inputStash)} ${quoteText(val)}`);
-            await runCommand(`forum access ${nav.forumId}`);
+            await runCommand(`forum post ${quoteText(nav.forumId)} ${quoteText(inputStash)} ${quoteText(val)}`);
+            await runCommand(`forum access ${quoteText(nav.forumId)}`);
             mode = "browse";
         } else if (inputAction === "search") {
             // A search is within one forum: from the forum list, `forum search
@@ -162,7 +157,7 @@
                 mode = "browse";
                 return;
             }
-            await runCommand(`forum search ${nav.forumId} ${quoteText(val)}`);
+            await runCommand(`forum search ${quoteText(nav.forumId)} ${quoteText(val)}`);
             mode = "browse";
         } else if (inputAction === "register") {
             if (!nav.forumId) {
@@ -170,24 +165,24 @@
                 mode = "browse";
                 return;
             }
-            await runCommand(`forum register ${nav.forumId} ${quoteText(val)}`);
+            await runCommand(`forum register ${quoteText(nav.forumId)} ${quoteText(val)}`);
             mode = "browse";
         } else if (inputAction === "vote") {
             // val should be "up" or "down"
             const dir = val.toLowerCase().startsWith("u") ? "up" : "down";
             if (nav.postId) {
-                await runCommand(`forum vote ${nav.forumId} ${nav.postId} ${dir}`);
-                await runCommand(`forum read ${nav.forumId} ${nav.postId}`);
+                await runCommand(`forum vote ${quoteText(nav.forumId)} ${quoteText(nav.postId)} ${dir}`);
+                await runCommand(`forum read ${quoteText(nav.forumId)} ${quoteText(nav.postId)}`);
             }
             mode = "browse";
         } else if (inputAction === "report") {
             if (nav.postId) {
-                await runCommand(`forum report ${nav.forumId} ${nav.postId} ${quoteText(val)}`);
+                await runCommand(`forum report ${quoteText(nav.forumId)} ${quoteText(nav.postId)} ${quoteText(val)}`);
             }
             mode = "browse";
         } else if (inputAction === "tag") {
             if (nav.forumId) {
-                await runCommand(`forum tag ${nav.forumId} ${quoteText(val)}`);
+                await runCommand(`forum tag ${quoteText(nav.forumId)} ${quoteText(val)}`);
             }
             mode = "browse";
         } else if (inputAction === "command") {
@@ -224,7 +219,7 @@
                     // Back to forum threads
                     nav.postId = "";
                     nav.postTitle = "";
-                    if (nav.forumId) runCommand(`forum access ${nav.forumId}`);
+                    if (nav.forumId) runCommand(`forum access ${quoteText(nav.forumId)}`);
                 } else if (nav.forumId) {
                     // Back to forum list
                     nav.forumId = "";
@@ -249,8 +244,11 @@
                 }
                 break;
             case "/":
-                event.preventDefault();
-                startInput("search", "SEARCH >");
+                // A search is within one forum (see submitInput).
+                if (nav.forumId) {
+                    event.preventDefault();
+                    startInput("search", "SEARCH >");
+                }
                 break;
             case "v":
             case "V":
@@ -287,7 +285,7 @@
             case "M":
                 if (nav.forumId) {
                     event.preventDefault();
-                    runCommand(`forum members ${nav.forumId}`);
+                    runCommand(`forum members ${quoteText(nav.forumId)}`);
                 }
                 break;
             case "f":
@@ -329,7 +327,7 @@
         if (mode !== "browse") return "[ENTER] Submit  [ESC] Cancel";
         if (nav.postId) return "[R]eply [V]ote [!]Report [ESC]Back [/]Search [:]Cmd";
         if (nav.forumId) return "[N]ew post [J]oin [M]embers [T]ag [/]Search [ESC]Back [:]Cmd";
-        return "[S]can [F]orums [/]Search [ESC]Close [:]Cmd";
+        return "[S]can [F]orums [ESC]Close [:]Cmd";
     }
 </script>
 

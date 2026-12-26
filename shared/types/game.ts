@@ -61,7 +61,8 @@ export interface PipelinePlan {
   /**
    * A raw-text stage's `flags`: see Command.flags. Its `textFrom`: where its
    * free text starts in `args` (server/src/services/shell/lineSyntax.ts
-   * RawWalk) — absent for any other command, all of whose arguments are values.
+   * RawWalk; SHELL_TEXT_FROM for echo and upload) — absent for any other
+   * command, all of whose arguments are values.
    */
   stages: { command: string; args: string[]; flags?: Record<string, string | true>; textFrom?: number }[];
   /** `< path`, as typed — the first stage's stdin. */

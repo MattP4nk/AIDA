@@ -248,7 +248,7 @@
 
     async function markAsRead(messageId: string) {
         try {
-            await terminalService.executeCommand(`mail read ${messageId}`);
+            await terminalService.executeCommand(`mail read ${quoteText(messageId)}`);
             // Update local state
             const msg = messages.find((m) => m.id === messageId);
             if (msg) {
@@ -264,7 +264,7 @@
         if (!confirm("Delete this message?")) return;
 
         try {
-            await terminalService.executeCommand(`mail delete ${messageId}`);
+            await terminalService.executeCommand(`mail delete ${quoteText(messageId)}`);
             // Remove from local list
             messages = messages.filter((m) => m.id !== messageId);
             mode = "list";
@@ -283,7 +283,7 @@
 
         try {
             const response = await terminalService.executeCommand(
-                `mail report ${messageId} ${quoteText(reason.trim())}`,
+                `mail report ${quoteText(messageId)} ${quoteText(reason.trim())}`,
             );
             if (response.success) {
                 // R13: route the confirmation through the notification service
@@ -316,7 +316,7 @@
             // `crack <id>` — the third-party attack, which only starts a
             // background process and returns no body — so it always failed.
             const response = await terminalService.executeCommand(
-                `mail decrypt ${messageId}`,
+                `mail decrypt ${quoteText(messageId)}`,
             );
             if (response.success && response.data?.content) {
                 // Update the message content

@@ -164,6 +164,14 @@ async function main() {
     await prisma.forumMember.update({ where: { userId_forumId: { userId: b.id, forumId: board.id } }, data: { isAdmin: true } });
     const f4 = await err(forums.readPost(b.id, board.id, bp.id));
     check("the member registers and reads", f3 === "OK" && f4 === "OK", `${f3} · ${f4}`);
+    // A handle is the username rule (code review 2026-12-26): the forum
+    // dialog sends the whole HANDLE input, and any text was stored.
+    const badHandles = ["The Real Admin", "x".repeat(21), "ab", `q"uote`, "dot.ted", ""];
+    const refusedHandles = await Promise.all(badHandles.map((h) => err(access.registerForumAccount(b.id, board.id, h))));
+    check("a handle that is not 3-20 letters, digits, _ or - is refused, saying so", refusedHandles.every((r) => /handle is 3-20 characters/.test(r)),
+      JSON.stringify(refusedHandles));
+    const good = await err(access.registerForumAccount(b.id, board.id, `${tag}_ok-1`));
+    check("CONTROL: a valid handle passes the rule (refused only as already registered)", /Already registered/.test(good), good);
     check("the board is in the member's live feed", (await access.getLiveFeedForums(b.id)).includes(board.id));
 
     const left = await factions.leaveFaction(b.id);

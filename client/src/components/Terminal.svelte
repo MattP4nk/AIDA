@@ -306,7 +306,7 @@
      * conversation to open on — named by `chat <user>`, or the sender of an
      * incoming chat (MD5).
      */
-    let dialogData: { command?: string[]; focus?: ChatFocus } | null = null;
+    let dialogData: { command?: string[]; line?: string; focus?: ChatFocus } | null = null;
     $: chatFocus = dialogData?.focus ?? chatFocusFromCommand(dialogData?.command);
     /** Chat ids already handled — the first liveMessages value is the backlog. */
     const chatSeen = new Set<string>();
@@ -1057,7 +1057,7 @@
 
     function openDialog(
         type: "mail" | "chat" | "forum" | "shop" | "equipment" | "message",
-        data?: { command?: string[]; focus?: ChatFocus },
+        data?: { command?: string[]; line?: string; focus?: ChatFocus },
     ) {
         activeDialog = type;
         dialogData = data ?? null;

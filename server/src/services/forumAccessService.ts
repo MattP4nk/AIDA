@@ -66,6 +66,9 @@ export interface ScanResult {
   requiresHigherSkills: string[];
 }
 
+/** A forum handle: the username rule (middleware/validation.ts validateUsername). */
+export const FORUM_HANDLE = /^[a-zA-Z0-9_-]{3,20}$/;
+
 @injectable()
 export class ForumAccessService extends EventEmitter {
   private io: GameIO;
@@ -564,6 +567,13 @@ export class ForumAccessService extends EventEmitter {
     handle: string,
   ): Promise<ForumMember> {
     try {
+      // A handle is a name others type (`forum profile <handle>`): the
+      // username rule, which every seeded handle meets. Any text was stored —
+      // "The Real Admin", or 500 characters (code review 2026-12-26).
+      if (!FORUM_HANDLE.test(handle)) {
+        throw new Error("A handle is 3-20 characters: letters, numbers, _ and -.");
+      }
+
       // Check if forum exists
       const forum = await prisma.forum.findUnique({
         where: { id: forumId },

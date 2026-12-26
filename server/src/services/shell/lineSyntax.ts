@@ -108,6 +108,25 @@ export const RAW_TEXT_COMMANDS: ReadonlyMap<string, RawTextLayout> = new Map<str
   ["decode", { values: 1 }], // <method> <text…>
 ]);
 
+/**
+ * Shell-parsed commands whose arguments from an index on are FREE TEXT,
+ * bounded by the line like a raw-text command's (`textFrom`; ninth review
+ * 2026-12-26): `echo` prints all of them, `upload <file> <content>` writes
+ * what follows the file. Capped per word, `echo "<600 characters>" > f` was
+ * refused where `write f "<600 characters>"` was not. verify-phase9-pipes P8
+ * holds each index to its handler's join.
+ */
+export const SHELL_TEXT_FROM: ReadonlyMap<string, number> = new Map([
+  ["echo", 0],
+  ["upload", 1],
+]);
+
+/** `textFrom` for a shell-parsed command: present only if it takes free text. */
+function shellTextFrom(command: string): { textFrom?: number } {
+  const from = SHELL_TEXT_FROM.get(command);
+  return from === undefined ? {} : { textFrom: from };
+}
+
 export const CHAINING_NOT_YET =
   "Chaining commands with ;, &&, || or & isn't available yet. Run them one at a time.";
 
@@ -385,7 +404,8 @@ export function planLine(trimmed: string): LinePlan {
   const names = stages.map((s) => wordText(s.words[0]!));
   if (names.some((n) => n === "")) return { kind: "error", message: "syntax error: empty command name." };
   if (stages.length === 1 && stages[0]!.redirects.length === 0) {
-    return { kind: "command", command: names[0]!.toLowerCase(), args: stages[0]!.words.slice(1).map(wordText) };
+    const command = names[0]!.toLowerCase();
+    return { kind: "command", command, args: stages[0]!.words.slice(1).map(wordText), ...shellTextFrom(command) };
   }
 
   const planned: PipelinePlan["stages"] = [];
@@ -393,7 +413,7 @@ export function planLine(trimmed: string): LinePlan {
     const command = names[i]!.toLowerCase();
     const words = stages[i]!.words;
     if (!RAW_TEXT_COMMANDS.has(command)) {
-      planned.push({ command, args: words.slice(1).map(wordText) });
+      planned.push({ command, args: words.slice(1).map(wordText), ...shellTextFrom(command) });
       continue;
     }
     // A raw-text command later in the line: its flags as if it began one.
