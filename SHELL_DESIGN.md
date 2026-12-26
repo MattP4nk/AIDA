@@ -97,6 +97,16 @@ This is what makes `cat "my file.txt"` work while `cat *.txt` still globs — an
 `cat "*.txt"` from globbing. Collapsing to a string here is the mistake that makes every
 naive shell implementation wrong.
 
+**Raw-text commands are not lexed** (`msg`, `mail`, `write`, `calc`, … — `lineSyntax.ts`
+`RAW_TEXT_COMMANDS`, maintainer's "keep literal" decision). `splitRawText` splits on whitespace;
+quotes of either kind group only the command's first VALUE words (recipient, file name, subject —
+a per-command count read from each handler), and the FREE TEXT after them keeps every character:
+`msg bob I can't, won't do it` sends exactly that. The lexer paired those apostrophes and removed
+them (fourth review 2026-12-25). Inside `"…"` a backslash escapes `"` and `\`. Free text that
+STARTS with a `"…"` span has it unquoted — the form `MailDialog` / `ForumDialog` send and the forum
+rules teach (`mail bob "subject" "body" --encrypt`) — except for `calc`/`expr`/`math`/`set`, whose
+expression engine reads `"…"` as a string.
+
 ### Error handling
 
 Unterminated quote → `ShellParseError` with a column offset. The client's copy of the lexer uses
@@ -275,11 +285,13 @@ on the screen. One time limit (`STANDALONE_TIME_LIMIT_MS`) covers the whole line
 written only when the last command finished (`lastCompleted` — a legacy command returns everything
 even past the limit, and is then neither reported stopped nor exit 124; a stream stage the limit cut
 off, a crash, or a stop before it writes nothing) and did not return an error (`lastFailed`; a text
-command's non-zero exit, like `grep`'s no-match, still writes). Each stage spends a rate-limit slot
-(a line of more than 10 commands is refused; the refusal says when to retry; a line refused before
-any command runs — a later check, a missing `<` file, an unwritable `>` — gets exactly its own slots
-back), passes its own skill gate, and gets its own audit row and
-`commandsExecuted`; history keeps the line as typed, and `stats` counts its stages. A stage that throws prints "`<name>`: command failed" and the line goes on. The
+command's non-zero exit, like `grep`'s no-match, still writes). A last stage that throws is a crash
+(exit 1, "the last command failed"), even when the limit passed while it ran. Each command that
+RUNS spends a rate-limit slot, an audit row and `commandsExecuted`; stages a stop never reached cost
+nothing, and a line refused before any command runs — a skill gate, a missing `<` file, an
+unwritable `>` — gets exactly its own slots back and leaves no audit row, counter or history entry
+(a line of more than 10 commands is refused; the refusal says when to retry). Each stage passes its
+own skill gate; history keeps the line as typed, and `stats` counts its stages. A stage that throws prints "`<name>`: command failed" and the line goes on. The
 last legacy stage's `suggestedCommand` / `soundEvent` (and `renderMode`, when output is on screen)
 reach the client.
 
@@ -293,11 +305,12 @@ added in R11).
 This is where redirection earns its keep as *gameplay*: `scan > targets.txt` produces a real
 artifact another player can steal.
 
-**As built (step 5):** `<` reads through `playerShellFs.readText` (cat's read: permission, breach
-lock, redaction, censorship; naming the file earns what `cat` earns). The `>`/`>>` target is opened
-before any stage runs — an existing file is checked writable, a missing one creatable
+**As built (step 5):** `commandProcessor.preparePipeline` checks first. The `>`/`>>` target is
+opened before any stage runs — an existing file is checked writable, a missing one creatable
 (`fileService.checkCreatable`), and nothing is created or changed yet — so an unwritable target
-refuses the line first, as a shell does. Deliberate differences from bash, all "a refusal changes
+refuses the line first, as a shell does. Then `<` reads through `playerShellFs.readText` (cat's
+read: permission, breach lock, redaction, censorship; naming the file earns what `cat` earns) —
+after the target, so a refused line has earned nothing. Deliberate differences from bash, all "a refusal changes
 nothing": a line a stage refused, or whose last command did not finish, writes and creates nothing, and `>`
 truncates after the run, so `cat f > f` leaves f as it was. `>>` into an encrypted file is refused
 before the run (it needs the key); `>` replaces one, as `write` does.

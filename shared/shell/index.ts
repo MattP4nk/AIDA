@@ -20,7 +20,6 @@ export {
 
 export {
   parse,
-  isSimpleCommand,
   MAX_PIPELINE_STAGES,
   MAX_AST_DEPTH,
   type Node,

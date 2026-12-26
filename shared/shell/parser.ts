@@ -184,13 +184,3 @@ class Parser {
 export function parse(tokens: Token[]): Node {
   return new Parser(tokens).parseList();
 }
-
-/**
- * True when the AST is a single plain command with no redirects — i.e. exactly
- * what the pre-shell command processor handled. This is the compatibility fast
- * path: any input without shell metacharacters lands here and behaves
- * identically to before.
- */
-export function isSimpleCommand(node: Node): node is CommandNode {
-  return node.kind === "command" && node.redirects.length === 0;
-}

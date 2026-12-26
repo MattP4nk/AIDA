@@ -6555,6 +6555,50 @@ stopped; `lastFailed`; returned error not written vs grep no-match written; the 
 refund removes only the line's own slots / nothing once expired; the three executePipeline refusals
 refund, in-process and end to end for the `>` target). **8 controls RED**, 0 restore failures. Suite 122 ok / 0 fail (2711 checks, check-fixture-leaks clean); golden 23/0.
 
+### Phase 9 step 5 — fourth code review (2026-12-25)
+
+6 findings, fixed as 3 (maintainer: "fix all three with your recommendations").
+
+1. **Commands that never ran still cost (findings 1 + 6).** Lines refused in `executePipeline` got
+   their slots back (third review) but still wrote history, an audit row and `commandsExecuted` per
+   stage, and earned the `<` read credit when only the `>` target failed; a line stopped early (a
+   refused `scan | head …`) spent all its stages' slots, rows and counters. One rule now: a command
+   that RUNS costs one slot, one audit row, one counter. `runPipeline` reports `ran` (stages that
+   started); `executeCommand` refunds `cost − ran` slots (by `takenAt`) and logs `records.slice(0,
+   ran)`. The checks before any stage moved to `preparePipeline` (target first, then `<`), run before
+   the line enters history; a refusal there leaves nothing, as a skill-gate refusal leaves nothing.
+   Unknown commands unchanged (one slot, row, counter, history entry).
+2. **Raw-text quotes (findings 2, 3, 4).** `write 'my notes.txt' …` named `'my` (my third-review
+   regression); an even number of apostrophes went through the lexer, which paired and removed them
+   (`msg bob I can't, won't` → "cant, wont"); `write f it's "quoted"` lost the quotes. Raw text is
+   no longer lexed: `splitRawText` groups quotes (either kind) only in a command's VALUE words and
+   keeps FREE TEXT exactly as typed. `RAW_TEXT_COMMANDS` is now a Map of value-word counts read from
+   each handler's slice index: msg/dm/message 1, mail 2, write 1, set 1, decode 1, key.contact 0,
+   calc/expr/math 0 (the expression engine reads its own quotes), chat/contact ALL, forum by
+   subcommand (post/reply/edit/report 3, search 2, else ALL), admin by subcommand (broadcast 1,
+   kick/ban 2, else ALL). `lenientSplit` is gone; `isSimpleCommand` (shared/shell) had no caller
+   left — deleted.
+   **The first version broke the client's dialogs** (the suite caught it: `verify-command-data`,
+   `verify-seed2-starter-hub`): `MailDialog` and `ForumDialog` send `mail bob "subject" "body"` /
+   `forum post f "title" "text"` with backslashes and quotes escaped inside the quotes (`\\`, `\"`), and the forum rules
+   teach that form — the body kept its quotes and doubled backslashes. So: inside `"…"` a backslash
+   escapes `"` and `\` (`'…'` is literal); free text that STARTS with a `"…"` span has it unquoted,
+   the words after it as typed (`--encrypt`); not for `calc`/`expr`/`math`/`set`, whose engine reads
+   `"…"` as a string. `write notes.txt it's "quoted" here` still keeps its quotes.
+3. **A crash after the limit read as a time-out (finding 5).** `lastThrew`: the time-limit notice
+   and 124 only when the line was stopped, not when its last stage threw.
+
+Harness `verify-phase9-pipes` 113: value words vs free text (write/msg/mail/forum/admin/contact/calc/
+set), an e2e `write 'my q.txt' it's "quoted" 'here'`; `ran` in the unit and the processor;
+preparePipeline refusals ran nothing, target checked before `<` is read; late throw is a crash
+(unit and processor); e2e: a refused-before-run line logs no audit row and is not in history,
+`scan | wc -l` logs scan only, `scan | head ×9` costs one slot (nine more run, the tenth is refused). Plus the dialog forms
+(MailDialog escapes, forum `"title" "text"`, `calc "a"` kept) — 115 checks. **12 controls RED** (9 for
+the three fixes, 3 for the dialog refinement), 0 restore failures. The history control first stayed
+GREEN: `history`'s box cuts lines at ~30 characters of text, so the refused line could never have
+matched — the check now uses a line short enough to show whole, and the control went RED. Suite 122 ok
+/ 0 fail (2724 checks, check-fixture-leaks clean); golden 23/0.
+
 ---
 
 ## Effort summary

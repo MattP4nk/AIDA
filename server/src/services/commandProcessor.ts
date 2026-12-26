@@ -64,6 +64,19 @@ export interface ExecuteCommandOptions {
   clientIp?: string | undefined;
 }
 
+/** A pipeline line preparePipeline has checked: where it runs, its `<` text, its `>` target. */
+interface PreparedLine {
+  fsServerId: string;
+  fs: ReturnType<typeof playerShellFs>;
+  stdin: PipeText | null;
+  target: string | null;
+}
+
+/** A line or stage refused with `message`, exit 1. */
+function refusal(message: string): CommandResult {
+  return { success: false, output: message, exitCode: 1, error: message, timestamp: new Date() };
+}
+
 /** The rate-limit slots one line took: `cost` timestamps, each `takenAt`. */
 interface RateSlot {
   takenAt: number;
@@ -284,9 +297,10 @@ class CommandProcessor {
     // see room for themselves — and given back when a later check refuses
     // the line, since then nothing ran (a 10-stage line stopped by a skill
     // gate spent the whole second's budget; second review 2026-12-25). A
-    // valid result carries them, for executePipeline's own refusals. An
-    // unknown command keeps them: it still writes history, an audit row and
-    // the command counter.
+    // valid result carries them: executeCommand gives back those of the
+    // commands that never ran (a line preparePipeline refused, the stages
+    // after a stop). An unknown command keeps them: it still writes history,
+    // an audit row and the command counter.
     const cost = parsedCommand.pipeline?.stages.length ?? 1;
     const rateLimitCheck = this.checkRateLimit(userId, cost);
     if (!rateLimitCheck.valid || !rateLimitCheck.slot) {
@@ -522,6 +536,13 @@ class CommandProcessor {
       // entry, shown as typed — `history` printed `cat log | grep x > f` as
       // two unrelated commands and lost the file; code review 2026-12-25),
       // with its stages' commands for `stats` to count.
+      //
+      // Only commands that RAN cost anything (fourth review 2026-12-25): each
+      // spends its rate-limit slot, an audit row and `commandsExecuted`; the
+      // stages a stop never reached give their slots back and log nothing. A
+      // line refused before any command runs (preparePipeline) leaves nothing
+      // behind — no history either, as a skill-gate refusal leaves none. An
+      // unknown command still costs one of each, as it always has.
       const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
       const records: Command[] = stages.map((stage) => ({
         id: this.generateCommandId(),
@@ -533,11 +554,16 @@ class CommandProcessor {
         ...(serverId ? { serverId } : {}),
         ...(terminalId ? { terminalId } : {}),
       }));
-      this.addToHistory(userId, records.length > 1 ? { ...records[0]!, stages: records.map((r) => r.command) } : records[0]!);
+      // Into history before the line runs, so `history` lists itself.
+      const addLine = () =>
+        this.addToHistory(userId, records.length > 1 ? { ...records[0]!, stages: records.map((r) => r.command) } : records[0]!);
 
       let result: CommandResult;
+      /** Records whose command ran: the first `ran`. */
+      let ran = records.length;
       const unknown = records.find((r) => !this.commandMap.has(r.command));
       if (unknown) {
+        addLine();
         result = {
           success: false,
           output: `Command not found: ${unknown.command}\nType 'help' for available commands.`,
@@ -546,11 +572,22 @@ class CommandProcessor {
         };
       } else {
         const context = await this.buildCommandContext(userId, terminalCols, userRole);
-        result = parsedCommand.pipeline
-          ? await this.executePipeline(parsedCommand.pipeline, records, context, () => {
-              if (validation.slot) this.refundRateLimit(userId, validation.slot);
-            })
-          : foldNotices(await this.commandMap.get(records[0]!.command)!.execute(records[0]!, context));
+        if (parsedCommand.pipeline) {
+          const prepared = await this.preparePipeline(parsedCommand.pipeline, context);
+          if (!prepared.ok) {
+            result = prepared.refusal;
+            ran = 0;
+          } else {
+            addLine();
+            ({ result, ran } = await this.executePipeline(parsedCommand.pipeline, records, context, prepared.line));
+          }
+        } else {
+          addLine();
+          result = foldNotices(await this.commandMap.get(records[0]!.command)!.execute(records[0]!, context));
+        }
+      }
+      if (ran < records.length && validation.slot) {
+        this.refundRateLimit(userId, { takenAt: validation.slot.takenAt, cost: records.length - ran });
       }
 
       // Reformat output to fit client terminal width. stderrLines index rows,
@@ -565,7 +602,7 @@ class CommandProcessor {
         result.terminalId = terminalId;
       }
 
-      for (const record of records) {
+      for (const record of records.slice(0, ran)) {
         // Increment command counter (fire-and-forget)
         Promise.resolve()
           .then(() =>
@@ -583,7 +620,7 @@ class CommandProcessor {
       }
 
       // Trigger progress save if needed
-      if (result.success && records.some((r) => this.shouldTriggerSave(r.command))) {
+      if (result.success && records.slice(0, ran).some((r) => this.shouldTriggerSave(r.command))) {
         this.progressService.saveOnEvent(userId, "command_executed");
       }
 
@@ -602,15 +639,44 @@ class CommandProcessor {
   }
 
   /**
+   * A pipeline's checks before any stage runs (Phase 9 step 5), changing
+   * nothing: a file system to run in; the `>`/`>>` target — an existing file
+   * writable, a missing one creatable — so a target the player cannot write
+   * refuses the line BEFORE any command runs, as a shell refuses it; then `<
+   * path`, read through the same read `cat` makes (permission, redaction,
+   * censorship), earning what naming a file earns. The target goes first so
+   * that a refused line has earned nothing (fourth review 2026-12-25).
+   * A refusal here means no command ran: executeCommand gives back the
+   * slots and logs nothing.
+   */
+  private async preparePipeline(
+    plan: PipelinePlan,
+    context: CommandContext,
+  ): Promise<{ ok: true; line: PreparedLine } | { ok: false; refusal: CommandResult }> {
+    const refuse = (message: string) => ({ ok: false as const, refusal: refusal(message) });
+    const fsServerId = getServerId(context);
+    if (!fsServerId) return refuse("No file system context available");
+    const fs = playerShellFs(context, fsServerId, getSession(context)?.currentDirectory || "/");
+    const target = plan.stdout ? fs.resolve(plan.stdout.path) : null;
+    if (plan.stdout && target) {
+      const unwritable = await this.checkRedirectTarget(context, fsServerId, target, plan.stdout.append);
+      if (unwritable) return refuse(`${plan.stdout.path}: ${unwritable}`);
+    }
+    let stdin: PipeText | null = null;
+    if (plan.stdinPath !== undefined) {
+      const read = await fs.readText(fs.resolve(plan.stdinPath));
+      if (!read.ok) return refuse(`${plan.stdinPath}: ${read.message}`);
+      stdin = fileToPipe(read.value);
+    }
+    return { ok: true, line: { fsServerId, fs, stdin, target } };
+  }
+
+  /**
    * Run a pipeline, or one command with a redirect (Phase 9 step 5;
    * shell/pipeline.ts holds the executor and what goes where).
    *
-   * Files: `< path` is read first (through the same read `cat` makes —
-   * permission, redaction, censorship — and it earns what naming a file
-   * earns). Then the `>`/`>>` target is checked: an existing file writable,
-   * a missing one creatable — so a target the player cannot write refuses
-   * the line BEFORE any command runs, as a shell refuses it. Nothing is
-   * created or changed yet. Only then do the stages run; the last stage's
+   * Files: preparePipeline has checked the `>`/`>>` target and read `<`
+   * before this runs. Only then do the stages run; the last stage's
    * stdout is written at the end (`>` replaces the text, `>>` appends; a
    * missing file is created then, empty output included), and the screen
    * gets stderr and the notices.
@@ -631,37 +697,9 @@ class CommandProcessor {
     plan: PipelinePlan,
     records: Command[],
     context: CommandContext,
-    /** Gives back the line's rate-limit slots: called when the line is refused before any command runs. */
-    refundSlots: () => void,
-  ): Promise<CommandResult> {
-    const refuse = (message: string): CommandResult => ({
-      success: false,
-      output: message,
-      exitCode: 1,
-      error: message,
-      timestamp: new Date(),
-    });
-    const fsServerId = getServerId(context);
-    // Refused before any stage runs: nothing ran, so the slots go back
-    // (third review 2026-12-25), as validateCommand's refusals give them.
-    const refuseLine = (message: string): CommandResult => {
-      refundSlots();
-      return refuse(message);
-    };
-    if (!fsServerId) return refuseLine("No file system context available");
-    const fs = playerShellFs(context, fsServerId, getSession(context)?.currentDirectory || "/");
-
-    let stdin: PipeText | null = null;
-    if (plan.stdinPath !== undefined) {
-      const read = await fs.readText(fs.resolve(plan.stdinPath));
-      if (!read.ok) return refuseLine(`${plan.stdinPath}: ${read.message}`);
-      stdin = fileToPipe(read.value);
-    }
-    const target = plan.stdout ? fs.resolve(plan.stdout.path) : null;
-    if (plan.stdout && target) {
-      const unwritable = await this.checkRedirectTarget(context, fsServerId, target, plan.stdout.append);
-      if (unwritable) return refuseLine(`${plan.stdout.path}: ${unwritable}`);
-    }
+    line: PreparedLine,
+  ): Promise<{ result: CommandResult; ran: number }> {
+    const { fsServerId, fs, stdin, target } = line;
     let refusedLine = false;
 
     const stages: PipelineStage[] = records.map((record, i) => {
@@ -676,7 +714,7 @@ class CommandProcessor {
           const { value, refused } = await runCaptured(() => module.execute(record, context), { stdoutCaptured });
           if (!refused) return value;
           refusedLine = true;
-          return refuse(capturedRefusalMessage(record.command, refused));
+          return refusal(capturedRefusalMessage(record.command, refused));
         },
       };
     });
@@ -715,7 +753,7 @@ class CommandProcessor {
     const notices = outcome.notices.join("") + (await censoredNotices(context, fsServerId, fs.notices()));
     // How to render the output applies to output on the screen only.
     const { renderMode, ...extras } = outcome.extras;
-    return {
+    const result: CommandResult = {
       success: exitCode === 0,
       exitCode,
       output: output + notices,
@@ -725,6 +763,7 @@ class CommandProcessor {
       ...(renderMode !== undefined && !plan.stdout ? { renderMode } : {}),
       timestamp: new Date(),
     };
+    return { result, ran: outcome.ran };
   }
 
   /**

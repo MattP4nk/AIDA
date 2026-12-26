@@ -653,10 +653,10 @@ export class SystemCommandsModule implements CommandModule {
     }
 
     const filename = command.args[0]!;
-    // `write` is raw text (lineSyntax.ts): its quotes were removed by the
-    // lexer, or — for a line the lexer cannot read, a lone apostrophe — by
-    // lenientSplit, which removes only a closed double-quote pair around words. No
-    // stripping here: it deleted a real leading or trailing quote character.
+    // `write` is raw text (lineSyntax.ts splitRawText): quotes group the
+    // filename (`write 'my notes.txt' …`), and the content after it arrives
+    // exactly as typed, quotes and apostrophes included. No stripping here:
+    // it deleted a real leading or trailing quote character.
     const content = command.args.slice(1).join(" ");
 
     const serverId = getServerId(context);

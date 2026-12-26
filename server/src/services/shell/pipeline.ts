@@ -22,7 +22,7 @@
  *     only, returned apart; never piped.
  *
  * Exit code: the last stage's, or 124 when the time limit stopped the line
- * (not when a legacy last stage merely returned late). A stage that throws writes "<name>: command
+ * (not when a legacy last stage merely returned late, or threw). A stage that throws writes "<name>: command
  * failed" to stderr and exits 1; the line goes on (as a crashed program in a
  * shell pipeline does), and `onStageError` hears about it for the log.
  */
@@ -66,7 +66,9 @@ export interface PipelineOutcome {
    * screen cap (`ScreenCollector.finish`). Null when it finished — in time,
    * or late but whole: a legacy last stage that returned past the limit was
    * not stopped, and its output was written (third review 2026-12-25: the
-   * line said "stopped" and failed while its file had been saved).
+   * line said "stopped" and failed while its file had been saved). Null too
+   * when the last stage threw: it crashed, and says so with exit 1 — the
+   * limit passing while it ran did not stop it (fourth review 2026-12-25).
    */
   timeoutNotice: string | null;
   /**
@@ -101,6 +103,13 @@ export interface PipelineOutcome {
    * its empty output is real.
    */
   lastFailed: boolean;
+  /**
+   * Stages that started: each was a command that ran. Those after it never
+   * did — a refusal or the time limit stopped the line first — and cost
+   * nothing: no rate-limit slot, audit row or counter (fourth review
+   * 2026-12-25).
+   */
+  ran: number;
 }
 
 /** A file's text as a pipe carries it: display lines (no `\r`), plus the exact text. */
@@ -204,12 +213,15 @@ export async function runPipeline(
   let extras: PipelineOutcome["extras"] = {};
   let lastCompleted = false;
   let lastFailed = false;
+  let lastThrew = false;
+  let ran = 0;
 
   try {
     for (let i = 0; i < stages.length; i++) {
       const stage = stages[i]!;
       const last = i === stages.length - 1;
       const pipe = new Pipe();
+      ran = i + 1;
       try {
         if (stage.kind === "stream") {
           const out: LineSink = last
@@ -250,6 +262,7 @@ export async function runPipeline(
         // One stage failing must not take the others' output with it.
         toScreen(`${stage.name}: command failed`, true);
         exitCode = 1;
+        lastThrew = last;
         opts.onStageError?.(stage.name, err);
       }
       if (pipe.cut && !last) toScreen(pipeCutMessage(stage.name), true);
@@ -273,9 +286,9 @@ export async function runPipeline(
   }
 
   let timeoutNotice: string | null = null;
-  if (timer.signal.aborted && !lastCompleted) {
+  if (timer.signal.aborted && !lastCompleted && !lastThrew) {
     timeoutNotice = `pipeline: stopped after ${limitMs / 1000}s (time limit)`;
     exitCode = EXIT_TIMED_OUT;
   }
-  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras, lastCompleted, lastFailed };
+  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras, lastCompleted, lastFailed, ran };
 }
