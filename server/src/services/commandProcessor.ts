@@ -41,6 +41,7 @@ import * as TOKENS from "../di/tokens";
 import {
   validateCommand,
   validateArgs,
+  validateFreeText,
   validateUserId,
 } from "../utils/validators";
 import { COMMAND_RATE_LIMIT, COMMAND_RATE_WINDOW_MS } from "../config/gameBalance";
@@ -254,9 +255,14 @@ class CommandProcessor {
     const stages =
       planned.kind === "pipeline"
         ? planned.plan.stages
-        : [{ command: planned.command, args: planned.args, ...(planned.flags ? { flags: planned.flags } : {}) }];
+        : [{
+            command: planned.command,
+            args: planned.args,
+            ...(planned.flags ? { flags: planned.flags } : {}),
+            ...(planned.textFrom !== undefined ? { textFrom: planned.textFrom } : {}),
+          }];
 
-    for (const { command, args, flags } of stages) {
+    for (const { command, args, flags, textFrom } of stages) {
       if (!command) {
         return { command: "", args: [], rawInput, isValid: false, error: "Invalid command format" };
       }
@@ -268,14 +274,24 @@ class CommandProcessor {
       if (!isValidCommandName(command)) {
         return { command, args, rawInput, isValid: false, error: "Command contains invalid characters" };
       }
-      if (args.length > 100) {
+      // The caps on how many words and how long each is are for VALUES —
+      // names, ids, paths, a subject. A raw-text command's free text is
+      // bounded by the line alone (validateCommand above): capped per word,
+      // a quoted 540-character message was one argument too long, and a bare
+      // 50-word one too many arguments (eighth review 2026-12-26).
+      const values = textFrom === undefined ? args : args.slice(0, textFrom);
+      if (values.length > 100) {
         return { command, args, rawInput, isValid: false, error: "Too many arguments" };
       }
       // A value flag's value (`--tags x`) is an argument too.
       const flagValues = Object.values(flags ?? {}).filter((v): v is string => typeof v === "string");
-      const argsValidation = validateArgs([...args, ...flagValues]);
+      const argsValidation = validateArgs([...values, ...flagValues]);
       if (!argsValidation.isValid) {
         return { command, args, rawInput, isValid: false, error: argsValidation.error || "Invalid arguments" };
+      }
+      const textValidation = validateFreeText(args.slice(values.length));
+      if (!textValidation.isValid) {
+        return { command, args, rawInput, isValid: false, error: textValidation.error || "Invalid text" };
       }
     }
 

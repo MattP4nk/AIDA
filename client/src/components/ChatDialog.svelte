@@ -235,11 +235,12 @@
         }
     }
 
-    async function loadChatHistory(contactId: string, contactUsername: string) {
+    async function loadChatHistory(contactId: string) {
         try {
-            // Fetch chat history from backend, pass contactUsername as extra arg
+            // By id alone: the handler reads only args[1]. The name sent after
+            // it was never read, and went unquoted ("The Architect").
             const response = await terminalService.executeCommand(
-                `chat history ${contactId} ${contactUsername}`,
+                `chat history ${contactId}`,
             );
 
             if (response.success && response.data?.messages) {
@@ -273,7 +274,7 @@
         selectedContactId = contact.id;
         selectedContact = contact;
 
-        await loadChatHistory(contact.id, contact.username);
+        await loadChatHistory(contact.id);
         // Load chat history
         const history = chatHistory.get(contact.id) || [];
 
@@ -352,7 +353,7 @@
         if (!reason || !reason.trim()) return;
         try {
             const response = await terminalService.executeCommand(
-                `mail report ${messageId} ${reason.trim()}`,
+                `mail report ${messageId} ${quoteText(reason.trim())}`,
             );
             if (response.success) {
                 error = ""; // clear any existing error

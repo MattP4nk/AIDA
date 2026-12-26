@@ -264,6 +264,21 @@ async function main() {
       check(`ChatDialog's form, encryption off: "${text.replace(tag, "…")}" arrives whole and in clear (was: encrypted, the flag word gone)`,
         viaDialog?.content === text && viaDialog.isEncrypted === false, JSON.stringify(viaDialog));
     }
+    // Eighth review 2026-12-26: a long message is bounded by the line, not
+    // by the per-word caps — quoted, a 540-character message was one argument
+    // "too long (max 500)"; bare, a 51-word one had "too many arguments".
+    {
+      const longText = `${tag} ${"lorem ipsum dolor sit amet ".repeat(22)}end`; // ~620 characters
+      await run(a, `msg ${quoteText(b.name)} ${quoteText(longText)}`);
+      const viaDialog = await lastFromA();
+      check(`ChatDialog's form: a ${longText.length}-character message arrives whole (was: "Argument 1 is too long (max 500 characters)")`,
+        viaDialog?.content === longText, JSON.stringify(viaDialog?.content?.length));
+      const manyWords = `${tag} ${Array.from({ length: 60 }, (_, i) => `w${i}`).join(" ")}`;
+      await run(a, `msg ${b.name} ${manyWords}`);
+      const typed = await lastFromA();
+      check("typed bare in the terminal: a 61-word message arrives whole (was: \"Too many arguments (max 50)\")",
+        typed?.content === manyWords, JSON.stringify(typed?.content));
+    }
     // The dialogs must really build their lines with it (the client is not run here).
     {
       const dlg = (f: string) => stripComments(readFileSync(`../client/src/components/${f}`, "utf8"), f);
@@ -272,11 +287,26 @@ async function main() {
       check("ChatDialog builds its msg line with quoteText for the recipient and the text, --encrypt only when on",
         msgLines.length === 1 && /^`msg \$\{quoteText\([^)]*\)\} \$\{quoteText\(content\)\}\$\{encryptEnabled \? " --encrypt" : ""\}`$/.test(msgLines[0]!), JSON.stringify(msgLines));
       const handEscaped = [chatSrc, mailSrc, forumSrc].filter((x) => /replace\(\/"\/g/.test(x)).length;
-      const bareText = [...mailSrc.matchAll(/`(?:mail|msg) [^`]*`/g), ...forumSrc.matchAll(/`forum (?:post|reply) [^`]*`/g)].map((x) => x[0])
-        .filter((l) => !/^`mail (?:read|delete|decrypt|sent)\b/.test(l)) // ids only, no text
-        .filter((l) => !/quoteText\(/.test(l) || /"\$\{/.test(l));
-      check("MailDialog and ForumDialog quote their text with quoteText too — no hand-rolled escaping left", handEscaped === 0 && bareText.length === 0,
-        `hand-escaping files ${handEscaped}; lines ${JSON.stringify(bareText)}`);
+      // EVERY value a dialog puts in a social command line (eighth review
+      // 2026-12-26: five report/search/register/tag lines still went bare):
+      // text through quoteText, or an id, or a choice between string
+      // literals; a bare name is followed to its `const` and judged by what
+      // it holds. Anything else is text that may arrive changed.
+      const judge = (expr: string, src: string, depth = 0): boolean => {
+        const e = expr.trim();
+        if (/^quoteText\([^]*\)$/.test(e)) return true;
+        if (/^[\w.]*Id$/.test(e)) return true; // an id, never typed text
+        if (/^[^?]+\? "[^"]*" : "[^"]*"$/.test(e)) return true; // " --encrypt" or "", "up" or "down"
+        const def = /^\w+$/.test(e) && depth < 3 ? new RegExp(`const ${e} = ([^;\\n]+);`).exec(src) : null;
+        return def ? judge(def[1]!, src, depth + 1) : false;
+      };
+      const lines = [["ChatDialog", chatSrc], ["MailDialog", mailSrc], ["ForumDialog", forumSrc]].flatMap(([f, src]) =>
+        [...src!.matchAll(/`(?:msg|dm|message|mail|forum|chat|contact)\b[^`]*`/g)].map((m) => ({ f: f!, src: src!, line: m[0] })));
+      const unquoted = lines.flatMap(({ f, src, line }) =>
+        [...line.matchAll(/\$\{([^{}]*)\}/g)].filter((m) => !judge(m[1]!, src)).map((m) => `${f}: ${line} — \${${m[1]}}`));
+      check(`every value in the dialogs' ${lines.length} social command lines is quoteText(…), an id or a literal choice — no hand-rolled escaping left`,
+        lines.length >= 20 && handEscaped === 0 && unquoted.length === 0,
+        `hand-escaping files ${handEscaped}; ${lines.length} lines; unquoted ${JSON.stringify(unquoted)}`);
     }
     await run(a, `msg ${quoteText(b.name)} ${quoteText(`on ${tag}`)} --encrypt`);
     const dialogOn = await lastFromA();

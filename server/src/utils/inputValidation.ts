@@ -28,7 +28,16 @@ export function isValidCommandName(name: string): boolean {
 /** Control characters other than tab, newline and carriage return. */
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/;
-const MAX_COMMAND_LENGTH = 1000;
+/**
+ * The longest line: the one bound on a message, a post or any free text —
+ * parseCommand caps only the words before it (eighth review 2026-12-26).
+ */
+export const MAX_COMMAND_LENGTH = 1000;
+
+/** The refusal for a line over MAX_COMMAND_LENGTH — the socket check and validateCommand say it alike. */
+export function lineTooLong(length: number): string {
+  return `That line is ${length} characters long; a line can hold at most ${MAX_COMMAND_LENGTH}.`;
+}
 
 export function validateCommandInput(
   command: string,
@@ -44,7 +53,7 @@ export function validateCommandInput(
   }
 
   if (trimmed.length > MAX_COMMAND_LENGTH) {
-    return { valid: false, reason: `Command exceeds maximum length of ${MAX_COMMAND_LENGTH}` };
+    return { valid: false, reason: lineTooLong(trimmed.length) };
   }
 
   // The name ends at a space or a shell operator: `ls|wc` and `pwd;` name

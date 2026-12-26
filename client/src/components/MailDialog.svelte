@@ -211,7 +211,8 @@
 
         try {
             // Use 'mail' command if subject is provided, otherwise 'msg'
-            // Quote recipient if it contains spaces (e.g., "The Architect")
+            // Every typed part quoted (quoteText): a name with spaces ("The
+            // Architect") stays one word, and the text arrives as typed.
             const encryptFlag = isEncrypted ? " --encrypt" : "";
             const recipient = quoteText(composeRecipient.trim());
             const subject = composeSubject.trim();

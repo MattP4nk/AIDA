@@ -112,8 +112,13 @@ is never a flag, nor a value flag with nothing after it; a value flag's value gr
 flag typed before the subcommand counts only if that subcommand takes it — a flag of another
 subcommand there refuses the line (`"forum reply" doesn't take --tags.`). Subcommand lookups use
 own keys only (`constructor` is an unknown subcommand, not a crash). A raw-text command later in a
-pipeline gets the same walk over its lexed words, with the lexer's quoting. The client dialogs
-build these lines with `client/src/utils/quoteText.ts`, so a message is exactly what was typed. `verify-phase9-pipes` P8 reads every handler and fails on drift, or on a flag literal
+pipeline gets the same walk over its lexed words, with the lexer's quoting. The walk reports where
+the free text starts (`textFrom`): `parseCommand` caps the words before it — recipient, ids,
+subject, title — at 50 words of 500 characters, and bounds the free text by the 1000-character
+line alone (eighth review: a quoted 540-character chat message was refused as one over-long
+argument, a bare 51-word one as too many). Every value the chat, mail and forum dialogs put in a
+command line is `quoteText(…)` (`client/src/utils/quoteText.ts`), an id or a literal choice
+(`verify-command-data` checks all of them), so a message is exactly what was typed. `verify-phase9-pipes` P8 reads every handler and fails on drift, or on a flag literal
 anywhere but a `….flags[…]` read. So:
 `msg bob I can't, won't do it` sends exactly that. The lexer paired those apostrophes and removed
 them (fourth review 2026-12-25). Inside `"…"` a backslash escapes `"` and `\`. Free text that

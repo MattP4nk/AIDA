@@ -151,16 +151,18 @@
                 return;
             }
             // Step 2: got content, submit
-            // Escape backslashes then double quotes to prevent command injection
             await runCommand(`forum post ${nav.forumId} ${quoteText(inputStash)} ${quoteText(val)}`);
             await runCommand(`forum access ${nav.forumId}`);
             mode = "browse";
         } else if (inputAction === "search") {
-            if (nav.forumId) {
-                await runCommand(`forum search ${nav.forumId} ${val}`);
-            } else {
-                await runCommand(`forum search ${val}`);
+            // A search is within one forum: from the forum list, `forum search
+            // <query>` took the query's first word as the forum's id.
+            if (!nav.forumId) {
+                outputLines = [...outputLines, "", "ERROR: Access a forum first, then search it."];
+                mode = "browse";
+                return;
             }
+            await runCommand(`forum search ${nav.forumId} ${quoteText(val)}`);
             mode = "browse";
         } else if (inputAction === "register") {
             if (!nav.forumId) {
@@ -168,7 +170,7 @@
                 mode = "browse";
                 return;
             }
-            await runCommand(`forum register ${nav.forumId} ${val}`);
+            await runCommand(`forum register ${nav.forumId} ${quoteText(val)}`);
             mode = "browse";
         } else if (inputAction === "vote") {
             // val should be "up" or "down"
@@ -180,12 +182,12 @@
             mode = "browse";
         } else if (inputAction === "report") {
             if (nav.postId) {
-                await runCommand(`forum report ${nav.forumId} ${nav.postId} ${val}`);
+                await runCommand(`forum report ${nav.forumId} ${nav.postId} ${quoteText(val)}`);
             }
             mode = "browse";
         } else if (inputAction === "tag") {
             if (nav.forumId) {
-                await runCommand(`forum tag ${nav.forumId} ${val}`);
+                await runCommand(`forum tag ${nav.forumId} ${quoteText(val)}`);
             }
             mode = "browse";
         } else if (inputAction === "command") {

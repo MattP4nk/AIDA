@@ -6712,6 +6712,38 @@ escaping — first GREEN: no test text held a `"`, so a round-trip text with quo
 was added, then RED), 0 restore failures. Suite 122 ok / 0 fail (2745 checks, check-fixture-leaks
 clean); golden 23/0; svelte-check 0 errors / 25 warnings (baseline).
 
+### Phase 9 step 5 — eighth code review (2026-12-26)
+
+1 important, 1 pre-existing, 2 nits. Maintainer: "do all of it".
+
+- **Long messages refused** (important; older limits, the quoting moved who hit them):
+  `validateArgs` caps 50 words of 500 characters. Quoted, the chat dialog's 540-character message
+  was one argument too long; bare, any 51-word message (terminal, mail, forum) had too many. The
+  raw-text walk now returns `textFrom`, the count of value words (`RawWalk`, `LinePlan`,
+  `PipelinePlan` stages). `parseCommand` caps only the values (recipient, ids, subject, title)
+  and bounds the free text by the 1000-character line (`validateFreeText`: null bytes). The line
+  refusal is one message on both paths, in numbers: `lineTooLong(n)` in `inputValidation.ts`.
+- **Five dialog lines still sent typed text bare** (pre-existing): ChatDialog's report;
+  ForumDialog's report, search, register, tag — now `quoteText`. The forum-list search (no forum)
+  took the query's first word as the forum id; the dialog now asks to access a forum first.
+  ChatDialog's `chat history <id> <username>` sent a name the handler never reads, unquoted —
+  now the id only.
+- **The doc claim** (nit) is true now: SHELL_DESIGN.md says what the check enforces.
+- **Two stale comments** (nit): ForumDialog's "escape backslashes…", MailDialog's "quote recipient
+  if it contains spaces" — removed / rewritten.
+
+Harnesses: `verify-phase9-pipes` P3b2 — long free text accepted (quoted, bare, mail body, forum
+reply, admin broadcast, calc, later pipeline stage) while values, chat's all-value words, other
+commands' words and word count, null bytes and the line itself are still refused; `textFrom`
+asserted per layout; the exact-plan checks now include it. `verify-command-data`: the wiring
+check covers EVERY `${…}` in the three dialogs' 21 social command lines (quoteText, an id, or a
+literal choice; a bare name is followed to its `const`); a 608-character ChatDialog message and a
+61-word typed one arrive whole. **11 controls RED** (parseCommand ignoring textFrom, in-process
+and on the dev server; every word a value; no word a value; free text unchecked; later stage
+losing textFrom; old line message; ForumDialog report bare; chat history with the name; MailDialog
+recipient unquoted; forum search bare), 0 restore failures. Suite 122 ok / 0 fail (2765
+checks, check-fixture-leaks clean); golden 23/0; svelte-check 0 errors / 25 warnings (baseline).
+
 ---
 
 ## Effort summary

@@ -5,6 +5,8 @@
  * data corruption, and ensure data integrity across the application.
  */
 
+import { MAX_COMMAND_LENGTH, lineTooLong } from "./inputValidation";
+
 /**
  * Validate a UUID format
  * @param id - The ID to validate
@@ -233,11 +235,8 @@ export function validateCommand(command: string): {
   }
 
   // Length check (prevent DoS)
-  if (command.length > 1000) {
-    return {
-      isValid: false,
-      error: "Command is too long (max 1000 characters)",
-    };
+  if (command.length > MAX_COMMAND_LENGTH) {
+    return { isValid: false, error: lineTooLong(command.length) };
   }
 
   // The "command injection" blocklist (`; rm`, `| rm`, `&& rm`, `$(`,
@@ -252,7 +251,8 @@ export function validateCommand(command: string): {
 }
 
 /**
- * Validate command arguments
+ * Validate command arguments — the VALUES of a line: names, ids, paths, a
+ * subject. A raw-text command's free text is checked by validateFreeText.
  * @param args - Array of arguments
  * @returns Object with isValid flag and optional error message
  */
@@ -291,6 +291,17 @@ export function validateArgs(args: string[]): {
   }
 
   return { isValid: true };
+}
+
+/**
+ * A raw-text command's free text (lineSyntax RawWalk.textFrom on): bounded by
+ * the line, MAX_COMMAND_LENGTH, not by validateArgs' word count and word
+ * length — a message is as long as the line allows, quoted or not.
+ */
+export function validateFreeText(words: string[]): { isValid: boolean; error?: string } {
+  return words.some((w) => w.includes("\0"))
+    ? { isValid: false, error: "Message contains null bytes" }
+    : { isValid: true };
 }
 
 /**

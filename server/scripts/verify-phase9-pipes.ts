@@ -63,13 +63,13 @@ async function main() {
       && eq(plan("sort < in.txt | uniq >> out.txt"), { kind: "pipeline", plan: { stages: [{ command: "sort", args: [] }, { command: "uniq", args: [] }], stdinPath: "in.txt", stdout: { path: "out.txt", append: true } } }),
     show(plan("sort < in.txt | uniq >> out.txt")));
   check("raw text: `msg` keeps | as words of the message",
-    eq(plan("msg alice use ls | grep x"), { kind: "command", command: "msg", args: ["alice", "use", "ls", "|", "grep", "x"] }));
-  check("raw text: `calc 5 > 3` compares — no redirect", eq(plan("calc 5 > 3"), { kind: "command", command: "calc", args: ["5", ">", "3"] }));
+    eq(plan("msg alice use ls | grep x"), { kind: "command", command: "msg", args: ["alice", "use", "ls", "|", "grep", "x"], textFrom: 1 }));
+  check("raw text: `calc 5 > 3` compares — no redirect", eq(plan("calc 5 > 3"), { kind: "command", command: "calc", args: ["5", ">", "3"], textFrom: 0 }));
   check("raw text: an apostrophe in a message still splits on spaces, as before pipes",
-    eq(plan("MSG bob it's fine; really"), { kind: "command", command: "msg", args: ["bob", "it's", "fine;", "really"] }));
-  check("raw text: a quoted message is one argument, as before", eq(plan(`mail bob "hi there" body`), { kind: "command", command: "mail", args: ["bob", "hi there", "body"] }));
+    eq(plan("MSG bob it's fine; really"), { kind: "command", command: "msg", args: ["bob", "it's", "fine;", "really"], textFrom: 1 }));
+  check("raw text: a quoted message is one argument, as before", eq(plan(`mail bob "hi there" body`), { kind: "command", command: "mail", args: ["bob", "hi there", "body"], textFrom: 2 }));
   check("raw text: `write` keeps its prose — an apostrophe, and > as a character (code review 2026-12-25)",
-    eq(plan("write todo.txt don't forget a > b"), { kind: "command", command: "write", args: ["todo.txt", "don't", "forget", "a", ">", "b"] }));
+    eq(plan("write todo.txt don't forget a > b"), { kind: "command", command: "write", args: ["todo.txt", "don't", "forget", "a", ">", "b"], textFrom: 1 }));
   const args = (l: string) => { const p = plan(l); return p.kind === "command" ? p.args : `<${p.kind}>`; };
   check("raw text: quotes group a VALUE word, either kind, with an apostrophe later on the line (was: `\"my`, then `'my`, as a filename)",
     eq(args(`write "my notes.txt" don't forget`), ["my notes.txt", "don't", "forget"]) && eq(args(`write 'my notes.txt' don't forget`), ["my notes.txt", "don't", "forget"])
@@ -85,7 +85,7 @@ async function main() {
       && eq(args(`set x "hi there"`), ["x", `"hi`, `there"`]),
     show([args(`write notes.txt it's "quoted" here`), args(`calc "a" + 'b'`)]));
   check("raw text: value words follow the subcommand — forum post's title groups, its body does not; admin broadcast is all text after it",
-    eq(plan(`forum post general "My title" body 'text' --tags a,b`), { kind: "command", command: "forum", args: ["post", "general", "My title", "body", "'text'"], flags: { "--tags": "a,b" } })
+    eq(plan(`forum post general "My title" body 'text' --tags a,b`), { kind: "command", command: "forum", args: ["post", "general", "My title", "body", "'text'"], flags: { "--tags": "a,b" }, textFrom: 3 })
       && eq(args(`forum reply general p1 hi "yes" 'no'`), ["reply", "general", "p1", "hi", `"yes"`, "'no'"])
       && eq(args(`admin broadcast 'cause it's down`), ["broadcast", "'cause", "it's", "down"])
       && eq(args(`admin kick "Bad Guy" 'cause spam'`), ["kick", "Bad Guy", "'cause", "spam'"])
@@ -93,10 +93,10 @@ async function main() {
     show([args(`forum post general "My title" body 'text' --tags a,b`), args(`admin kick "Bad Guy" 'cause spam'`)]));
   check("raw text: free text that STARTS with a double-quoted span — the dialogs' and the forum rules' form — has it unquoted, escapes read; words after it stay (was: kept its quotes and doubled backslashes)",
     // MailDialog's form: `\` → `\\`, `"` → `\"` inside the quotes.
-    eq(plan(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), { kind: "command", command: "mail", args: ["bob", `bs "x"`, String.raw`path C:\temp "q" y`], flags: { "--encrypt": true } })
+    eq(plan(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), { kind: "command", command: "mail", args: ["bob", `bs "x"`, String.raw`path C:\temp "q" y`], flags: { "--encrypt": true }, textFrom: 2 })
       && eq(args(`forum post junction "meet at the gateway" "tonight, 10.10.10.1"`), ["post", "junction", "meet at the gateway", "tonight, 10.10.10.1"])
       && eq(args(`forum reply general p1 "yes" 'no'`), ["reply", "general", "p1", "yes", "'no'"])
-      && eq(plan(`msg bob "hello there" --encrypt`), { kind: "command", command: "msg", args: ["bob", "hello there"], flags: { "--encrypt": true } }),
+      && eq(plan(`msg bob "hello there" --encrypt`), { kind: "command", command: "msg", args: ["bob", "hello there"], flags: { "--encrypt": true }, textFrom: 1 }),
     show([args(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), args(`forum reply general p1 "yes" 'no'`)]));
   const cut = (l: string) => { const p = plan(l); return p.kind === "command" ? { args: p.args, flags: p.flags ?? {} } : `<${p.kind}>`; };
   check("raw text: a declared flag before the values is taken out into flags — the recipient, subject and title stay where the handler reads them (was: `msg -e bob \"hi\"` sent the quotes)",
@@ -124,7 +124,7 @@ async function main() {
     const p = plan(`echo hi | msg bob there -e`);
     const stage = p.kind === "pipeline" ? p.plan.stages[1] : undefined;
     check("a raw-text command LATER in a pipeline gets the same flags (the lexer split it; the same walk takes them out)",
-      eq(stage, { command: "msg", args: ["bob", "there"], flags: { "-e": true } }), show(stage));
+      eq(stage, { command: "msg", args: ["bob", "there"], flags: { "-e": true }, textFrom: 1 }), show(stage));
   }
   check("…but not for an expression: `calc \"a\"` keeps its quotes, the engine's string; a single-quoted opening is free text as typed",
     eq(args(`calc "a"`), [`"a"`]) && eq(args(`set x "hi"`), ["x", `"hi"`]) && eq(args(`msg bob 'cause it's late`), ["bob", "'cause", "it's", "late"]),
@@ -497,9 +497,48 @@ async function main() {
   {
     const long = "a".repeat(501);
     const asValue = proc.parseCommand("u-flagv", `forum post f --tags ${long} t b`);
-    const asArg = proc.parseCommand("u-flagv", `forum post f t ${long}`);
-    check("a flag's value is validated like an argument: a 501-character --tags is refused, as a 501-character word is (the splitter takes it out of args)",
+    const asArg = proc.parseCommand("u-flagv", `forum post f ${long} b`);
+    check("a flag's value is validated like an argument: a 501-character --tags is refused, as a 501-character title is (the splitter takes it out of args)",
       asValue.isValid === false && /too long/.test(asValue.error ?? "") && asArg.isValid === false, show([asValue.error, asArg.error]));
+  }
+
+  // Eighth review 2026-12-26: the per-word caps (50 words, 500 characters a
+  // word) are for VALUES. Free text is bounded by the line (1000) alone —
+  // quoted, the chat dialog's 540-character message was one argument too
+  // long; bare, a 51-word message had too many arguments.
+  console.log("\nP3b2 — free text is bounded by the line, values by the per-word caps");
+  {
+    const words = Array.from({ length: 60 }, (_, i) => `word${i}xx`).join(" ");
+    const big = "y".repeat(600);
+    const p = (line: string) => proc.parseCommand("u-text", line);
+    const ok = (line: string) => { const r = p(line); return r.isValid === true ? true : r.error; };
+    const refused = (line: string, re: RegExp) => { const r = p(line); return r.isValid === false && re.test(r.error ?? "") ? true : (r.error ?? "accepted"); };
+    const cases: Array<[string, true | string]> = [
+      ["a quoted 600-character message (msg)", ok(`msg bob "${big}"`)],
+      ["a bare 60-word message (msg)", ok(`msg bob ${words}`)],
+      ["a 600-character mail body after its subject", ok(`mail bob subj "${big}"`)],
+      ["a 60-word forum reply", ok(`forum reply f 3 ${words}`)],
+      ["a 600-character admin broadcast", ok(`admin broadcast ${big}`)],
+      ["a 600-character expression (calc)", ok(`calc ${"1+".repeat(300)}1`)],
+      ["a 600-character message in a later stage (echo x | msg bob \"…\")", ok(`echo x | msg bob "${big}"`)],
+      ["a bare 60-word message in a later stage", ok(`echo x | msg bob ${words}`)],
+      ["CONTROL: a 501-character recipient is still refused", refused(`msg ${"r".repeat(501)} hi`, /too long/)],
+      ["CONTROL: a 501-character mail subject is still refused", refused(`mail bob ${"s".repeat(501)} hi`, /too long/)],
+      ["CONTROL: a 501-character recipient in a later stage is still refused", refused(`echo x | msg ${"r".repeat(501)} hi`, /too long/)],
+      ["CONTROL: a raw-text command with no free text (chat) caps every word", refused(`chat ${"c".repeat(501)}`, /too long/)],
+      ["CONTROL: any other command caps every word (cat)", refused(`cat ${"f".repeat(501)}`, /too long/)],
+      ["CONTROL: any other command caps the word count (echo, 60 words)", refused(`echo ${words}`, /Too many/)],
+      ["CONTROL: free text with a null byte is refused", refused(`msg bob a\0b`, /null/)],
+      ["the line itself is still capped, and says so in numbers", refused(`msg bob ${"z".repeat(1000)}`, /1008 characters.*at most 1000/)],
+    ];
+    for (const [name, result] of cases) check(name, result === true, show(result));
+    const from = (line: string) => { const r = L.planLine(line); return r.kind === "command" ? r.textFrom : `<${r.kind}>`; };
+    check("textFrom is where the handler's free text starts — flags and a flag's value not counted, a command with no free text has all its words as values",
+      from(`forum post f --tags x "T" body`) === 3 && from(`msg -e bob hi`) === 1 && from(`admin kick "Bad Guy" spam`) === 2
+        && from(`chat add bob`) === 2 && from(`msg bob`) === 1 && from(`calc 1+1`) === 0 && from(`ls -l`) === undefined,
+      show([from(`forum post f --tags x "T" body`), from(`msg -e bob hi`), from(`admin kick "Bad Guy" spam`), from(`chat add bob`), from(`ls -l`)]));
+    const parsed = p(`msg bob "${big}"`);
+    check("the quoted message arrives as ONE argument, whole", parsed.args?.[1] === big, show(parsed.args?.map((a: string) => a.length)));
   }
 
   console.log("\nP3c — rate limit: when a multi-command line can retry");
@@ -746,7 +785,7 @@ async function main() {
     };
     const valuesFor = (cmd: string, sub: string) => { const v = L.RAW_TEXT_COMMANDS.get(cmd)!.values; return typeof v === "number" ? v : v(sub); };
     const stageOf = (p: Plan) => p.kind === "pipeline" ? p.plan.stages[1] : p.kind === "error" ? { error: p.message } : { odd: p.kind };
-    const firstOf = (p: Plan) => p.kind === "command" ? { command: p.command, args: p.args, ...(p.flags ? { flags: p.flags } : {}) } : p.kind === "error" ? { error: p.message } : { odd: p.kind };
+    const firstOf = (p: Plan) => p.kind === "command" ? { command: p.command, args: p.args, ...(p.flags ? { flags: p.flags } : {}), ...(p.textFrom !== undefined ? { textFrom: p.textFrom } : {}) } : p.kind === "error" ? { error: p.message } : { odd: p.kind };
     const problems: string[] = [];
     let lines = 0;
     for (const cmd of L.RAW_TEXT_COMMANDS.keys()) {

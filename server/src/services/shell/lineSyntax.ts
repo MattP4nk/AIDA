@@ -115,7 +115,7 @@ export const CHAINING_NOT_YET =
 export type CommandFlags = Record<string, string | true>;
 
 export type LinePlan =
-  | { kind: "command"; command: string; args: string[]; flags?: CommandFlags }
+  | { kind: "command"; command: string; args: string[]; flags?: CommandFlags; textFrom?: number }
   | { kind: "pipeline"; plan: PipelinePlan }
   | { kind: "error"; message: string };
 
@@ -175,8 +175,15 @@ export function splitRawText(line: string): RawWalk {
   return walkRawText(lineSource(line));
 }
 
-/** A raw-text line split: its words and flags, or why it is refused. */
-export type RawWalk = { argv: string[]; flags: CommandFlags; error?: undefined } | { error: string };
+/**
+ * A raw-text line split: its words and flags, or why it is refused.
+ * `textFrom`: the index in the ARGUMENTS (argv without the command name)
+ * where the free text starts — the ones before it are the layout's values.
+ * parseCommand bounds a value by the per-argument caps and the free text by
+ * the line alone (eighth review 2026-12-26: a 540-character chat message was
+ * refused as one over-long argument, a 50-word one as too many arguments).
+ */
+export type RawWalk = { argv: string[]; flags: CommandFlags; textFrom: number; error?: undefined } | { error: string };
 
 /**
  * A raw-text command that is a LATER pipeline stage (`echo hi | msg bob -e`):
@@ -186,10 +193,14 @@ export type RawWalk = { argv: string[]; flags: CommandFlags; error?: undefined }
  * the lexer's: quotes there are already gone.)
  */
 export function rawTextStage(words: Array<{ text: string; quoted: boolean }>):
-  { args: string[]; flags?: CommandFlags; error?: undefined } | { error: string } {
+  { args: string[]; flags?: CommandFlags; textFrom: number; error?: undefined } | { error: string } {
   const walked = walkRawText(wordsSource(words));
   if (walked.error !== undefined) return { error: walked.error };
-  return { args: walked.argv.slice(1), ...(Object.keys(walked.flags).length > 0 ? { flags: walked.flags } : {}) };
+  return {
+    args: walked.argv.slice(1),
+    ...(Object.keys(walked.flags).length > 0 ? { flags: walked.flags } : {}),
+    textFrom: walked.textFrom,
+  };
 }
 
 /**
@@ -332,19 +343,20 @@ function walkRawText(src: RawSource): RawWalk {
       return { error: sub ? `"${cmd} ${sub}" doesn't take ${name}.` : `"${cmd}" alone doesn't take ${name}.` };
     }
   }
-  return { argv: words, flags };
+  return { argv: words, flags, textFrom: valuesSeen };
 }
 
 /** A raw-text line as a command: splitRawText's words, and its flags apart. */
 function rawText(trimmed: string): LinePlan {
   const walked = splitRawText(trimmed);
   if (walked.error !== undefined) return { kind: "error", message: walked.error };
-  const { argv, flags } = walked;
+  const { argv, flags, textFrom } = walked;
   return {
     kind: "command",
     command: (argv[0] ?? "").toLowerCase(),
     args: argv.slice(1),
     ...(Object.keys(flags).length > 0 ? { flags } : {}),
+    textFrom,
   };
 }
 

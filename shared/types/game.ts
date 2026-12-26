@@ -58,8 +58,12 @@ export interface ParsedCommand {
 
 /** One line's pipeline: its stages in order, and where its input and output go. */
 export interface PipelinePlan {
-  /** A raw-text stage's `flags`: see Command.flags. */
-  stages: { command: string; args: string[]; flags?: Record<string, string | true> }[];
+  /**
+   * A raw-text stage's `flags`: see Command.flags. Its `textFrom`: where its
+   * free text starts in `args` (server/src/services/shell/lineSyntax.ts
+   * RawWalk) — absent for any other command, all of whose arguments are values.
+   */
+  stages: { command: string; args: string[]; flags?: Record<string, string | true>; textFrom?: number }[];
   /** `< path`, as typed — the first stage's stdin. */
   stdinPath?: string;
   /** `> path` (append false) or `>> path` (append true), as typed — the last stage's stdout. */
