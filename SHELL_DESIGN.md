@@ -273,9 +273,12 @@ finished blob, and `LineSink.write` is synchronous, so a queue could not push ba
 Each pipe is capped instead (`MAX_PIPE_LINES` 10 000, `MAX_PIPE_CHARS` 2 000 000), and a cut says so
 on the screen. One time limit (`STANDALONE_TIME_LIMIT_MS`) covers the whole line; the `>` file is
 written only when the last command finished (`lastCompleted` — a legacy command returns everything
-even past the limit; a stream stage the limit cut off, a crash, or a stop before it writes nothing).
-Each stage spends a rate-limit slot (a line of more than 10 commands is refused; a line refused by a
-later check gets its slots back), passes its own skill gate, and gets its own audit row and
+even past the limit, and is then neither reported stopped nor exit 124; a stream stage the limit cut
+off, a crash, or a stop before it writes nothing) and did not return an error (`lastFailed`; a text
+command's non-zero exit, like `grep`'s no-match, still writes). Each stage spends a rate-limit slot
+(a line of more than 10 commands is refused; the refusal says when to retry; a line refused before
+any command runs — a later check, a missing `<` file, an unwritable `>` — gets exactly its own slots
+back), passes its own skill gate, and gets its own audit row and
 `commandsExecuted`; history keeps the line as typed, and `stats` counts its stages. A stage that throws prints "`<name>`: command failed" and the line goes on. The
 last legacy stage's `suggestedCommand` / `soundEvent` (and `renderMode`, when output is on screen)
 reach the client.

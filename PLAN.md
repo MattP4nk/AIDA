@@ -6526,6 +6526,35 @@ Harnesses: `verify-phase9-pipes` 92 (P1 lenientSplit, P2 lastCompleted, P3b fini
 written / stopped-before-last and crashed not written, P3c retry time, P4 conditional keyed refusal,
 P5 refund and stats). **9 controls RED** (fix 2 shares fix 1b's gate). Suite 122 ok / 0 fail (2701 checks, check-fixture-leaks clean); golden 23/0.
 
+### Phase 9 step 5 — third code review (2026-12-25)
+
+6 findings, all fixed (maintainer: "fix all six with your recommendations"). Two were regressions
+from the second review's fixes.
+
+1. **REGRESSION: `lenientSplit` ate apostrophes.** `msg bob 'cause the admins' logs don't lie`
+   paired `'cause` with `admins'` and removed both. On a line the lexer could not read, single quotes
+   are apostrophes (an unpaired one is why it failed), so only DOUBLE quotes group there now.
+2. **REGRESSION: the rate-limit refund removed the newest slots**, which could be another line's
+   (validated meanwhile) or, once the refused line's own had expired, a line that ran; the doc comment
+   claimed the opposite. `checkRateLimit` now returns `slot: { takenAt, cost }`, and
+   `refundRateLimit` removes up to `cost` timestamps equal to `takenAt` — nothing once they expired.
+3. **A last command that RETURNED an error still emptied the `>` file** (only a throw was covered,
+   and most modules return `errorResult` through `safeExecute`). `PipelineOutcome.lastFailed` — a
+   legacy last stage with `success:false` — also leaves the file alone. A text command's non-zero
+   exit still writes: `grep` exits 1 for no match, and its empty output is real.
+4. **A late-but-whole last command was reported "stopped (time limit)", exit 124** while its file
+   had been saved. The notice and the 124 now come only when the line did not finish.
+5. **The retry wait was computed and dropped.** The refusal says "Try again in N.Ns." (rounded up to
+   a tenth, so retrying then gets through).
+6. **Lines refused in `executePipeline` kept their slots** (missing `<` file, no file system,
+   unwritable `>` target). They refund through a callback `executeCommand` passes. Unknown commands
+   still keep theirs (history, audit row, counter), and the validateCommand comment now says so.
+
+Harness: `verify-phase9-pipes` 102 (single quotes literal in the fallback; late-but-whole not
+stopped; `lastFailed`; returned error not written vs grep no-match written; the message's wait;
+refund removes only the line's own slots / nothing once expired; the three executePipeline refusals
+refund, in-process and end to end for the `>` target). **8 controls RED**, 0 restore failures. Suite 122 ok / 0 fail (2711 checks, check-fixture-leaks clean); golden 23/0.
+
 ---
 
 ## Effort summary

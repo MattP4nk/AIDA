@@ -69,11 +69,14 @@ async function main() {
   check("raw text: a quoted message is one argument, as before", eq(plan(`mail bob "hi there" body`), { kind: "command", command: "mail", args: ["bob", "hi there", "body"] }));
   check("raw text: `write` keeps its prose — an apostrophe, and > as a character (code review 2026-12-25)",
     eq(plan("write todo.txt don't forget a > b"), { kind: "command", command: "write", args: ["todo.txt", "don't", "forget", "a", ">", "b"] }));
-  check("raw text the lexer cannot read: a closed quote that starts a word groups, a lone apostrophe is a character (was: `\"my` as a filename)",
+  check("raw text the lexer cannot read: a closed double quote that starts a word groups, a lone apostrophe is a character (was: `\"my` as a filename)",
     eq(plan(`write "my notes.txt" don't forget`), { kind: "command", command: "write", args: ["my notes.txt", "don't", "forget"] })
-      && eq(L.lenientSplit(`msg bob 'hi there' it's "open`), ["msg", "bob", "hi there", "it's", `"open`])
+      && eq(L.lenientSplit(`msg bob "hi there" it's "open`), ["msg", "bob", "hi there", "it's", `"open`])
       && eq(L.lenientSplit(`a "b c"d e"`), ["a", `"b`, `c"d`, `e"`]),
     show(plan(`write "my notes.txt" don't forget`)));
+  check("…but single quotes never group there: they are apostrophes, and pairing them ate two (third review 2026-12-25)",
+    eq(plan(`msg bob 'cause the admins' logs don't lie`), { kind: "command", command: "msg", args: ["bob", "'cause", "the", "admins'", "logs", "don't", "lie"] }),
+    show(plan(`msg bob 'cause the admins' logs don't lie`)));
   check("every raw-text command named in the decision is raw",
     ["msg", "dm", "message", "mail", "forum", "chat", "contact", "calc", "expr", "math", "set"].every((c) => L.RAW_TEXT_COMMANDS.has(c)));
   const syn = plan("grep it's notes.txt");
@@ -168,12 +171,20 @@ async function main() {
     { stdin: null, fs: noFs, timeLimitMs: 30 });
   const cutStream = await P.runPipeline([{ kind: "stream", name: "forever", cmd: forever, argv: [] }], { stdin: null, fs: noFs, timeLimitMs: 30 });
   check("lastCompleted: a legacy last stage that returned past the limit HAS completed (its output is whole); a stream cut off, a throw, a stop before it, have not",
-    lateOut.lastCompleted && lateOut.exitCode === 124 && eq(lateOut.stdout.lines, ["all of it"]) && !cutStream.lastCompleted
+    lateOut.lastCompleted && eq(lateOut.stdout.lines, ["all of it"]) && !cutStream.lastCompleted
       && o9.v !== null && o9.v.lastCompleted === true && o10.v !== null && o10.v.lastCompleted === true
       && !o11.lastCompleted && !o8.lastCompleted && o1.lastCompleted,
     show({ late: lateOut.lastCompleted, cut: cutStream.lastCompleted, o11: o11.lastCompleted, o8: o8.lastCompleted }));
   const lastThrows = await P.runPipeline([legacy("ls", { output: "a" }), { kind: "stream", name: "boom", cmd: thrower, argv: [] }], { stdin: null, fs: noFs });
   check("…and a last stage that threw has not", !lastThrows.lastCompleted && lastThrows.exitCode === 1, show(lastThrows.lastCompleted));
+  check("a legacy last stage that returned late was not STOPPED: no time-limit notice, its own exit code (was: \"stopped\", 124, with its file saved)",
+    lateOut.timeoutNotice === null && lateOut.exitCode === 0 && cutStream.timeoutNotice !== null && cutStream.exitCode === 124 && o11.timeoutNotice !== null,
+    show({ late: [lateOut.timeoutNotice, lateOut.exitCode], cut: [cutStream.timeoutNotice, cutStream.exitCode] }));
+  const legacyFails = await P.runPipeline([legacy("ls", { output: "a" }), legacy("lf", { success: false, output: "lf: database error" })], { stdin: null, fs: noFs });
+  const grepMiss = await P.runPipeline([legacy("ls", { output: "a" }), stream("grep", ["zzz"])], { stdin: null, fs: noFs });
+  check("lastFailed: a legacy last stage that RETURNED a failure; not a stream's non-zero exit (grep's no-match), not a success",
+    legacyFails.lastFailed && legacyFails.lastCompleted && !grepMiss.lastFailed && grepMiss.exitCode === 1 && !o1.lastFailed && !lateOut.lastFailed,
+    show({ lf: legacyFails.lastFailed, grep: [grepMiss.lastFailed, grepMiss.exitCode], o1: o1.lastFailed }));
   check("pipeToFile: exact text as is; lines end in \\n; nothing is empty",
     P.pipeToFile({ lines: ["one", "two"], exact: "one\ntwo" }) === "one\ntwo" && P.pipeToFile({ lines: ["a", "b"] }) === "a\nb\n" && P.pipeToFile({ lines: [] }) === "");
 
@@ -216,44 +227,68 @@ async function main() {
   proc.commandMap.set("p9slow", { ...fakeModule, commands: new Set(["p9slow"]),
     execute: async () => { await new Promise((r) => setTimeout(r, 150)); return { success: true, output: "late", timestamp: new Date() }; } });
   proc.commandMap.set("p9boom", { ...fakeModule, commands: new Set(["p9boom"]), execute: async () => { throw new Error("p9 kaboom"); } });
+  // An error RETURNED, as safeExecute's fallback returns one.
+  proc.commandMap.set("p9err", { ...fakeModule, commands: new Set(["p9err"]), execute: async () => ({ success: false, output: "p9err: database error", timestamp: new Date() }) });
   const written: Array<{ path: string; text: string }> = [];
   const stubFs = {
-    updateFileContent: async (_s: string, _u: string, path: string, text: string) => { if (text !== "") written.push({ path, text }); return { success: true, message: "ok" }; },
+    // Every write but checkRedirectTarget's pure check (append nothing).
+    updateFileContent: async (_s: string, _u: string, path: string, text: string, append = false) => { if (!(append && text === "")) written.push({ path, text }); return { success: true, message: "ok" }; },
     checkCreatable: async () => ({ success: true, message: "ok" }),
     createFile: async () => ({ success: true, message: "ok" }),
+    readFile: async () => ({ success: false, message: "File not found", error: "NOT_FOUND" }),
   };
   const pctx: any = { userId: "u-p3b", role: "player", terminalWidth: 120, commandHistory: new Map(), modules: [], fileService: stubFs,
     gameStateManager: { getSession: () => ({ userId: "u-p3b", currentServerId: "srv-p3b", currentDirectory: "/" }) } };
   const rec = (command: string, args: string[] = []) => ({ id: "c", userId: "u-p3b", command, args, timestamp: new Date(), rawInput: command });
+  let refunds = 0;
+  const noRefund = () => { refunds++; };
   try {
-    const toFile = await proc.executePipeline({ stages: [{ command: "p9x", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9x")], pctx);
-    const toScreen = await proc.executePipeline({ stages: [{ command: "echo", args: ["x"] }, { command: "p9x", args: [] }] }, [rec("echo", ["x"]), rec("p9x")], pctx);
+    const toFile = await proc.executePipeline({ stages: [{ command: "p9x", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9x")], pctx, noRefund);
+    const toScreen = await proc.executePipeline({ stages: [{ command: "echo", args: ["x"] }, { command: "p9x", args: [] }] }, [rec("echo", ["x"]), rec("p9x")], pctx, noRefund);
     check("the suggestion and the sound reach the reply (were dropped); render mode only when the output is on the screen",
       toFile.soundEvent === "connected" && toFile.suggestedCommand === "scan" && toFile.renderMode === undefined && eq(written, [{ path: "/out.txt", text: "body\n" }])
         && toScreen.soundEvent === "connected" && toScreen.renderMode === "cinematic" && toScreen.output === "body",
       show({ f: [toFile.soundEvent, toFile.suggestedCommand, toFile.renderMode], s: [toScreen.soundEvent, toScreen.renderMode, toScreen.output], written }));
     written.length = 0;
     proc.pipelineTimeLimitMs = 50;
-    const slow = await proc.executePipeline({ stages: [{ command: "p9slow", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9slow")], pctx);
-    check("a last command that finished past the time limit IS written — its output is whole (was: thrown away)",
-      eq(written, [{ path: "/out.txt", text: "late\n" }]) && slow.exitCode === 124 && !/not written/.test(slow.output), show({ written, out: slow.output }));
+    const slow = await proc.executePipeline({ stages: [{ command: "p9slow", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9slow")], pctx, noRefund);
+    check("a last command that finished past the time limit IS written — its output is whole (was: thrown away) — and the line is not reported stopped",
+      eq(written, [{ path: "/out.txt", text: "late\n" }]) && slow.exitCode === 0 && slow.success && !/not written|time limit/.test(slow.output), show({ written, out: slow.output, code: slow.exitCode }));
     written.length = 0;
     const stopped = await proc.executePipeline({ stages: [{ command: "p9slow", args: [] }, { command: "grep", args: ["l"] }], stdout: { path: "out.txt", append: false } },
-      [rec("p9slow"), rec("grep", ["l"])], pctx);
+      [rec("p9slow"), rec("grep", ["l"])], pctx, noRefund);
     check("a line stopped before its last command writes nothing, and says so",
       eq(written, []) && /out\.txt: not written — the line was stopped/.test(stopped.output), show({ written, out: stopped.output }));
     proc.pipelineTimeLimitMs = savedLimit;
     written.length = 0;
     const crashed = await proc.executePipeline({ stages: [{ command: "echo", args: ["x"] }, { command: "p9boom", args: [] }], stdout: { path: "out.txt", append: false } },
-      [rec("echo", ["x"]), rec("p9boom")], pctx);
+      [rec("echo", ["x"]), rec("p9boom")], pctx, noRefund);
     check("a last command that crashed writes nothing (was: the file replaced by what came before the crash)",
       eq(written, []) && crashed.exitCode === 1 && /p9boom: command failed/.test(crashed.output) && /out\.txt: not written — the last command failed/.test(crashed.output),
       show({ written, out: crashed.output }));
+    written.length = 0;
+    const errored = await proc.executePipeline({ stages: [{ command: "p9err", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9err")], pctx, noRefund);
+    const grepMissed = await proc.executePipeline({ stages: [{ command: "echo", args: ["x"] }, { command: "grep", args: ["zzz"] }], stdout: { path: "out.txt", append: false } },
+      [rec("echo", ["x"]), rec("grep", ["zzz"])], pctx, noRefund);
+    check("a last command that RETURNED an error writes nothing (was: `>` emptied the file); grep's no-match still empties it, as in a shell",
+      eq(written, [{ path: "/out.txt", text: "" }]) && /p9err: database error/.test(errored.output) && /out\.txt: not written — the last command failed/.test(errored.output)
+        && grepMissed.exitCode === 1 && !/not written/.test(grepMissed.output),
+      show({ written, err: errored.output, grep: grepMissed.output }));
+    check("a line that ran its commands gives no slots back", refunds === 0, show(refunds));
+    const noStdin = await proc.executePipeline({ stages: [{ command: "p9x", args: [] }], stdinPath: "nope.txt" }, [rec("p9x")], pctx, noRefund);
+    const noCtx = await proc.executePipeline({ stages: [{ command: "p9x", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9x")],
+      { ...pctx, gameStateManager: { getSession: () => null } }, noRefund);
+    const badTarget = await proc.executePipeline({ stages: [{ command: "p9x", args: [] }], stdout: { path: "out.txt", append: false } }, [rec("p9x")],
+      { ...pctx, fileService: { ...stubFs, updateFileContent: async () => ({ success: false, message: "Permission denied", error: "PERMISSION_DENIED" }) } }, noRefund);
+    check("a line refused before any command runs — missing `<` file, no file system, unwritable `>` — gives its slots back (was: spent)",
+      refunds === 3 && !noStdin.success && !noCtx.success && /out\.txt: /.test(badTarget.output) && !badTarget.success,
+      show({ refunds, stdin: noStdin.output, ctx: noCtx.output, target: badTarget.output }));
   } finally {
     proc.pipelineTimeLimitMs = savedLimit;
     proc.commandMap.delete("p9x");
     proc.commandMap.delete("p9slow");
     proc.commandMap.delete("p9boom");
+    proc.commandMap.delete("p9err");
   }
 
   console.log("\nP3c — rate limit: when a multi-command line can retry");
@@ -265,6 +300,23 @@ async function main() {
     const wait = r.details?.remainingTime ?? -1;
     check("a 5-command line behind 8 recent ones is told to wait until THREE slots free (~900 ms), not one (~100 ms)",
       r.valid === false && wait > 850 && wait <= 900, show({ valid: r.valid, wait }));
+    check("…and the player is told it: \"Try again in 0.9s.\" (the wait was computed, then dropped)",
+      /Try again in 0\.9s\.$/.test(r.error ?? ""), show(r.error));
+    proc.rateLimitMap.delete("u-rl");
+
+    // Refund: only the refused line's own slots, never another line's.
+    const t0 = Date.now();
+    proc.rateLimitMap.set("u-rl", []);
+    const a = proc.checkRateLimit("u-rl", 3);
+    proc.rateLimitMap.get("u-rl")!.push(...Array(4).fill(t0 + 5)); // another line, validated meanwhile
+    proc.refundRateLimit("u-rl", a.slot);
+    const left = [...proc.rateLimitMap.get("u-rl")!];
+    check("a refund removes the refused line's slots, not the newest (which were another line's)",
+      a.valid && a.slot?.cost === 3 && eq(left, Array(4).fill(t0 + 5)), show(left));
+    proc.rateLimitMap.set("u-rl", [...Array(5).fill(t0 + 9)]);
+    proc.refundRateLimit("u-rl", { takenAt: t0 - 5000, cost: 3 });
+    check("…and once its own have expired there is nothing to give back (the newest belong to a line that ran)",
+      proc.rateLimitMap.get("u-rl")!.length === 5, show(proc.rateLimitMap.get("u-rl")));
     proc.rateLimitMap.delete("u-rl");
   }
 
@@ -438,6 +490,11 @@ async function main() {
     const afterGated = await runNow("pwd");
     check("a line refused by a later check gives its slots back: the next command runs (was: a 10-stage refused line spent the second)",
       /Hacking/.test(textOf(gated)) && afterGated.exitCode === 0 && !/Rate limit/.test(textOf(afterGated)), show([textOf(gated).slice(0, 40), textOf(afterGated)]));
+    await new Promise((ok) => setTimeout(ok, 1100));
+    const badTarget = await runNow(`cat notes.txt${" | head".repeat(9)} > /nope/f.txt`);
+    const afterBad = await runNow("pwd");
+    check("…and so does a line whose `>` target is refused before it runs (third review 2026-12-25: it spent the second)",
+      /\/nope\/f\.txt: /.test(textOf(badTarget)) && afterBad.exitCode === 0 && !/Rate limit/.test(textOf(afterBad)), show([textOf(badTarget), textOf(afterBad)]));
     await new Promise((ok) => setTimeout(ok, 1100));
     const eleven = await runNow(`cat notes.txt${" | head".repeat(10)}`);
     check("a line of more commands than the per-second budget is refused with its own reason (waiting would not help)",

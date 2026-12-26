@@ -64,6 +64,12 @@ export interface ExecuteCommandOptions {
   clientIp?: string | undefined;
 }
 
+/** The rate-limit slots one line took: `cost` timestamps, each `takenAt`. */
+interface RateSlot {
+  takenAt: number;
+  cost: number;
+}
+
 /**
  * CommandProcessor - Server-side command processing and execution
  *
@@ -263,7 +269,7 @@ class CommandProcessor {
     userId: string,
     parsedCommand: ParsedCommand,
     serverId?: string,
-  ): Promise<ValidationResult> {
+  ): Promise<ValidationResult & { slot?: RateSlot }> {
     // Validate userId format
     if (!validateUserId(userId)) {
       return { valid: false, error: "Invalid user ID format" };
@@ -277,15 +283,21 @@ class CommandProcessor {
     // The slots are taken FIRST — two lines validating at once must not both
     // see room for themselves — and given back when a later check refuses
     // the line, since then nothing ran (a 10-stage line stopped by a skill
-    // gate spent the whole second's budget; second review 2026-12-25).
+    // gate spent the whole second's budget; second review 2026-12-25). A
+    // valid result carries them, for executePipeline's own refusals. An
+    // unknown command keeps them: it still writes history, an audit row and
+    // the command counter.
     const cost = parsedCommand.pipeline?.stages.length ?? 1;
     const rateLimitCheck = this.checkRateLimit(userId, cost);
-    if (!rateLimitCheck.valid) {
+    if (!rateLimitCheck.valid || !rateLimitCheck.slot) {
       return rateLimitCheck;
     }
     const rest = await this.validateAfterRateLimit(userId, parsedCommand, serverId);
-    if (!rest.valid) this.refundRateLimit(userId, cost);
-    return rest;
+    if (!rest.valid) {
+      this.refundRateLimit(userId, rateLimitCheck.slot);
+      return rest;
+    }
+    return { ...rest, slot: rateLimitCheck.slot };
   }
 
   /** validateCommand's checks after the rate limit. */
@@ -375,9 +387,10 @@ class CommandProcessor {
   /**
    * Check rate limiting for user. `cost`: the commands this line runs — each
    * spends a slot. A line running more than the whole budget is refused with
-   * its own message: waiting would never let it through.
+   * its own message: waiting would never let it through. A valid result
+   * carries the slots taken, for refundRateLimit.
    */
-  private checkRateLimit(userId: string, cost: number = 1): ValidationResult {
+  private checkRateLimit(userId: string, cost: number = 1): ValidationResult & { slot?: RateSlot } {
     if (cost > this.MAX_COMMANDS_PER_WINDOW) {
       return {
         valid: false,
@@ -397,12 +410,13 @@ class CommandProcessor {
       // expired: the last of those is the one to wait for. recentTimestamps
       // is in insertion order, so oldest first.
       const freeing = recentTimestamps[recentTimestamps.length + cost - this.MAX_COMMANDS_PER_WINDOW - 1]!;
+      const remainingTime = this.RATE_LIMIT_WINDOW - (now - freeing);
+      // Rounded UP to a tenth: retrying at the time shown must get through.
+      const retryIn = (Math.max(1, Math.ceil(remainingTime / 100)) / 10).toFixed(1);
       return {
         valid: false,
-        error: `Rate limit exceeded. Max ${this.MAX_COMMANDS_PER_WINDOW} commands per second.`,
-        details: {
-          remainingTime: this.RATE_LIMIT_WINDOW - (now - freeing),
-        },
+        error: `Rate limit exceeded. Max ${this.MAX_COMMANDS_PER_WINDOW} commands per second. Try again in ${retryIn}s.`,
+        details: { remainingTime },
       };
     }
 
@@ -410,16 +424,28 @@ class CommandProcessor {
     for (let k = 0; k < cost; k++) recentTimestamps.push(now);
     this.rateLimitMap.set(userId, recentTimestamps);
 
-    return { valid: true };
+    return { valid: true, slot: { takenAt: now, cost } };
   }
 
   /**
-   * Give back `cost` slots a refused line took. The newest go: by count it is
-   * the same, and a line validating concurrently keeps the slots it took.
+   * Give back the slots a refused line took: up to `cost` timestamps equal
+   * to its own `takenAt`. Not simply the newest (third review 2026-12-25):
+   * a line validating meanwhile appends its own, and those would go; and
+   * once the line's own have expired — checkRateLimit drops them on the next
+   * call — there is nothing to give back, while the newest belong to a line
+   * that ran. Another line's slots of the same millisecond are equal
+   * timestamps, so which of those goes changes nothing.
    */
-  private refundRateLimit(userId: string, cost: number): void {
+  private refundRateLimit(userId: string, slot: RateSlot): void {
     const timestamps = this.rateLimitMap.get(userId);
-    if (timestamps) timestamps.splice(Math.max(0, timestamps.length - cost), cost);
+    if (!timestamps) return;
+    let left = slot.cost;
+    for (let k = timestamps.length - 1; k >= 0 && left > 0; k--) {
+      if (timestamps[k] === slot.takenAt) {
+        timestamps.splice(k, 1);
+        left--;
+      }
+    }
   }
 
   /**
@@ -521,7 +547,9 @@ class CommandProcessor {
       } else {
         const context = await this.buildCommandContext(userId, terminalCols, userRole);
         result = parsedCommand.pipeline
-          ? await this.executePipeline(parsedCommand.pipeline, records, context)
+          ? await this.executePipeline(parsedCommand.pipeline, records, context, () => {
+              if (validation.slot) this.refundRateLimit(userId, validation.slot);
+            })
           : foldNotices(await this.commandMap.get(records[0]!.command)!.execute(records[0]!, context));
       }
 
@@ -589,9 +617,11 @@ class CommandProcessor {
    *
    * Deliberate differences from bash, all "a refusal changes nothing": a
    * line a stage refused (background, minigame), or whose last command did
-   * not finish (the time limit cut it off, or it failed), writes nothing and
-   * creates nothing; and `>` truncates at the end, not before the run, so
-   * `cat f > f` leaves f as it was instead of emptying it.
+   * not finish (the time limit cut it off, it threw) or was a game command
+   * that returned an error, writes nothing and creates nothing (a text
+   * command's non-zero exit still writes: `grep` exits 1 for no match); and
+   * `>` truncates at the end, not before the run, so `cat f > f` leaves f as
+   * it was instead of emptying it.
    *
    * Legacy stages run captured (shell/captured.ts): background commands and
    * minigames refuse there, and the refusal replaces whatever the command
@@ -601,6 +631,8 @@ class CommandProcessor {
     plan: PipelinePlan,
     records: Command[],
     context: CommandContext,
+    /** Gives back the line's rate-limit slots: called when the line is refused before any command runs. */
+    refundSlots: () => void,
   ): Promise<CommandResult> {
     const refuse = (message: string): CommandResult => ({
       success: false,
@@ -610,19 +642,25 @@ class CommandProcessor {
       timestamp: new Date(),
     });
     const fsServerId = getServerId(context);
-    if (!fsServerId) return refuse("No file system context available");
+    // Refused before any stage runs: nothing ran, so the slots go back
+    // (third review 2026-12-25), as validateCommand's refusals give them.
+    const refuseLine = (message: string): CommandResult => {
+      refundSlots();
+      return refuse(message);
+    };
+    if (!fsServerId) return refuseLine("No file system context available");
     const fs = playerShellFs(context, fsServerId, getSession(context)?.currentDirectory || "/");
 
     let stdin: PipeText | null = null;
     if (plan.stdinPath !== undefined) {
       const read = await fs.readText(fs.resolve(plan.stdinPath));
-      if (!read.ok) return refuse(`${plan.stdinPath}: ${read.message}`);
+      if (!read.ok) return refuseLine(`${plan.stdinPath}: ${read.message}`);
       stdin = fileToPipe(read.value);
     }
     const target = plan.stdout ? fs.resolve(plan.stdout.path) : null;
     if (plan.stdout && target) {
       const unwritable = await this.checkRedirectTarget(context, fsServerId, target, plan.stdout.append);
-      if (unwritable) return refuse(`${plan.stdout.path}: ${unwritable}`);
+      if (unwritable) return refuseLine(`${plan.stdout.path}: ${unwritable}`);
     }
     let refusedLine = false;
 
@@ -656,11 +694,11 @@ class CommandProcessor {
       if (err) screen.err.write(line);
       else if (!plan.stdout) screen.out.write(line);
     }
-    if (plan.stdout && target && !refusedLine && !outcome.lastCompleted) {
+    if (plan.stdout && target && !refusedLine && (!outcome.lastCompleted || outcome.lastFailed)) {
       // The last command did not finish (stopped before it or mid-output by
-      // the time limit, or it failed): what arrived is not the line's output,
-      // so the file is left as it was. A legacy command that returned past
-      // the limit HAS finished, and is written.
+      // the time limit, or it threw) or returned an error: what arrived is
+      // not the line's output, so the file is left as it was. A legacy
+      // command that returned past the limit HAS finished, and is written.
       const why = outcome.timeoutNotice !== null ? "the line was stopped" : "the last command failed";
       screen.err.write(`${plan.stdout.path}: not written — ${why}`);
     } else if (plan.stdout && target && !refusedLine) {

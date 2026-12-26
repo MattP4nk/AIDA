@@ -21,7 +21,8 @@
  *   - a legacy stage's `notices` (what a read earned) are for the screen
  *     only, returned apart; never piped.
  *
- * Exit code: the last stage's. A stage that throws writes "<name>: command
+ * Exit code: the last stage's, or 124 when the time limit stopped the line
+ * (not when a legacy last stage merely returned late). A stage that throws writes "<name>: command
  * failed" to stderr and exits 1; the line goes on (as a crashed program in a
  * shell pipeline does), and `onStageError` hears about it for the log.
  */
@@ -62,7 +63,10 @@ export interface PipelineOutcome {
   data: CommandData | undefined;
   /**
    * The time limit stopped it: the notice to show, last and past every
-   * screen cap (`ScreenCollector.finish`). Null when it finished in time.
+   * screen cap (`ScreenCollector.finish`). Null when it finished — in time,
+   * or late but whole: a legacy last stage that returned past the limit was
+   * not stopped, and its output was written (third review 2026-12-25: the
+   * line said "stopped" and failed while its file had been saved).
    */
   timeoutNotice: string | null;
   /**
@@ -87,6 +91,16 @@ export interface PipelineOutcome {
    * with the lines written before it).
    */
   lastCompleted: boolean;
+  /**
+   * The last stage was a legacy command that returned a failure: its text
+   * was an error, shown on stderr, not output. Kept apart from
+   * `lastCompleted` because it did finish (no time-limit notice), but a `>`
+   * must not empty a file with it — most modules report an error by
+   * returning one, not by throwing (third review 2026-12-25). A stream
+   * command's non-zero exit is not this: `grep` exits 1 for no match, and
+   * its empty output is real.
+   */
+  lastFailed: boolean;
 }
 
 /** A file's text as a pipe carries it: display lines (no `\r`), plus the exact text. */
@@ -189,6 +203,7 @@ export async function runPipeline(
   let stdoutCut = false;
   let extras: PipelineOutcome["extras"] = {};
   let lastCompleted = false;
+  let lastFailed = false;
 
   try {
     for (let i = 0; i < stages.length; i++) {
@@ -221,6 +236,7 @@ export async function runPipeline(
           if (result.notices) notices.push(result.notices);
           if (result.data) data = { ...data, ...result.data };
           lastCompleted = last;
+          lastFailed = last && !result.success;
           if (last) {
             const { suggestedCommand, soundEvent, renderMode } = result;
             extras = {
@@ -257,9 +273,9 @@ export async function runPipeline(
   }
 
   let timeoutNotice: string | null = null;
-  if (timer.signal.aborted) {
+  if (timer.signal.aborted && !lastCompleted) {
     timeoutNotice = `pipeline: stopped after ${limitMs / 1000}s (time limit)`;
     exitCode = EXIT_TIMED_OUT;
   }
-  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras, lastCompleted };
+  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras, lastCompleted, lastFailed };
 }

@@ -43,11 +43,16 @@ export type LinePlan =
 
 /**
  * Split a line the lexer could not read (a lone apostrophe in a message),
- * never failing: words split on whitespace; a quote that STARTS a word and is
- * closed later groups the text up to its closing quote, quotes removed; any
- * other quote is an ordinary character. So `write "my notes.txt" don't
- * forget` names `my notes.txt` (the old whitespace split named `"my`; second
- * review 2026-12-25) and `don't` stays as typed.
+ * never failing: words split on whitespace; a DOUBLE quote that starts a word
+ * and is closed later where a word ends groups the text between, quotes
+ * removed; every other quote is an ordinary character. So `write "my
+ * notes.txt" don't forget` names `my notes.txt` (the old whitespace split
+ * named `"my`; second review 2026-12-25) and `don't` stays as typed.
+ *
+ * Single quotes never group here: on a line the lexer could not read they
+ * are apostrophes — an unpaired one is why it failed — and pairing them ate
+ * the apostrophes of `msg bob 'cause the admins' logs don't lie` (third
+ * review 2026-12-25).
  */
 export function lenientSplit(line: string): string[] {
   const words: string[] = [];
@@ -55,9 +60,8 @@ export function lenientSplit(line: string): string[] {
   while (i < line.length) {
     while (i < line.length && /\s/.test(line[i]!)) i++;
     if (i >= line.length) break;
-    const q = line[i];
-    if (q === '"' || q === "'") {
-      const close = line.indexOf(q, i + 1);
+    if (line[i] === '"') {
+      const close = line.indexOf('"', i + 1);
       // The group must end a word, as quoting does: `"a b"c` stays literal.
       if (close > i && (close + 1 === line.length || /\s/.test(line[close + 1]!))) {
         words.push(line.slice(i + 1, close));

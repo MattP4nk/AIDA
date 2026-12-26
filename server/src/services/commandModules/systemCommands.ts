@@ -655,7 +655,7 @@ export class SystemCommandsModule implements CommandModule {
     const filename = command.args[0]!;
     // `write` is raw text (lineSyntax.ts): its quotes were removed by the
     // lexer, or — for a line the lexer cannot read, a lone apostrophe — by
-    // lenientSplit, which removes only a closed pair that starts a word. No
+    // lenientSplit, which removes only a closed double-quote pair around words. No
     // stripping here: it deleted a real leading or trailing quote character.
     const content = command.args.slice(1).join(" ");
 
