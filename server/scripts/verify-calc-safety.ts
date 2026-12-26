@@ -1,0 +1,107 @@
+/**
+ * calc / expr / math / set (code review 2026-12-26) — nothing a player types
+ * is ever run as code.
+ *
+ * The expression engine evaluated arithmetic with
+ * `Function("return (" + expr + ")")()` behind a character allowlist that
+ * admitted every letter, dot and parenthesis: `calc process.exit()` stopped
+ * the game server for everyone, and `process.mainModule.require(...)` loaded
+ * any module. It is now a parser (utils/expressionEngine.ts evaluateArithmetic).
+ *
+ *   C1  calc's documented behaviour still holds — the help's own examples
+ *   C2  identifiers that are not calc's names are errors, never JavaScript:
+ *       a global function planted here is never called, `process.pid` is
+ *       never the pid
+ *   C3  no dynamic code evaluation anywhere: no Function(…), eval(…) or
+ *       vm.run* in server/src, client/src or shared (comments stripped)
+ *   C4  the help's string examples work (they answered themselves: any line
+ *       that started and ended with a quote was taken as one string)
+ *
+ * In-process, no DB, no dev server.
+ * Run: npx tsx scripts/verify-calc-safety.ts
+ */
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { ExpressionEngine, evaluateArithmetic } from "../src/utils/expressionEngine";
+import { stripComments } from "./lib/strip-comments";
+
+let pass = 0, fail = 0;
+function check(n: string, ok: boolean, d = "") {
+  if (ok) pass++; else fail++;
+  console.log(`  [${ok ? "PASS" : "FAIL"}] ${n}${d ? ` — ${d}` : ""}`);
+}
+
+function run(lines: string[]): Array<string | null> {
+  const e = new ExpressionEngine();
+  return lines.map((l) => { const r = e.evaluate(l); return r.success ? (r.result ?? "") : null; });
+}
+
+console.log("C1 — documented arithmetic");
+{
+  const cases: Array<[string, string]> = [
+    ["2 + 3 * 4", "14"], ["sqrt(16)", "4"], ["sin(PI/2)", "1"], ["pow(2, 3)", "8"], ["sqrt(16) + pow(2,3)", "12"],
+    ["PI * 2", "6.283185"], ["(1+2)*3", "9"], ["2**3**2", "512"], ["-2**2", "-4"], [".5 + 1.5", "2"], ["1e3/4", "250"],
+    ["min(3, 1, 2)", "1"], ["max(3, 1, 2)", "3"], ["atan2(1, 1)", "0.785398"], ["abs(-7) + floor(2.7) + ceil(2.1) + round(2.5)", "15"],
+    ["log10(1000) + log2(8)", "6"], ["5 <= 10", "true"], ["true + 1", "2"], ["10 / 4", "2.5"],
+  ];
+  const got = run(cases.map(([l]) => l));
+  const bad = cases.flatMap(([l, want], i) => (got[i] === want ? [] : [`${l} → ${got[i]} (want ${want})`]));
+  check(`${cases.length} documented expressions give their documented results`, bad.length === 0, bad.join(" | "));
+  const vars = run(["x = 10", "y = x * 2", "x > 5 && y < 30", "z = 1/0", "z + 1"]);
+  check("variables: assignment, use, logic, and a stored Infinity used again", JSON.stringify(vars) === JSON.stringify(["x = 10", "y = 20", "true", "z = Infinity", "Infinity"]), JSON.stringify(vars));
+  const r = Number(run(["random() * 100"])[0]);
+  check("random() * 100 is in [0, 100)", r >= 0 && r < 100, String(r));
+}
+
+console.log("\nC2 — any other name is an error, never JavaScript");
+{
+  let called = 0;
+  (globalThis as Record<string, unknown>).calcSentinel = () => { called++; return 1; };
+  const attacks = [
+    "calcSentinel()", "calcSentinel() + 1", "globalThis.calcSentinel()", "process.pid", "process.exit", "this",
+    "constructor", "toString()", "__proto__", "Math.sin(1)", "sqrt.constructor", "sin.call(0, 1)", "1 + calcSentinel()",
+    "x = calcSentinel()", "calcSentinel() > 0", "\"a\" + calcSentinel()", "min(calcSentinel())", "[1,2]", "{}", "a => 1", "1; calcSentinel()",
+  ];
+  const got = run(attacks);
+  const answered = attacks.flatMap((a, i) => (got[i] === null ? [] : [`${a} → ${got[i]}`]));
+  check(`${attacks.length} inputs naming anything but calc's own words are refused`, answered.length === 0, answered.join(" | "));
+  check("a global function those inputs name was never called (the old engine called it)", called === 0, `called ${called}×`);
+  const pid = run(["process.pid"])[0];
+  check("`calc process.pid` is not the server's pid", pid !== String(process.pid), String(pid));
+  let threw = "";
+  try { evaluateArithmetic("process + 1"); } catch (e) { threw = (e as Error).message; }
+  check("evaluateArithmetic names the unknown word", /Unknown name in expression: process/.test(threw), threw);
+  delete (globalThis as Record<string, unknown>).calcSentinel;
+  const malformed = run(["1 +", "(1", "2 3", "1 2 +", ")", "sqrt(", "pow(2,)", ""]);
+  check("malformed arithmetic is an error, not a guess", malformed.slice(0, 7).every((x) => x === null), JSON.stringify(malformed));
+}
+
+console.log("\nC3 — no dynamic code evaluation anywhere");
+{
+  const roots = ["src", "../client/src", "../shared"];
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const name of readdirSync(dir)) {
+      const p = join(dir, name);
+      if (name === "node_modules" || name === "dist") continue;
+      if (statSync(p).isDirectory()) walk(p);
+      else if (/\.(ts|svelte)$/.test(name) && !name.endsWith(".d.ts")) files.push(p);
+    }
+  };
+  roots.forEach(walk);
+  const sink = /\bFunction\s*\(|\beval\s*\(|\bvm\.run\w*\s*\(|\brunIn(?:New|This)Context\b/;
+  const hits = files.filter((f) => sink.test(stripComments(readFileSync(f, "utf8"), f)));
+  check(`no Function(…), eval(…) or vm.run* in ${files.length} source files`, files.length > 200 && hits.length === 0, hits.join(", "));
+  // The pattern can match: the engine's own doc comment names the old call.
+  check("CONTROL: the pattern matches the old call (it is in a comment, stripped above)", sink.test(readFileSync("src/utils/expressionEngine.ts", "utf8")));
+}
+
+console.log("\nC4 — the help's string examples");
+{
+  const got = run(['name = "Alice"', 'greeting = "Hello " + name', '"hello" == "world"', '"a" == "a"', "'single'", '"x"']);
+  check("concatenation joins, string comparison compares, a lone literal is a string",
+    JSON.stringify(got) === JSON.stringify(['name = "Alice"', 'greeting = "Hello Alice"', "false", "true", '"single"', '"x"']), JSON.stringify(got));
+}
+
+console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);
+process.stdout.write("", () => process.exit(fail > 0 ? 1 : 0));
