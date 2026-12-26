@@ -96,12 +96,16 @@ async function normalizeRole(user: { id: string; role: string }): Promise<string
 
 /**
  * The username a new synthetic account takes: the name it wants, unless a
- * real account or a player's alias already holds it, ignoring case — then its
- * synthetic id, which no player name can be. Players address each other by
- * name (`msg`, alias resolution), so an NPC sharing a player's name or alias
- * would intercept them.
+ * real account or a player's alias already holds it, ignoring case — then
+ * `<synthetic id>#npc`. Players address each other by name (`msg`, alias
+ * resolution), so an NPC sharing a player's name or alias would intercept
+ * them. The `#` is the point: the bare id `npc_forum_<handle>` passes the
+ * username rule for short handles, so a player could hold it too and the
+ * create failed for good (review 13); no player name contains `#`
+ * (validateUsername). Unique, because the id is.
  */
-async function freeSyntheticUsername(desired: string, fallback: string): Promise<string> {
+async function freeSyntheticUsername(desired: string, syntheticId: string): Promise<string> {
+  const fallback = `${syntheticId}#npc`;
   const [user, alias] = await Promise.all([
     db.client.user.findFirst({ where: { username: { equals: desired, mode: "insensitive" }, role: { not: "npc" } }, select: { id: true } }),
     db.client.playerAlias.findFirst({ where: { aliasName: { equals: desired, mode: "insensitive" } }, select: { id: true } }),

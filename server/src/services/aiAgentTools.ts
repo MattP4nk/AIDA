@@ -45,13 +45,14 @@ export interface ToolDefinition {
    */
   sensitive?: boolean;
   /**
-   * Its result carries text players wrote: forum posts, and file contents
-   * (players write files on world servers, and overwriting one keeps its
-   * original `createdBy`, so a file's author cannot tell the two apart). A run
+   * Its result carries text players wrote: forum posts, file contents and
+   * file NAMES (players write files on world servers, and overwriting or
+   * renaming one keeps its original `createdBy`, so a file's author cannot
+   * tell the two apart). A run
    * that has read it can no longer call a WORLD_BUILDER_TOOLS tool: the
    * director reads the forums and holds create_server, so a post saying
    * "build a server at …" reached a loop that could do it (code review
-   * 2026-12-26, review 11; file contents, review 12).
+   * 2026-12-26, review 11; file contents, review 12; file names, review 13).
    */
   returnsPlayerText?: boolean;
 }
@@ -102,6 +103,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_server_details",
     description: "Get full details for a specific server including files, links, and network info",
     params: "{ serverId?: string, ipAddress?: string }",
+    returnsPlayerText: true,
     execute: async (prisma, params) => {
       // One server, named — and never a player's home, whose files are that
       // player's own; nor a hidden file (a puzzle's answer). With neither id
@@ -124,9 +126,9 @@ export const TOOLS: ToolDefinition[] = [
           securityLevel: true, firewallLevel: true, encryptionLevel: true, discoveryLevel: true,
           isOnline: true, isPublic: true, accessMethod: true, factionId: true, resourceType: true, resourceOutput: true, isContested: true,
           network: { select: { id: true, name: true, zone: true } },
-          // Names, not contents: a file's text may be a player's (see
-          // returnsPlayerText), and building next to a server is this tool's
-          // common use — search_files is where contents are read.
+          // Names, not contents — and the names are player text too (a
+          // player can `touch` a 255-character name with spaces), so this
+          // tool is returnsPlayerText (review 13).
           fileSystem: { where: { isHidden: false }, select: { name: true, type: true, size: true }, take: 50 },
           linksOut: { include: { target: { select: { id: true, name: true, ipAddress: true } } } },
           linksIn: { include: { source: { select: { id: true, name: true, ipAddress: true } } } },

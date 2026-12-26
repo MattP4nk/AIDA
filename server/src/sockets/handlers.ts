@@ -545,12 +545,9 @@ export function setupSocketHandlers(io: GameIO): void {
     // The typist's key as the recipient knows them — `alias:<id>` behind an
     // alias, or the indicator would show under their real id — and the
     // recipient may be such a key too (the chat keys hidden contacts so).
-    const relayTyping = async (event: "typing:start" | "typing:stop", data: { recipientId?: unknown }) => {
-      if (!generalRateLimit()) return;
-      const userId = getUserId(socket);
-      if (!userId || typeof data?.recipientId !== "string" || data.recipientId.length > 128) return;
+    const relayTyping = async (event: "typing:start" | "typing:stop", userId: string, key: string) => {
       const aliasService = getService<AliasService>(ALIAS_SERVICE);
-      const recipientId = await aliasService.resolveKey(data.recipientId);
+      const recipientId = await aliasService.resolveKey(key);
       if (!recipientId) return;
       const me = await aliasService.publicIdentity(userId, recipientId);
       io.to(`user:${recipientId}`).emit(event, { userId: me.id });
@@ -558,11 +555,29 @@ export function setupSocketHandlers(io: GameIO): void {
     // One at a time, in arrival order: each relay awaits DB lookups, so a
     // `stop` sent right after a `start` could finish first and leave the
     // recipient seeing "typing" with nothing to clear it — the client keeps no
-    // timeout (code review 2026-12-26, review 12).
+    // timeout (code review 2026-12-26, review 12). The rate limit and the
+    // payload checks run on ARRIVAL, before queuing (run inside the queue, a
+    // flood grew the chain without bound — review 13), and events waiting for
+    // the same recipient COALESCE: only the latest state is sent, so a
+    // trailing `stop` is never dropped and the queue holds at most one entry
+    // per recipient, MAX_TYPING_RECIPIENTS of them.
+    const MAX_TYPING_RECIPIENTS = 8;
     let typingChain: Promise<void> = Promise.resolve();
+    const typingWaiting = new Map<string, "typing:start" | "typing:stop">();
     const queueTyping = (event: "typing:start" | "typing:stop", data: { recipientId?: unknown }) => {
+      if (!generalRateLimit()) return;
+      const userId = getUserId(socket);
+      const key = data?.recipientId;
+      if (!userId || typeof key !== "string" || key.length > 128) return;
+      if (typingWaiting.has(key)) { typingWaiting.set(key, event); return; }
+      if (typingWaiting.size >= MAX_TYPING_RECIPIENTS) return;
+      typingWaiting.set(key, event);
       typingChain = typingChain
-        .then(() => relayTyping(event, data))
+        .then(() => {
+          const latest = typingWaiting.get(key)!;
+          typingWaiting.delete(key);
+          return relayTyping(latest, userId, key);
+        })
         .catch((err) => logger.warn({ err }, "typing relay failed"));
     };
     socket.on("typing:start", (data) => queueTyping("typing:start", data));

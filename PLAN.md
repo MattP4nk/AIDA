@@ -6957,6 +6957,43 @@ verify-fixture-user-cleanup caught AI-8b deleting users directly; now tracked th
 trackFixtureUser. Suite 126 ok / 0 fail (2885 checks, check-fixture-leaks clean); golden green;
 svelte-check 0 / 25; tsc, eslint, typecheck:scripts, verify-doc-attachment clean.
 
+### Phase 9 step 5 — thirteenth code review (2026-12-26)
+
+Review of `666ba73`: 10 findings; 9 fixed, 1 refuted. All in the previous batch's fixes.
+
+- **Self-verdict guard was a JSON parse** — an unclosed `{` first, a nested object, single quotes
+  or a bare key got past. `carriesOwnVerdict` is now a pattern (`safe` in any quoting, `:` or `=`,
+  any value readModerationVerdict accepts). A config with `"safe": true` is held for review too:
+  indistinguishable from the attack, and a hold is released by a human.
+- **Decision-model re-check** no longer applies it (delivery never did: a decision model writes
+  no text).
+- **File NAMES are player text** (`touch` takes 255 chars with spaces): get_server_details is
+  `returnsPlayerText`. The previous harness control asserted the opposite and was changed.
+- **Reveal cooldown raced**: the wait is claimed synchronously before the first await, released
+  when no roll is spent (too little skill, no progress row).
+- **Typing queue unbounded**: rate limit and payload checks on arrival; waiting events coalesce
+  per recipient (latest state wins, a trailing stop is never dropped), at most 8 recipients queued.
+- **NPC fallback name** `npc_forum_<handle>` was a legal username for short handles: now
+  `<synthetic id>#npc` (no player name contains `#`).
+- **set**: a number only when `String(Number(v)) === v` and finite (`0042`, 20-digit ids, NaN stay
+  text); quotes stripped only around one quoted span.
+- **lineSyntax** `set` comment brought in line with the handler (behaviour unchanged: quotes pass
+  through because `=` expressions need them).
+- **Refuted**: "legacy player-role persona rows are now duplicated" — the dev DB was reset
+  2026-12-22 and the seed reconciles every persona account by its canonical email (checked first);
+  a non-npc username match is now a real player, which is the takeover review 12 closed.
+
+Harnesses: s7-moderation 48 (variants held, prose control, decision re-check), agentloop 38
+(details taints; control on get_servers), calc-safety 21 (exact numbers, quote span),
+alias-identity 46 (no-roll no-wait, ten concurrent → one roll, typing burst merged and ends on
+stop, double-collision NPC). **Controls: 10 RED** — pattern
+guard, decision re-check, details taint, no-roll-no-wait, typing coalescing (unmerged burst
+delivered 7 events), NPC fallback (threw), exact numbers, one quoted span, and the reveal race
+twice: removing the claim went RED through a cascade (the earlier retry check), so it was re-run
+with the wait written after the roll as before — ten concurrent attempts got 3 rolls. Suite 126 ok
+/ 0 fail (2892 checks, fixture leaks clean); golden green; svelte-check 0 / 25; tsc, eslint,
+typecheck:scripts, verify-doc-attachment clean.
+
 ## Effort summary
 
 | Phase | Focus | Est. | Gated on |

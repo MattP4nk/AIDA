@@ -270,7 +270,9 @@ async function body() {
         await run([{ tool: "search_files", params: { query: "DIRECTOR" } }, build]);
         check("after search_files, create_server is refused too", built === 1, `built ${built}×`);
         await run([{ tool: "get_server_details", params: { serverId: "none" } }, build]);
-        check("CONTROL: after get_server_details (names only) it still builds", built === 2, `built ${built}×`);
+        check("after get_server_details too — file names are player text (review 13)", built === 1, `built ${built}×`);
+        await run([{ tool: "get_servers", params: {} }, build]);
+        check("CONTROL: after a tool with no player text it still builds", built === 2, `built ${built}×`);
       } finally {
         search.execute = savedS;
       }

@@ -281,6 +281,13 @@ export default class AliasService {
       const minutes = Math.ceil((waitUntil - Date.now()) / 60000);
       return { success: false, message: `Your last lead on "${alias.aliasName}" went cold. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.` };
     }
+    // Claim the wait NOW, before any await: it was written only after a failed
+    // roll, so ten concurrent attempts all passed the check above and rolled
+    // ten times (review 13). Released below when no roll happens; a success
+    // makes it moot (revealedBy answers first).
+    const now = Date.now();
+    for (const [k, until] of this.revealCooldowns) if (until <= now) this.revealCooldowns.delete(k);
+    this.revealCooldowns.set(cooldownKey, now + REVEAL_COOLDOWN_MS);
 
     // Skill check: forensics + socialEng vs threshold. They are COLUMNS: this
     // read the `skills` Json, which nothing fills (default {}), so every
@@ -291,6 +298,7 @@ export default class AliasService {
       select: { forensics: true, socialEng: true },
     });
     if (!observerProgress) {
+      this.revealCooldowns.delete(cooldownKey);
       return { success: false, message: "Cannot assess your skills." };
     }
 
@@ -300,6 +308,7 @@ export default class AliasService {
     const threshold = 40; // Combined skill needed to reveal
 
     if (combinedSkill < threshold) {
+      this.revealCooldowns.delete(cooldownKey); // no roll was spent
       return {
         success: false,
         message: `Your investigation skills are insufficient. (forensics + socialEng: ${combinedSkill}/${threshold})`,
@@ -309,9 +318,6 @@ export default class AliasService {
     // Random element: 60% base chance + skill bonus
     const chance = Math.min(0.95, 0.6 + (combinedSkill - threshold) * 0.01);
     if (this.roll() > chance) {
-      const now = Date.now();
-      for (const [k, until] of this.revealCooldowns) if (until <= now) this.revealCooldowns.delete(k);
-      this.revealCooldowns.set(cooldownKey, now + REVEAL_COOLDOWN_MS);
       return {
         success: false,
         message: `Your investigation didn't uncover anything this time. Try again in ${REVEAL_COOLDOWN_MS / 60000} minutes.`,

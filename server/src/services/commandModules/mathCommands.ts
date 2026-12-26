@@ -229,18 +229,22 @@ export class MathCommandsModule implements CommandModule {
         const r = engine.assign(varName, valueStr.slice(1));
         return r.success ? successResult(`Set ${r.result}`) : errorResult(r.error ?? "Could not set the variable");
       }
-      if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(valueStr)) {
+      // A number only when it reads back exactly as typed: `0042`, `02134`
+      // and 20-digit ids are text (Number() dropped the zeros and the digits
+      // past 2^53 — review 13).
+      if (Number.isFinite(Number(valueStr)) && String(Number(valueStr)) === valueStr) {
         engine.setVariable(varName, Number(valueStr), "number");
-        return successResult(`Set ${varName} = ${Number(valueStr)}`);
+        return successResult(`Set ${varName} = ${valueStr}`);
       }
       if (valueStr === "true" || valueStr === "false") {
         engine.setVariable(varName, valueStr === "true", "boolean");
         return successResult(`Set ${varName} = ${valueStr}`);
       }
-      // Text; matching outer quotes are the player's, not part of it
+      // Text; quotes around ONE quoted span are the player's, not part of it
       // (set is a raw-text command, so `set x "hi there"` arrives quoted).
-      const quoted = /^(["'])([^]*)\1$/.exec(valueStr);
-      const text = quoted ? quoted[2]! : valueStr;
+      // `"a" and "b"` is not one span and stays as typed (review 13).
+      const quoted = /^"([^"]*)"$|^'([^']*)'$/.exec(valueStr);
+      const text = quoted ? (quoted[1] ?? quoted[2])! : valueStr;
       engine.setVariable(varName, text, "string");
       return successResult(`Set ${varName} = "${text}"`);
     } catch (e) {

@@ -160,6 +160,12 @@ console.log("\nC6 — `set` stores as typed, `=` calculates, calc's name rule ho
   check("without `=`, text stays text: a date, a phone number, a hyphenated host, O'Brien, `2+3`",
     asTyped.every((o) => o.ok) && val("date") === '"2026-12-26"' && val("phone") === '"555-1234"' && val("host") === '"my-server"' && val("who") === `"O'Brien"` && val("sum") === '"2+3"',
     JSON.stringify(["date", "phone", "host", "who", "sum"].map(val)));
+  // Review 13: Number() dropped leading zeros and digits past 2^53; and any
+  // value starting and ending with a quote lost both.
+  const exact = [await set("pin", "0042"), await set("zip", "02134"), await set("id", "12345678901234567890"), await set("nan", "NaN"), await set("two", '"a"', "and", '"b"'), await set("neg", "-3.5")];
+  check("a number only when it reads back as typed: 0042, 02134, a 20-digit id, NaN stay text; -3.5 is a number; `\"a\" and \"b\"` keeps its quotes",
+    exact.every((o) => o.ok) && val("pin") === '"0042"' && val("zip") === '"02134"' && val("id") === '"12345678901234567890"' && val("nan") === '"NaN"' && val("two") === '""a" and "b""' && val("neg") === "-3.5" && val("neg + 1") === "-2.5",
+    JSON.stringify(["pin", "zip", "id", "nan", "two", "neg"].map(val)));
   const del = await set("delete", "=", "5");
   check("`set delete = 5` assigns a variable named delete (not read as the delete command)", del.ok && engine.getVariable("delete")?.value === 5, del.text);
   const reserved = await set("true", "0");

@@ -128,6 +128,8 @@ async function main() {
       await prisma.playerProgress.update({ where: { userId: b.id }, data: { forensics: 7, socialEng: 8 } });
       const weak = await aliases.attemptReveal(b.id, aliasName);
       check("the skill check reads the columns (7 + 8 = 15/40; the Json read 0)", !weak.success && /15\/40/.test(weak.message), weak.message);
+      const weakAgain = await aliases.attemptReveal(b.id, aliasName);
+      check("too little skill spends no roll, so it starts no wait", /15\/40/.test(weakAgain.message), weakAgain.message);
       // Review 12: a real username was accepted, and its answer differed from
       // a hidden player's — a free test of who has an alias.
       const byUsername = await aliases.attemptReveal(b.id, a.name);
@@ -144,6 +146,14 @@ async function main() {
         const retried = await aliases.attemptReveal(c.id, aliasName.toUpperCase());
         check("a failed roll starts a cooldown: the retry is refused, not re-rolled (review 12)", !missed.success && !retried.success && /Try again in 10 minutes/.test(missed.message) && /went cold/.test(retried.message),
           `${missed.message} | ${retried.message}`);
+        // Review 13: the wait was written only after a failed roll, so
+        // concurrent attempts all passed the check and each rolled.
+        (aliases as any).revealCooldowns.clear();
+        let rolls = 0;
+        aliases.roll = () => { rolls++; return 1; };
+        const burst = await Promise.all(Array.from({ length: 10 }, () => aliases.attemptReveal(c.id, aliasName)));
+        check("ten concurrent attempts get ONE roll; the rest are told to wait", rolls === 1 && burst.filter((x: any) => /went cold/.test(x.message)).length === 9, `${rolls} rolls`);
+        aliases.roll = () => 0;
         (aliases as any).revealCooldowns.clear(); // the wait, passed
         r = await aliases.attemptReveal(c.id, aliasName);
       } finally {
@@ -212,9 +222,12 @@ async function main() {
       sb.on("typing:start", onStart); sb.on("typing:stop", onStop);
       const burst: string[] = [];
       for (let i = 0; i < 12; i++) { const ev = i % 2 ? "stop" : "start"; burst.push(ev); sa.emit(`typing:${ev}`, { recipientId: b.id }); }
-      for (let i = 0; i < 40 && seen.length < burst.length; i++) await new Promise((r) => setTimeout(r, 100));
+      for (let i = 0; i < 15 && seen.length < burst.length; i++) await new Promise((r) => setTimeout(r, 100));
       sb.off("typing:start", onStart); sb.off("typing:stop", onStop);
-      check("a burst of start/stop arrives in the order it was sent (ends on stop)", seen.join() === burst.join(), seen.join());
+      // Waiting events coalesce per recipient (review 13), so B may get fewer
+      // — but the LAST state always arrives, after the others.
+      for (let i = 0; i < 10 && seen.at(-1) !== "stop"; i++) await new Promise((r) => setTimeout(r, 100));
+      check("a burst of start/stop: B's last event is stop, and FEWER events than were sent (waiting ones merged)", seen.length > 0 && seen.length < burst.length && seen.at(-1) === "stop", seen.join());
 
       const atC = next(sc, "message:received");
       await cmd(sa, "msg", c.name, `hi ${tag}`);
@@ -313,6 +326,16 @@ async function main() {
         check("a handle equal to an alias: the npc account does not take the alias's name either", row(asAlias)?.username.toLowerCase() !== aliasName.toLowerCase(), JSON.stringify(row(asAlias)));
         const again = await resolveNpcHandleUserId(a.name.toLowerCase());
         check("CONTROL: the same handle resolves to the same npc account next time", again === asPlayer, `${again} vs ${asPlayer}`);
+        // Review 13: the fallback was the bare id `npc_forum_<handle>`, a legal
+        // username for short handles — a player holding both names made that
+        // handle fail for good.
+        const h = `q${(Date.now() % 1e7).toString(36)}`;
+        const p1 = await register(h), p2 = await register(`npc_forum_${h}`);
+        let both = "";
+        try { both = keep(await resolveNpcHandleUserId(h)); } catch (e) { both = `THREW ${(e as Error).message.slice(0, 80)}`; }
+        const bothRow = await prisma.user.findUnique({ where: { id: both }, select: { username: true, role: true } }).catch(() => null);
+        check("players holding the handle AND npc_forum_<handle>: the npc account still forms, under a name no player can hold",
+          p1.status === 201 && p2.status === 201 && bothRow?.role === "npc" && bothRow.username.includes("#"), `${p1.status}/${p2.status} ${both} ${JSON.stringify(bothRow)}`);
       }
     }
 

@@ -104,7 +104,7 @@ export const RAW_TEXT_COMMANDS: ReadonlyMap<string, RawTextLayout> = new Map<str
   ["admin", { values: (sub) => (sub === "broadcast" ? 1 : sub === "kick" || sub === "ban" ? 2 : ALL) }],
   ["write", { values: 1 }], // <file> <text>
   ["calc", { values: 0, expression: true }], ["expr", { values: 0, expression: true }], ["math", { values: 0, expression: true }],
-  ["set", { values: 1, expression: true }], // <var> <expression>
+  ["set", { values: 1, expression: true }], // <var> <value> | <var> = <expression> — quotes pass through: the expression needs them, and set strips one quoted span from a text value itself
   ["decode", { values: 1 }], // <method> <text…>
 ]);
 
