@@ -99,8 +99,11 @@ naive shell implementation wrong.
 
 **Raw-text commands are not lexed** (`msg`, `mail`, `write`, `calc`, … — `lineSyntax.ts`
 `RAW_TEXT_COMMANDS`, maintainer's "keep literal" decision). `splitRawText` splits on whitespace;
-quotes of either kind group only the command's first VALUE words (recipient, file name, subject —
-a per-command count read from each handler), and the FREE TEXT after them keeps every character:
+quotes of either kind group only the command's first VALUE words (recipient, file name, subject),
+and the FREE TEXT after them keeps every character. Each command's `RawTextLayout` declares its
+value-word count (by subcommand where it varies), the flags its handler drops (`-e`/`--encrypt`,
+forum's `--proxy` and `--tags <value>` — they stand anywhere and count as neither), and whether its
+text is an expression; `verify-phase9-pipes` P8 reads every handler and fails on drift. So:
 `msg bob I can't, won't do it` sends exactly that. The lexer paired those apostrophes and removed
 them (fourth review 2026-12-25). Inside `"…"` a backslash escapes `"` and `\`. Free text that
 STARTS with a `"…"` span has it unquoted — the form `MailDialog` / `ForumDialog` send and the forum
@@ -286,12 +289,15 @@ written only when the last command finished (`lastCompleted` — a legacy comman
 even past the limit, and is then neither reported stopped nor exit 124; a stream stage the limit cut
 off, a crash, or a stop before it writes nothing) and did not return an error (`lastFailed`; a text
 command's non-zero exit, like `grep`'s no-match, still writes). A last stage that throws is a crash
-(exit 1, "the last command failed"), even when the limit passed while it ran. Each command that
-RUNS spends a rate-limit slot, an audit row and `commandsExecuted`; stages a stop never reached cost
-nothing, and a line refused before any command runs — a skill gate, a missing `<` file, an
-unwritable `>` — gets exactly its own slots back and leaves no audit row, counter or history entry
-(a line of more than 10 commands is refused; the refusal says when to retry). Each stage passes its
-own skill gate; history keeps the line as typed, and `stats` counts its stages. A stage that throws prints "`<name>`: command failed" and the line goes on. The
+(exit 1, "the last command failed"), even when the limit passed while it ran. What a line costs is
+decided in ONE place, `commandProcessor.settleLine`, run in `executeCommand`'s `finally`: each
+command that RAN spends a rate-limit slot, an audit row and `commandsExecuted`, and is one of the
+history entry's stages (what `stats` counts); stages a stop never reached cost nothing; a line
+refused before any command runs — a skill gate, a missing `<` file, an unwritable `>` — gets every
+slot back and never enters history (the entry is added as the first command starts); a line naming
+an unknown command ran nothing and costs one, for the unknown command; a throw settles too. (A line
+of more than 10 commands is refused; the refusal says when to retry.) Each stage passes its own
+skill gate; history keeps the line as typed. A stage that throws prints "`<name>`: command failed" and the line goes on. The
 last legacy stage's `suggestedCommand` / `soundEvent` (and `renderMode`, when output is on screen)
 reach the client.
 

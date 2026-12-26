@@ -103,13 +103,6 @@ export interface PipelineOutcome {
    * its empty output is real.
    */
   lastFailed: boolean;
-  /**
-   * Stages that started: each was a command that ran. Those after it never
-   * did — a refusal or the time limit stopped the line first — and cost
-   * nothing: no rate-limit slot, audit row or counter (fourth review
-   * 2026-12-25).
-   */
-  ran: number;
 }
 
 /** A file's text as a pipe carries it: display lines (no `\r`), plus the exact text. */
@@ -197,6 +190,12 @@ export async function runPipeline(
     stopAfter?: () => boolean;
     /** A stage threw (it has already been reported on the screen). */
     onStageError?: (stage: string, err: unknown) => void;
+    /**
+     * Stage `i` is starting: it is a command that ran. Those a refusal or the
+     * time limit stopped the line before never started, and cost nothing
+     * (commandProcessor.settleLine — fourth and fifth reviews).
+     */
+    onStageStart?: (i: number) => void;
   },
 ): Promise<PipelineOutcome> {
   const limitMs = opts.timeLimitMs ?? STANDALONE_TIME_LIMIT_MS;
@@ -214,14 +213,13 @@ export async function runPipeline(
   let lastCompleted = false;
   let lastFailed = false;
   let lastThrew = false;
-  let ran = 0;
 
   try {
     for (let i = 0; i < stages.length; i++) {
       const stage = stages[i]!;
       const last = i === stages.length - 1;
       const pipe = new Pipe();
-      ran = i + 1;
+      opts.onStageStart?.(i);
       try {
         if (stage.kind === "stream") {
           const out: LineSink = last
@@ -290,5 +288,5 @@ export async function runPipeline(
     timeoutNotice = `pipeline: stopped after ${limitMs / 1000}s (time limit)`;
     exitCode = EXIT_TIMED_OUT;
   }
-  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras, lastCompleted, lastFailed, ran };
+  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras, lastCompleted, lastFailed };
 }

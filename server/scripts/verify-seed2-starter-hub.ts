@@ -192,6 +192,12 @@ async function main() {
     await runSocketCommandText(socket, "forum", { args: ["post", "junction", '"meet at the gateway"', '"tonight, 10.10.10.1"'], terminalCols: 100, timeoutMs: 15000 });
     const mine = await prisma.post.findFirst({ where: { forumId: hub!.id, authorHandle: name } });
     check("a quoted title survives (a new player can post as the rules say)", mine?.title === "meet at the gateway" && mine?.content === "tonight, 10.10.10.1", mine ? `${mine.title} / ${mine.content}` : "no post");
+    // Flags may stand before the title (lineSyntax's forum layout; the handler takes them out first).
+    await runSocketCommandText(socket, "forum", { args: ["post", "junction", "--tags", "rdv,tonight", '"the second"', '"body two"'], terminalCols: 100, timeoutMs: 15000 });
+    const second = await prisma.post.findFirst({ where: { forumId: hub!.id, authorHandle: name, title: "the second" } });
+    check("`forum post junction --tags a,b \"title\" \"text\"` — tags before the title — keeps the title, the text and the tags (was: titled \"--tags\")",
+      second?.content === "body two" && second.tags.join(",") === "rdv,tonight",
+      second ? `${second.title} / ${second.content} / ${second.tags}` : `no post titled "the second": ${(await prisma.post.findMany({ where: { forumId: hub!.id, authorHandle: name }, select: { title: true } })).map((p) => p.title).join(", ")}`);
     const after = await run("access", "junction");
     check("once registered, the hint shows the real post command", after.includes('forum post junction "title" "text"'));
   } finally {

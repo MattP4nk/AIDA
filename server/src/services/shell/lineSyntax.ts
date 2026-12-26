@@ -17,9 +17,32 @@
 import { parse, tokenize, wordText, ShellParseError, type CommandNode } from "../../../../shared/shell";
 import type { PipelinePlan } from "../../../../shared/types";
 
-/** How many of a raw-text command's first arguments are single values; the rest is free text. */
-type ValueWords = number | ((sub: string) => number);
+/**
+ * How one raw-text command's handler reads its arguments — declared here, in
+ * one place, so the splitter follows the handler instead of guessing (fifth
+ * review 2026-12-26: each guess missed a case — the last, a flag before the
+ * recipient). verify-phase9-pipes reads every handler's source and fails if
+ * one drifts from its layout.
+ */
+export interface RawTextLayout {
+  /**
+   * How many of its first arguments are single VALUES — a recipient, a file
+   * name, a subject, a subcommand — counting neither flags nor a flag's
+   * value: the index the handler slices its free text from
+   * (`args.slice(1).join(" ")` → 1). By subcommand when it varies. ALL: no
+   * free text.
+   */
+  values: number | ((sub: string) => number);
+  /** Flags the handler drops wherever they stand (`msg -e bob hi`). Never a value, never text. */
+  flags?: readonly string[];
+  /** Flags whose next word is their value (`forum post f --tags a,b "title" text`). */
+  valueFlags?: readonly string[];
+  /** The free text is an expression: its quotes are the expression engine's (`"a"` is a string). */
+  expression?: true;
+}
+
 const ALL = Number.POSITIVE_INFINITY;
+const ENCRYPT_FLAGS = ["-e", "--encrypt"] as const;
 /** forum's subcommands that end in free text: post/reply/edit/report after the forum and a title or post; search after the forum. */
 const FORUM_VALUE_WORDS: Readonly<Record<string, number>> = { post: 3, reply: 3, edit: 3, report: 3, search: 2 };
 
@@ -32,25 +55,22 @@ const FORUM_VALUE_WORDS: Readonly<Record<string, number>> = { post: 3, reply: 3,
  * rules `write todo.txt don't forget` was a syntax error, and `write f a > b`
  * wrote "a" and sent the confirmation into a file named b.
  *
- * Each maps to how many of its first arguments are single VALUES — a
- * recipient, a file name, a subject, a subcommand — where quotes group words
- * (`msg "The Architect" hi`); after them comes FREE TEXT, kept exactly as
- * typed (splitRawText). Read from each handler: the index its free text is
- * sliced from (`args.slice(1).join(" ")` → 1). ALL: no free text.
+ * Each maps to its handler's argument layout; splitRawText follows it.
  */
-export const RAW_TEXT_COMMANDS: ReadonlyMap<string, ValueWords> = new Map<string, ValueWords>([
+export const RAW_TEXT_COMMANDS: ReadonlyMap<string, RawTextLayout> = new Map<string, RawTextLayout>([
   // messages and other prose
-  ["msg", 1], ["dm", 1], ["message", 1], // <user> <text>
-  ["mail", 2], // <user> <subject> <text>; report <id> <reason>
-  ["forum", (sub) => FORUM_VALUE_WORDS[sub] ?? ALL],
-  ["chat", ALL], ["contact", ALL], // subcommands and ids only
-  ["key.contact", 0], // all of it is the message
-  ["admin", (sub) => (sub === "broadcast" ? 1 : sub === "kick" || sub === "ban" ? 2 : ALL)],
-  ["write", 1], // <file> <text>
-  // math: the expression engine reads its own quotes ("a" is a string)
-  ["calc", 0], ["expr", 0], ["math", 0],
-  ["set", 1], // <var> <expression>
-  ["decode", 1], // <method> <text…>
+  ["msg", { values: 1, flags: ENCRYPT_FLAGS }], // <user> <text> [-e]
+  ["dm", { values: 1, flags: ENCRYPT_FLAGS }],
+  ["message", { values: 1, flags: ENCRYPT_FLAGS }],
+  ["mail", { values: 2, flags: ENCRYPT_FLAGS }], // <user> <subject> <text> [-e]; report <id> <reason>
+  ["forum", { values: (sub) => FORUM_VALUE_WORDS[sub] ?? ALL, flags: ["--proxy"], valueFlags: ["--tags"] }],
+  ["chat", { values: ALL }], ["contact", { values: ALL }], // subcommands and ids only
+  ["key.contact", { values: 0 }], // all of it is the message
+  ["admin", { values: (sub) => (sub === "broadcast" ? 1 : sub === "kick" || sub === "ban" ? 2 : ALL) }],
+  ["write", { values: 1 }], // <file> <text>
+  ["calc", { values: 0, expression: true }], ["expr", { values: 0, expression: true }], ["math", { values: 0, expression: true }],
+  ["set", { values: 1, expression: true }], // <var> <expression>
+  ["decode", { values: 1 }], // <method> <text…>
 ]);
 
 export const CHAINING_NOT_YET =
@@ -60,9 +80,6 @@ export type LinePlan =
   | { kind: "command"; command: string; args: string[] }
   | { kind: "pipeline"; plan: PipelinePlan }
   | { kind: "error"; message: string };
-
-/** Raw-text commands whose free text is an expression: the engine reads `"…"` itself, as a string. */
-const EXPRESSION_COMMANDS: ReadonlySet<string> = new Set(["calc", "expr", "math", "set"]);
 
 /**
  * The quoted span opening at `line[i]` (a ' or "), if it closes where a word
@@ -93,10 +110,13 @@ function quotedSpan(line: string, i: number): { text: string; end: number } | nu
  * — it pairs apostrophes as quotes and removes them, so `msg bob I can't,
  * won't do it` sent "I cant, wont do it" (fourth review 2026-12-25).
  *
- * Words split on whitespace. In the command name and its VALUE words
- * (RAW_TEXT_COMMANDS) a quoted span — ' or " — that starts a word and closes
- * where a word ends is one word, quotes removed: `write 'my notes.txt' don't
- * forget` names `my notes.txt`. Any other quote is a character.
+ * Words split on whitespace, following the command's RawTextLayout. In the
+ * command name and its VALUE words a quoted span — ' or " — that starts a
+ * word and closes where a word ends is one word, quotes removed: `write 'my
+ * notes.txt' don't forget` names `my notes.txt`. Any other quote is a
+ * character. The layout's flags (and a value flag's value) stand as typed
+ * wherever they come before the text, and count as neither: `msg -e bob
+ * "hi there"` has bob as the recipient and "hi there" as the text.
  *
  * FREE TEXT after the value words keeps every character — quotes,
  * apostrophes, backslashes: `msg bob 'cause the admins' logs` sends exactly
@@ -105,37 +125,56 @@ function quotedSpan(line: string, i: number): { text: string; end: number } | nu
  * rules teach (`mail bob "subject" "body"`, `forum post junction "title"
  * "text"`): free text that STARTS with a double-quoted span has that span
  * unquoted, its escapes read; the words after it stay as typed (`--encrypt`).
- * Not for the expression commands, whose engine reads the quotes as a string.
+ * Not for an `expression` layout, whose engine reads the quotes as a string.
  */
 export function splitRawText(line: string): string[] {
   const words: string[] = [];
-  /** Arguments (words after the command) that are values, by the command and its first argument. */
-  const valueWords = (): number => {
-    const spec = RAW_TEXT_COMMANDS.get((words[0] ?? "").toLowerCase());
-    if (spec === undefined) return ALL;
-    return typeof spec === "number" ? spec : spec((words[1] ?? "").toLowerCase());
-  };
+  const firstWord = line.trimStart().split(/\s+/, 1)[0]!.toLowerCase();
+  const layout = RAW_TEXT_COMMANDS.get(firstWord);
+  /** Arguments that are values (flags and their values not counted), so far. */
+  let valuesSeen = 0;
+  let firstValue: string | undefined;
   let freeTextStarted = false;
+  let flagValueNext = false;
+  const valueWords = (): number => {
+    if (!layout) return ALL;
+    return typeof layout.values === "number" ? layout.values : layout.values((firstValue ?? "").toLowerCase());
+  };
   let i = 0;
   while (i < line.length) {
     while (i < line.length && /\s/.test(line[i]!)) i++;
     if (i >= line.length) break;
+    let j = i;
+    while (j < line.length && !/\s/.test(line[j]!)) j++;
+    const bare = line.slice(i, j);
+    const isCommand = words.length === 0;
+
+    // A flag, or a flag's value: as typed, and not a value or the text's start.
+    if (!isCommand && !freeTextStarted && (flagValueNext || layout?.flags?.includes(bare) || layout?.valueFlags?.includes(bare))) {
+      flagValueNext = !flagValueNext && (layout?.valueFlags?.includes(bare) ?? false);
+      words.push(bare);
+      i = j;
+      continue;
+    }
     const q = line[i];
-    const isValue = words.length === 0 || words.length - 1 < valueWords();
-    const opensFreeText = !isValue && !freeTextStarted && q === '"' && !EXPRESSION_COMMANDS.has((words[0] ?? "").toLowerCase());
+    const isValue = isCommand || valuesSeen < valueWords();
+    const opensFreeText = !isValue && !freeTextStarted && q === '"' && !layout?.expression;
     if (!isValue) freeTextStarted = true;
+    let word = bare;
+    let end = j;
     if ((isValue && (q === '"' || q === "'")) || opensFreeText) {
       const span = quotedSpan(line, i);
       if (span) {
-        words.push(span.text);
-        i = span.end;
-        continue;
+        word = span.text;
+        end = span.end;
       }
     }
-    let j = i;
-    while (j < line.length && !/\s/.test(line[j]!)) j++;
-    words.push(line.slice(i, j));
-    i = j;
+    words.push(word);
+    if (!isCommand && isValue) {
+      if (valuesSeen === 0) firstValue = word;
+      valuesSeen++;
+    }
+    i = end;
   }
   return words;
 }
@@ -149,7 +188,7 @@ function rawText(trimmed: string): LinePlan {
 function syntaxMessage(err: ShellParseError): string {
   const what = err.message.charAt(0).toLowerCase() + err.message.slice(1);
   const hint = /quote/.test(err.message)
-    ? " A ' or \" starts a quoted text that must be closed. To type an apostrophe, write it\\'s or wrap the words in double quotes."
+    ? " A ' or \" starts a quoted text that must be closed. To type an apostrophe here, write it\\'s or wrap the words in double quotes. (In a message — msg, mail, write and the like — type it as is.)"
     : "";
   return `syntax error: ${what} (column ${err.column + 1}).${hint}`;
 }

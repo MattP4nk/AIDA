@@ -338,35 +338,18 @@ export class SocialCommandsModule implements CommandModule {
 
     // Default: Send mail
     // Usage: mail <username> <subject> <message> [--encrypt|-e]
-    // Supports quoted usernames: mail "The Architect" <subject> <message>
+    // A quoted username (`mail "The Architect" …`) arrives as one argument,
+    // quotes removed: lineSyntax splitRawText follows mail's declared layout.
+    // (This re-parsed the joined arguments for quotes itself — a second
+    // parser that disagreed with the first; fifth review 2026-12-26.)
     const args = command.args || [];
     const encrypt = args.includes("--encrypt") || args.includes("-e");
     const filteredArgs = args.filter(
       (a: string) => a !== "--encrypt" && a !== "-e",
     );
-
-    // Parse recipient — handle quoted multi-word usernames
-    let recipientUsername: string | undefined;
-    let restArgs: string[];
-
-    const rawInput = filteredArgs.join(" ");
-    if (rawInput.startsWith('"')) {
-      const closeQuote = rawInput.indexOf('"', 1);
-      if (closeQuote > 1) {
-        recipientUsername = rawInput.substring(1, closeQuote);
-        restArgs = rawInput.substring(closeQuote + 1).trim().split(/\s+/);
-      } else {
-        // Unclosed quote — strip leading " and use first word
-        recipientUsername = filteredArgs[0]?.replace(/^"|"$/g, "");
-        restArgs = filteredArgs.slice(1);
-      }
-    } else {
-      recipientUsername = filteredArgs[0];
-      restArgs = filteredArgs.slice(1);
-    }
-
-    const subject = restArgs[0];
-    const content = restArgs.slice(1).join(" ");
+    const recipientUsername = filteredArgs[0];
+    const subject = filteredArgs[1];
+    const content = filteredArgs.slice(2).join(" ");
 
     if (!recipientUsername || !subject || !content) {
       return errorResult([
@@ -538,6 +521,18 @@ export class SocialCommandsModule implements CommandModule {
     context: CommandContext,
   ): Promise<CommandResult> {
     const { userId } = context;
+    // Flags may stand anywhere (lineSyntax RAW_TEXT_COMMANDS' forum layout):
+    // take them out first, so every position below is a real one. Read by
+    // position, `forum post f --tags a,b "title" text` was titled "--tags"
+    // and `forum --proxy access f` ran the subcommand "--proxy" (fifth
+    // review 2026-12-26).
+    const useProxy = command.args.includes("--proxy");
+    const tagsIndex = command.args.indexOf("--tags");
+    const tagsValue = tagsIndex !== -1 ? command.args[tagsIndex + 1] : undefined;
+    command = {
+      ...command,
+      args: command.args.filter((a, i) => a !== "--proxy" && (tagsIndex === -1 || (i !== tagsIndex && i !== tagsIndex + 1))),
+    };
     const subCommand = command.args[0]?.toLowerCase();
 
     const forumService = forumsSvc();
@@ -591,7 +586,6 @@ export class SocialCommandsModule implements CommandModule {
 
       // forum scan - discover new forums
       if (subCommand === "scan") {
-        const useProxy = command.args.includes("--proxy");
         const result = await forumService.access.scanForForums(userId, useProxy);
 
         const rows: Array<{ label: string; value: string }> = [
@@ -644,10 +638,9 @@ export class SocialCommandsModule implements CommandModule {
         if (!forumId) {
           return errorResult("Usage: forum access <forum> [page] [--proxy]");
         }
-        const page = pageArg(command.args.slice(2).filter((a) => a !== "--proxy")[0]);
+        const page = pageArg(command.args[2]);
         if (page === null) return errorResult("Usage: forum access <forum> [page] [--proxy]");
 
-        const useProxy = command.args.includes("--proxy");
         const access = await forumService.access.accessForum(
           userId,
           forumId,
@@ -755,21 +748,8 @@ export class SocialCommandsModule implements CommandModule {
       if (subCommand === "post") {
         const forumId = command.args[1];
         const title = command.args[2];
-
-        const tagsIndex = command.args.indexOf("--tags");
-        let tags: string[] | undefined;
-        const tagsValue =
-          tagsIndex !== -1 ? command.args[tagsIndex + 1] : undefined;
-        if (tagsValue) {
-          tags = tagsValue.split(",");
-        }
-        const contentParts = command.args
-          .slice(3)
-          .filter((_: string, i: number) => {
-            const absIdx = i + 3;
-            return absIdx !== tagsIndex && absIdx !== tagsIndex + 1;
-          });
-        const content = contentParts.join(" ");
+        const tags = tagsValue ? tagsValue.split(",") : undefined;
+        const content = command.args.slice(3).join(" ");
 
         if (!forumId || !title || !content) {
           return errorResult("Usage: forum post <forum> <title> <content> [--tags tag1,tag2]");

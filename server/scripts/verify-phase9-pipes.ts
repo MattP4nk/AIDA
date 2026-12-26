@@ -97,6 +97,11 @@ async function main() {
       && eq(args(`forum reply general p1 "yes" 'no'`), ["reply", "general", "p1", "yes", "'no'"])
       && eq(args(`msg bob "hello there" --encrypt`), ["bob", "hello there", "--encrypt"]),
     show([args(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), args(`forum reply general p1 "yes" 'no'`)]));
+  check("raw text: a declared flag before the values counts as neither — the recipient, subject and title stay where the handler reads them (was: `msg -e bob \"hi\"` sent the quotes)",
+    eq(args(`msg -e bob "hello there"`), ["-e", "bob", "hello there"]) && eq(args(`mail -e bob "my subject" "the body"`), ["-e", "bob", "my subject", "the body"])
+      && eq(args(`forum post general --tags a,b "title" "body"`), ["post", "general", "--tags", "a,b", "title", "body"])
+      && eq(args(`msg bob "hi" -e`), ["bob", "hi", "-e"]) && eq(args(`msg bob I said -e is "fine"`), ["bob", "I", "said", "-e", "is", `"fine"`]),
+    show([args(`msg -e bob "hello there"`), args(`forum post general --tags a,b "title" "body"`)]));
   check("…but not for an expression: `calc \"a\"` keeps its quotes, the engine's string; a single-quoted opening is free text as typed",
     eq(args(`calc "a"`), [`"a"`]) && eq(args(`set x "hi"`), ["x", `"hi"`]) && eq(args(`msg bob 'cause it's late`), ["bob", "'cause", "it's", "late"]),
     show([args(`calc "a"`), args(`set x "hi"`)]));
@@ -210,9 +215,19 @@ async function main() {
   check("a last stage that THREW after the limit passed crashed — \"lt: command failed\", exit 1, no time-limit notice (was: reported stopped, 124)",
     lateThrow.timeoutNotice === null && lateThrow.exitCode === 1 && eq(screenOf(lateThrow), ["!lt: command failed"]) && !lateThrow.lastCompleted,
     show({ n: lateThrow.timeoutNotice, code: lateThrow.exitCode, s: screenOf(lateThrow) }));
-  check("ran: the stages that started — all of a finished line; up to the refused one; up to the one the limit stopped after",
-    o1.ran === 2 && o8.ran === 2 && o11.ran === 1 && lateOut.ran === 1 && lastThrows.ran === 2,
-    show({ o1: o1.ran, o8: o8.ran, o11: o11.ran }));
+  const starts = async (stages: Parameters<typeof P.runPipeline>[0], timeLimitMs?: number) => {
+    const seen: number[] = [];
+    await P.runPipeline(stages, { stdin: null, fs: noFs, ...(timeLimitMs ? { timeLimitMs } : {}), onStageStart: (i) => seen.push(i) });
+    return seen;
+  };
+  const slowFirst: Parameters<typeof P.runPipeline>[0] = [{ kind: "legacy", name: "slow", run: async () => { await new Promise((r) => setTimeout(r, 80)); return { success: true, output: "x", timestamp: new Date() }; } }, stream("grep", ["zzz"])];
+  let stopNow = false;
+  const refusedSecond = [] as number[];
+  await P.runPipeline([legacy("a", { output: "x" }), { kind: "legacy", name: "b", run: async () => { stopNow = true; return { success: false, output: "b: refused", timestamp: new Date() }; } }, legacy("c", { output: "y" })],
+    { stdin: null, fs: noFs, stopAfter: () => stopNow, onStageStart: (i) => refusedSecond.push(i) });
+  const s1 = await starts([legacy("ls", { output: "a" }), stream("grep", ["a"])]), s2 = await starts(slowFirst, 30);
+  check("onStageStart: each stage that starts — all of a finished line; up to the refused one; up to the one the limit stopped after",
+    eq(s1, [0, 1]) && eq(refusedSecond, [0, 1]) && eq(s2, [0]), show({ s1, refusedSecond, s2 }));
   const legacyFails = await P.runPipeline([legacy("ls", { output: "a" }), legacy("lf", { success: false, output: "lf: database error" })], { stdin: null, fs: noFs });
   const grepMiss = await P.runPipeline([legacy("ls", { output: "a" }), stream("grep", ["zzz"])], { stdin: null, fs: noFs });
   check("lastFailed: a legacy last stage that RETURNED a failure; not a stream's non-zero exit (grep's no-match), not a success",
@@ -260,9 +275,10 @@ async function main() {
   proc.commandMap.set("p9slow", { ...fakeModule, commands: new Set(["p9slow"]),
     execute: async () => { await new Promise((r) => setTimeout(r, 150)); return { success: true, output: "late", timestamp: new Date() }; } });
   proc.commandMap.set("p9boom", { ...fakeModule, commands: new Set(["p9boom"]), execute: async () => { throw new Error("p9 kaboom"); } });
-  // An error RETURNED, as safeExecute's fallback returns one.
+  // The last stage crashing AFTER the time limit passed.
   proc.commandMap.set("p9late", { ...fakeModule, commands: new Set(["p9late"]),
     execute: async () => { await new Promise((r) => setTimeout(r, 150)); throw new Error("p9 late kaboom"); } });
+  // An error RETURNED, as safeExecute's fallback returns one.
   proc.commandMap.set("p9err", { ...fakeModule, commands: new Set(["p9err"]), execute: async () => ({ success: false, output: "p9err: database error", timestamp: new Date() }) });
   const written: Array<{ path: string; text: string }> = [];
   const stubFs = {
@@ -279,7 +295,8 @@ async function main() {
   const runLine = async (plan: any, recs: any[], ctx: any) => {
     const prepared = await proc.preparePipeline(plan, ctx);
     if (!prepared.ok) return { ...prepared.refusal, ran: 0, refusedBefore: true };
-    const { result, ran } = await proc.executePipeline(plan, recs, ctx, prepared.line);
+    let ran = 0;
+    const result = await proc.executePipeline(plan, recs, ctx, prepared.line, (n: number) => { ran = n; });
     return { ...result, ran, refusedBefore: false };
   };
   try {
@@ -341,6 +358,100 @@ async function main() {
     proc.commandMap.delete("p9boom");
     proc.commandMap.delete("p9err");
     proc.commandMap.delete("p9late");
+  }
+
+  // ── P7 ── the RULE, not an example (fifth review 2026-12-26: five rounds
+  // each found one cost charged at one site and not at another).
+  console.log("\nP7 — what a line costs: slots = audit rows = counter = stats stages = the commands that RAN, over many kinds of line");
+  {
+    const { minigameRefusal } = await import("../src/services/commandModules/helpers");
+    const uid = "cp7ledger0000000000000000";
+    const progressRepo = getService<any>(TOKENS.PLAYER_PROGRESS_REPOSITORY);
+    const saved = {
+      validate: proc.validateAfterRateLimit, build: proc.buildCommandContext, log: proc.logCommandExecution, inc: progressRepo.incrementCounter,
+    };
+    const audit: string[] = [];
+    let counter = 0;
+    type FsMode = "ok" | "deny" | "throwOnWrite";
+    let fsMode = "ok" as FsMode;
+    const p7Fs = {
+      updateFileContent: async (_s: string, _u: string, _p: string, text: string, append = false) => {
+        if (fsMode === "deny") return { success: false, message: "Permission denied", error: "PERMISSION_DENIED" };
+        if (fsMode === "throwOnWrite" && !(append && text === "")) throw new Error("p7 disk on fire");
+        return { success: true, message: "ok" };
+      },
+      checkCreatable: async () => ({ success: true, message: "ok" }),
+      createFile: async () => ({ success: true, message: "ok" }),
+      readFile: async () => ({ success: false, message: "File not found", error: "NOT_FOUND" }),
+    };
+    const p7ctx: any = { ...pctx, userId: uid, fileService: p7Fs,
+      gameStateManager: { getSession: () => ({ userId: uid, currentServerId: "srv-p7", currentDirectory: "/" }) } };
+    const p7mods = ["p7ok", "p7refuse", "p7throw", "p7gate"];
+    proc.commandMap.set("p7ok", { ...fakeModule, commands: new Set(["p7ok"]), execute: async () => ({ success: true, output: "ok", timestamp: new Date() }) });
+    proc.commandMap.set("p7refuse", { ...fakeModule, commands: new Set(["p7refuse"]),
+      execute: async (cmd: any) => minigameRefusal(cmd) ?? { success: true, output: "played", timestamp: new Date() } });
+    proc.commandMap.set("p7throw", { ...fakeModule, commands: new Set(["p7throw"]), execute: async () => { throw new Error("p7 kaboom"); } });
+    proc.commandMap.set("p7gate", { ...fakeModule, commands: new Set(["p7gate"]), execute: async () => ({ success: true, output: "never", timestamp: new Date() }) });
+    // The skill gate: a refusal from validateCommand's later checks.
+    proc.validateAfterRateLimit = async (_u: string, parsed: any) =>
+      [parsed.command, ...(parsed.pipeline?.stages ?? []).map((s: any) => s.command)].includes("p7gate") ? { valid: false, error: "p7gate: skill too low" } : { valid: true };
+    proc.buildCommandContext = async () => p7ctx;
+    proc.logCommandExecution = async (_u: string, record: any) => { audit.push(record.command); };
+    progressRepo.incrementCounter = async () => { counter++; };
+    try {
+      const lines: Array<{ line: string; ran: number; mode?: FsMode; why: string }> = [
+        { line: "p7ok", ran: 1, why: "a command" },
+        { line: "nosuchp7", ran: 1, why: "an unknown command costs one, as alone it always has" },
+        { line: "echo a | p7ok", ran: 2, why: "a pipeline that ran" },
+        { line: "echo a | grep b", ran: 2, why: "text commands only, grep's no-match exit 1" },
+        { line: "p7ok | nosuchp7", ran: 1, why: "a pipeline naming an unknown command ran nothing: one, for the unknown (was: every stage)" },
+        { line: "echo a | p7ok > out.txt", ran: 0, mode: "deny", why: "a `>` target refused before it ran" },
+        { line: "wc -l < missing.txt", ran: 0, why: "a `<` file missing" },
+        { line: "p7refuse | wc -l", ran: 1, why: "a stage refused in a pipe stops the line: wc never ran (was: stats counted it)" },
+        { line: "echo a | p7refuse | wc -l", ran: 2, why: "…the refusal second" },
+        { line: "p7throw", ran: 1, why: "a command that throws ran" },
+        { line: "echo a | p7ok > out.txt", ran: 2, mode: "throwOnWrite", why: "the `>` write throws after both ran (was: nothing settled)" },
+        { line: "p7gate", ran: 0, why: "a skill gate's refusal" },
+        { line: "echo a | p7gate", ran: 0, why: "…in a pipeline" },
+      ];
+      const rows: string[] = [];
+      let allOk = true;
+      for (const l of lines) {
+        proc.rateLimitMap.delete(uid);
+        proc.commandHistory.delete(uid);
+        audit.length = 0;
+        counter = 0;
+        fsMode = l.mode ?? "ok";
+        const parsed = proc.parseCommand(uid, l.line);
+        if (!parsed.isValid) { rows.push(`${l.line}: did not parse (${parsed.error})`); allOk = false; continue; }
+        const res = await proc.executeCommand(uid, parsed, {});
+        // The throw cases must really have thrown out of the line, or they test nothing.
+        const resText = Array.isArray(res.output) ? res.output.join("\n") : String(res.output ?? "");
+        if ((l.line === "p7throw" || l.mode === "throwOnWrite") && !/Command execution failed/.test(resText)) {
+          rows.push(`BAD ${l.line}: did not reach the throw path (${resText.slice(0, 60)})`);
+          allOk = false;
+        }
+        await new Promise((r) => setTimeout(r, 20)); // the counter and the log are fire-and-forget
+        const slots = (proc.rateLimitMap.get(uid) ?? []).length;
+        const hist: any[] = proc.commandHistory.get(uid) ?? [];
+        // What helpCommands' `stats` counts: each entry's stages, or its command.
+        const stats = hist.reduce((n, c) => n + (c.stages ?? [c.command]).length, 0);
+        const ok = slots === l.ran && audit.length === l.ran && counter === l.ran && stats === l.ran && hist.length === (l.ran > 0 ? 1 : 0);
+        if (!ok) allOk = false;
+        rows.push(`${ok ? "ok " : "BAD"} ${l.line}${l.mode ? ` [${l.mode}]` : ""} — ran ${l.ran}: slots ${slots}, audit ${audit.length}, counter ${counter}, stats ${stats}, history ${hist.length} (${l.why})`);
+      }
+      for (const r of rows) console.log(`    ${r}`);
+      check("for every line above, slots spent, audit rows, commandsExecuted and stats stages all equal the commands that ran, and history holds the line exactly when one did",
+        allOk, rows.filter((r) => r.startsWith("BAD")).join(" | "));
+    } finally {
+      proc.validateAfterRateLimit = saved.validate;
+      proc.buildCommandContext = saved.build;
+      proc.logCommandExecution = saved.log;
+      progressRepo.incrementCounter = saved.inc;
+      for (const m of p7mods) proc.commandMap.delete(m);
+      proc.rateLimitMap.delete(uid);
+      proc.commandHistory.delete(uid);
+    }
   }
 
   console.log("\nP3c — rate limit: when a multi-command line can retry");
@@ -423,6 +534,115 @@ async function main() {
     return /if \(\(await handshakeCheck\(\)\)\.needed\) \{\s*const inPipe = minigameRefusal\(command\);/.test(window);
   })();
   check("…and connect refuses there only when a handshake would start (a revisit with none connects; a wrong key is told so)", conn);
+
+  // ── P8 ── each raw-text command's declared layout against its handler.
+  console.log("\nP8 — every raw-text command's RawTextLayout matches what its handler reads (fifth review 2026-12-26)");
+  {
+    const MODS = "src/services/commandModules";
+    const parsed = new Map<string, { text: string; sf: ts.SourceFile }>();
+    const fileOf = (f: string) => {
+      if (!parsed.has(f)) {
+        const text = stripComments(readFileSync(`${MODS}/${f}`, "utf8"));
+        parsed.set(f, { text, sf: ts.createSourceFile(f, text, ts.ScriptTarget.Latest, true) });
+      }
+      return parsed.get(f)!;
+    };
+    const methodOf = (f: string, name: string): ts.MethodDeclaration | undefined => {
+      let found: ts.MethodDeclaration | undefined;
+      fileOf(f).sf.forEachChild(function visit(n) {
+        if (ts.isMethodDeclaration(n) && n.name && ts.isIdentifier(n.name) && n.name.text === name) found = n;
+        else n.forEachChild(visit);
+      });
+      return found;
+    };
+    // Free-text sites: an argument array joined with spaces, from some index.
+    const ROOTS = new Set(["command.args", "command.args?", "args", "filteredArgs"]);
+    type Site = { index: number; sub: string; root: string };
+    const sitesOf = (f: string, m: ts.MethodDeclaration): Site[] => {
+      const { sf } = fileOf(f);
+      const body = m.getText(sf);
+      const start = m.getStart(sf);
+      // subCommand blocks: `if (subCommand === "x") { … }` → [from, to, x]
+      const blocks: Array<[number, number, string]> = [];
+      m.forEachChild(function visit(n) {
+        if (ts.isIfStatement(n)) {
+          const sub = /^subCommand === "([\w.]+)"$/.exec(n.expression.getText(sf).trim());
+          if (sub) blocks.push([n.thenStatement.getStart(sf), n.thenStatement.getEnd(), sub[1]!]);
+        }
+        n.forEachChild(visit);
+      });
+      const out: Site[] = [];
+      for (const mm of body.matchAll(/([A-Za-z_][\w.]*\??)\.(?:slice\((\d+)\)\.)?join\(\s*" "\s*\)/g)) {
+        const pos = start + mm.index!;
+        const block = blocks.find(([a, b]) => pos >= a && pos < b);
+        out.push({ index: mm[2] === undefined ? 0 : Number(mm[2]), sub: block?.[2] ?? "", root: mm[1]! });
+      }
+      return out;
+    };
+    const subsOf = (f: string, m: ts.MethodDeclaration) => [...m.getText(fileOf(f).sf).matchAll(/subCommand === "([\w.]+)"/g)].map((x) => x[1]!);
+    const flagsOf = (f: string, m: ts.MethodDeclaration) => [...m.getText(fileOf(f).sf).matchAll(/"(-{1,2}[a-z][a-z-]*)"/g)].map((x) => x[1]!);
+    const dispatched = (f: string, cmd: string) => {
+      const after = fileOf(f).text.split(`case "${cmd}":`)[1];
+      return after ? /this\.(\w+)\(/.exec(after)?.[1] : undefined;
+    };
+    const valuesOf = (cmd: string, sub: string) => {
+      const l = L.RAW_TEXT_COMMANDS.get(cmd)!;
+      return typeof l.values === "number" ? l.values : l.values(sub);
+    };
+
+    type Entry = { cmd: string; file: string; method: string; sub?: string; bySub?: boolean };
+    const entries: Entry[] = [
+      ...["msg", "dm", "message"].map((cmd) => ({ cmd, file: "socialCommands.ts", method: "handleMsg" })),
+      { cmd: "mail", file: "socialCommands.ts", method: "handleMail", bySub: true },
+      { cmd: "forum", file: "socialCommands.ts", method: "handleForum", bySub: true },
+      { cmd: "chat", file: "socialCommands.ts", method: "handleChatCommand" },
+      { cmd: "contact", file: "socialCommands.ts", method: "handleContact" },
+      { cmd: "key.contact", file: "fragmentCommands.ts", method: "handleKeyContact" },
+      { cmd: "write", file: "systemCommands.ts", method: "handleWriteFile" },
+      ...["calc", "expr", "math"].map((cmd) => ({ cmd, file: "mathCommands.ts", method: "handleCalculate" })),
+      { cmd: "set", file: "mathCommands.ts", method: "handleSetVariable" },
+      { cmd: "decode", file: "mathCommands.ts", method: "handleDecode" },
+      // admin: one handler per subcommand, read from its switch
+      ...[...fileOf("adminCommands.ts").text.matchAll(/case "([\w.]+)":\s*return (?:await )?this\.(\w+)\(/g)]
+        .map((x) => ({ cmd: "admin", sub: x[1]!, file: "adminCommands.ts", method: x[2]! })),
+    ];
+    const problems: string[] = [];
+    let siteCount = 0;
+    const flagsSeen = new Map<string, Set<string>>();
+    for (const e of entries) {
+      const where = `${e.cmd}${e.sub ? ` ${e.sub}` : ""} (${e.method})`;
+      const m = methodOf(e.file, e.method);
+      if (!m) { problems.push(`${where}: no such method`); continue; }
+      if (e.cmd !== "admin" && dispatched(e.file, e.cmd) !== e.method) problems.push(`${where}: \`case "${e.cmd}"\` dispatches to ${dispatched(e.file, e.cmd)}`);
+      const sites = sitesOf(e.file, m);
+      for (const s of sites) if (!ROOTS.has(s.root)) problems.push(`${where}: \`${s.root}.join(" ")\` — not an argument array this check knows; read it and extend ROOTS or the layout`);
+      const known = sites.filter((s) => ROOTS.has(s.root));
+      siteCount += known.length;
+      if (process.env.P8_DEBUG) console.log(`      ${where}: ${known.map((s) => `${s.root}@${s.index}${s.sub ? `[${s.sub}]` : ""}`).join(", ") || "-"}`);
+      const subs = e.bySub ? ["", ...new Set(subsOf(e.file, m))] : [e.sub ?? ""];
+      for (const sub of subs) {
+        const here = e.bySub ? known.filter((s) => s.sub === sub) : known;
+        const declared = valuesOf(e.cmd, sub);
+        const label = `${where}${e.bySub ? ` sub "${sub || "(default)"}"` : ""}`;
+        if (!Number.isFinite(declared) && here.length > 0) problems.push(`${label}: declares no free text, the handler joins from ${here.map((s) => s.index).join(",")}`);
+        if (Number.isFinite(declared) && here.length === 0 && !e.bySub) problems.push(`${label}: declares free text from ${declared}, the handler joins none`);
+        for (const s of here) if (s.index !== declared) problems.push(`${label}: declares free text from ${declared}, the handler joins from ${s.index}`);
+      }
+      const declaredFlags = new Set([...(L.RAW_TEXT_COMMANDS.get(e.cmd)!.flags ?? []), ...(L.RAW_TEXT_COMMANDS.get(e.cmd)!.valueFlags ?? [])]);
+      for (const f of flagsOf(e.file, m)) {
+        if (!declaredFlags.has(f)) problems.push(`${where}: the handler reads the flag ${f}, the layout does not declare it`);
+        (flagsSeen.get(e.cmd) ?? flagsSeen.set(e.cmd, new Set()).get(e.cmd)!).add(f);
+      }
+    }
+    for (const [cmd, l] of L.RAW_TEXT_COMMANDS) {
+      if (!entries.some((e) => e.cmd === cmd)) problems.push(`${cmd}: in RAW_TEXT_COMMANDS, not checked here — add its handler`);
+      for (const f of [...(l.flags ?? []), ...(l.valueFlags ?? [])]) if (!flagsSeen.get(cmd)?.has(f)) problems.push(`${cmd}: declares the flag ${f}, no handler reads it`);
+    }
+    const adminSubs = entries.filter((e) => e.cmd === "admin").length;
+    check(`each raw-text handler slices its free text where its layout says, and reads only declared flags (${entries.length} handlers, ${adminSubs} of them admin subcommands)`,
+      // Floors, so a parse that finds nothing cannot pass: 20 free-text sites as of 2026-12-26.
+      problems.length === 0 && adminSubs >= 10 && siteCount >= 20, problems.join(" | ") || `admin subcommands ${adminSubs}, free-text sites ${siteCount}`);
+  }
 
   // ── P5 / P6 ──
   console.log("\nP5 — end to end, on the dev server");

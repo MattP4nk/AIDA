@@ -77,6 +77,20 @@ function refusal(message: string): CommandResult {
   return { success: false, output: message, exitCode: 1, error: message, timestamp: new Date() };
 }
 
+/** What one line ran, for settleLine. */
+interface LineLedger {
+  /** One per stage. */
+  records: Command[];
+  /** Records whose command started: the first `ran`. */
+  ran: number;
+  /** The line named a command that does not exist: nothing ran. */
+  unknown: Command | null;
+  /** Its history entry, once added. */
+  entry: Command | null;
+  slot: RateSlot | undefined;
+  success: boolean;
+}
+
 /** The rate-limit slots one line took: `cost` timestamps, each `takenAt`. */
 interface RateSlot {
   takenAt: number;
@@ -294,23 +308,16 @@ class CommandProcessor {
     // commands a second, each with its audit row and counter).
     //
     // The slots are taken FIRST — two lines validating at once must not both
-    // see room for themselves — and given back when a later check refuses
-    // the line, since then nothing ran (a 10-stage line stopped by a skill
-    // gate spent the whole second's budget; second review 2026-12-25). A
-    // valid result carries them: executeCommand gives back those of the
-    // commands that never ran (a line preparePipeline refused, the stages
-    // after a stop). An unknown command keeps them: it still writes history,
-    // an audit row and the command counter.
+    // see room for themselves. Once taken they come back with the result,
+    // valid or not: executeCommand's settleLine gives back every slot of a
+    // command that did not run (a skill gate's refusal, a stage a stop never
+    // reached), as the one owner of what a line costs.
     const cost = parsedCommand.pipeline?.stages.length ?? 1;
     const rateLimitCheck = this.checkRateLimit(userId, cost);
     if (!rateLimitCheck.valid || !rateLimitCheck.slot) {
       return rateLimitCheck;
     }
     const rest = await this.validateAfterRateLimit(userId, parsedCommand, serverId);
-    if (!rest.valid) {
-      this.refundRateLimit(userId, rateLimitCheck.slot);
-      return rest;
-    }
     return { ...rest, slot: rateLimitCheck.slot };
   }
 
@@ -514,6 +521,9 @@ class CommandProcessor {
     const { serverId, terminalId, terminalCols, userRole, clientIp } = opts;
     const startTime = Date.now();
 
+    // What the line ran, filled in as it goes; settleLine charges for it, in
+    // `finally`, whatever path the line took — a refusal, a stop, a throw.
+    const ledger: LineLedger = { records: [], ran: 0, unknown: null, entry: null, slot: undefined, success: false };
     try {
       // Validate before execution
       const validation = await this.validateCommand(
@@ -521,6 +531,7 @@ class CommandProcessor {
         parsedCommand,
         serverId,
       );
+      ledger.slot = validation.slot;
       if (!validation.valid) {
         return {
           success: false,
@@ -534,15 +545,7 @@ class CommandProcessor {
       // One record per stage: the audit log and the counters see each command
       // a pipeline ran, as if typed one by one. History keeps the LINE (one
       // entry, shown as typed — `history` printed `cat log | grep x > f` as
-      // two unrelated commands and lost the file; code review 2026-12-25),
-      // with its stages' commands for `stats` to count.
-      //
-      // Only commands that RAN cost anything (fourth review 2026-12-25): each
-      // spends its rate-limit slot, an audit row and `commandsExecuted`; the
-      // stages a stop never reached give their slots back and log nothing. A
-      // line refused before any command runs (preparePipeline) leaves nothing
-      // behind — no history either, as a skill-gate refusal leaves none. An
-      // unknown command still costs one of each, as it always has.
+      // two unrelated commands and lost the file; code review 2026-12-25).
       const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
       const records: Command[] = stages.map((stage) => ({
         id: this.generateCommandId(),
@@ -554,15 +557,19 @@ class CommandProcessor {
         ...(serverId ? { serverId } : {}),
         ...(terminalId ? { terminalId } : {}),
       }));
-      // Into history before the line runs, so `history` lists itself.
-      const addLine = () =>
-        this.addToHistory(userId, records.length > 1 ? { ...records[0]!, stages: records.map((r) => r.command) } : records[0]!);
+      ledger.records = records;
+      // Into history as its first command starts (so `history` lists itself,
+      // and a line refused before it ran is never there); settleLine sets the
+      // stages that ran.
+      const addLine = () => {
+        ledger.entry = { ...records[0]! };
+        this.addToHistory(userId, ledger.entry);
+      };
 
       let result: CommandResult;
-      /** Records whose command ran: the first `ran`. */
-      let ran = records.length;
       const unknown = records.find((r) => !this.commandMap.has(r.command));
       if (unknown) {
+        ledger.unknown = unknown;
         addLine();
         result = {
           success: false,
@@ -576,19 +583,19 @@ class CommandProcessor {
           const prepared = await this.preparePipeline(parsedCommand.pipeline, context);
           if (!prepared.ok) {
             result = prepared.refusal;
-            ran = 0;
           } else {
-            addLine();
-            ({ result, ran } = await this.executePipeline(parsedCommand.pipeline, records, context, prepared.line));
+            result = await this.executePipeline(parsedCommand.pipeline, records, context, prepared.line, (n) => {
+              if (n === 1) addLine();
+              ledger.ran = n;
+            });
           }
         } else {
           addLine();
+          ledger.ran = 1;
           result = foldNotices(await this.commandMap.get(records[0]!.command)!.execute(records[0]!, context));
         }
       }
-      if (ran < records.length && validation.slot) {
-        this.refundRateLimit(userId, { takenAt: validation.slot.takenAt, cost: records.length - ran });
-      }
+      ledger.success = result.success;
 
       // Reformat output to fit client terminal width. stderrLines index rows,
       // so they follow the rows a wrap creates.
@@ -602,28 +609,6 @@ class CommandProcessor {
         result.terminalId = terminalId;
       }
 
-      for (const record of records.slice(0, ran)) {
-        // Increment command counter (fire-and-forget)
-        Promise.resolve()
-          .then(() =>
-            getService<PlayerProgressRepository>(TOKENS.PLAYER_PROGRESS_REPOSITORY)
-              .incrementCounter(userId, "commandsExecuted"),
-          )
-          .catch((err) => {
-            this.logger.debug({ err, userId }, "Failed to increment commandsExecuted");
-          });
-
-        // Log to database (async, don't wait)
-        this.logCommandExecution(userId, record, clientIp).catch((err) =>
-          this.logger.error({ err }, "Failed to log command"),
-        );
-      }
-
-      // Trigger progress save if needed
-      if (result.success && records.slice(0, ran).some((r) => this.shouldTriggerSave(r.command))) {
-        this.progressService.saveOnEvent(userId, "command_executed");
-      }
-
       return result;
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
@@ -635,6 +620,49 @@ class CommandProcessor {
         timestamp: new Date(),
         executionTime: Date.now() - startTime,
       };
+    } finally {
+      this.settleLine(userId, ledger, clientIp);
+    }
+  }
+
+  /**
+   * What a line costs, in ONE place (fifth review 2026-12-26 — five review
+   * rounds each found a cost charged at one site and not another). A command
+   * that RAN costs one rate-limit slot, one audit row, one
+   * `commandsExecuted`, and is one of the history entry's stages (what
+   * `stats` counts). A command that did not run costs nothing: a line
+   * refused before it ran (a skill gate, preparePipeline) gets every slot
+   * back and never entered history (executeCommand adds the entry as the
+   * first command starts); stages a stop never reached give theirs back. A line with an unknown command ran nothing, and costs ONE
+   * of each, for the unknown command — as typing it alone always has. A
+   * throw does not skip this: it runs in executeCommand's `finally`.
+   */
+  private settleLine(userId: string, ledger: LineLedger, clientIp: string | undefined): void {
+    const charged = ledger.unknown ? [ledger.unknown] : ledger.records.slice(0, ledger.ran);
+    if (ledger.slot && charged.length < ledger.slot.cost) {
+      this.refundRateLimit(userId, { takenAt: ledger.slot.takenAt, cost: ledger.slot.cost - charged.length });
+    }
+    if (ledger.entry && ledger.records.length > 1) ledger.entry.stages = charged.map((r) => r.command);
+    for (const record of charged) {
+      // Increment command counter (fire-and-forget)
+      Promise.resolve()
+        .then(() =>
+          getService<PlayerProgressRepository>(TOKENS.PLAYER_PROGRESS_REPOSITORY)
+            .incrementCounter(userId, "commandsExecuted"),
+        )
+        .catch((err) => {
+          this.logger.debug({ err, userId }, "Failed to increment commandsExecuted");
+        });
+
+      // Log to database (async, don't wait)
+      this.logCommandExecution(userId, record, clientIp).catch((err) =>
+        this.logger.error({ err }, "Failed to log command"),
+      );
+    }
+
+    // Trigger progress save if needed
+    if (ledger.success && charged.some((r) => this.shouldTriggerSave(r.command))) {
+      this.progressService.saveOnEvent(userId, "command_executed");
     }
   }
 
@@ -698,7 +726,9 @@ class CommandProcessor {
     records: Command[],
     context: CommandContext,
     line: PreparedLine,
-  ): Promise<{ result: CommandResult; ran: number }> {
+    /** Hears each stage start: `n` commands have run (settleLine charges them, even if this throws later). */
+    onRan: (n: number) => void,
+  ): Promise<CommandResult> {
     const { fsServerId, fs, stdin, target } = line;
     let refusedLine = false;
 
@@ -724,6 +754,7 @@ class CommandProcessor {
       fs,
       timeLimitMs: this.pipelineTimeLimitMs,
       stopAfter: () => refusedLine,
+      onStageStart: (i) => onRan(i + 1),
       onStageError: (command, err) => this.logger.error({ err, command }, "Pipeline stage threw"),
     });
     let exitCode = outcome.exitCode;
@@ -763,7 +794,7 @@ class CommandProcessor {
       ...(renderMode !== undefined && !plan.stdout ? { renderMode } : {}),
       timestamp: new Date(),
     };
-    return { result, ran: outcome.ran };
+    return result;
   }
 
   /**
@@ -831,11 +862,6 @@ class CommandProcessor {
     }
 
     this.commandHistory.set(userId, history);
-  }
-
-  public getHistory(userId: string, limit: number = 50): Command[] {
-    const history = this.commandHistory.get(userId) || [];
-    return history.slice(-limit);
   }
 
   private shouldTriggerSave(command: string): boolean {

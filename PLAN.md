@@ -6599,6 +6599,47 @@ GREEN: `history`'s box cuts lines at ~30 characters of text, so the refused line
 matched — the check now uses a line short enough to show whole, and the control went RED. Suite 122 ok
 / 0 fail (2724 checks, check-fixture-leaks clean); golden 23/0.
 
+### Phase 9 step 5 — fifth code review: structural fixes (2026-12-26)
+
+6 findings — and the maintainer asked what the five rounds' bugs had in common, since every round
+found new ones. Answer: almost every finding since round 2 came from the previous round's fix, for
+three reasons: (1) what a line costs was decided at ~6 sites in `executeCommand` and each fix
+updated some; (2) the raw-text splitter GUESSED each command's argument layout, which lives in 15
+handlers; (3) my checks tested the reported scenario, not the rule. Maintainer: "do A, B and C".
+
+**A — one owner for line bookkeeping.** `settleLine(userId, ledger, clientIp)` in `executeCommand`'s
+`finally` charges, from one `LineLedger` (records, `ran`, unknown, history entry, slot, success):
+refund of every slot not run, the history entry's `stages` (what `stats` counts), audit rows,
+`commandsExecuted`, the save trigger. `validateCommand` no longer refunds; it returns the slot either
+way. `runPipeline` reports starts through `onStageStart` (its `ran` field is gone); a pipeline enters
+history as its first command starts, so a refused line is never there (no take-back needed). Fixes
+findings 2 (`stats` counted unrun stages), 3 (`ls | nosuch` charged 2 — now 1, for the unknown) and
+4 (a throw skipped all bookkeeping). Deleted zero-caller `CommandProcessor.getHistory`.
+
+**B — one declared argument layout per raw-text command.** `RAW_TEXT_COMMANDS` maps each command to
+a `RawTextLayout` {values, flags, valueFlags, expression}; `splitRawText` follows it, so a flag
+before the values counts as neither (finding 1: `msg -e bob "hi"` sent the quotes). Truthful layouts
+needed two handler changes: `handleForum` takes `--proxy` / `--tags <v>` out of the arguments FIRST
+(read by position, `forum post f --tags a,b "t" x` was titled "--tags", and `forum --proxy access f`
+ran the subcommand "--proxy" — both pre-existing, the old lexer did the same); `handleMail` lost its
+own quoted-recipient re-parse (a second parser over the joined arguments). Findings 5/6: the syntax
+hint now says apostrophes in messages are typed as is; `write`'s comment states the real rule.
+
+**C — memory `fix-the-rule-not-the-example`.**
+
+Harnesses: `verify-phase9-pipes` P7 — the RULE over 13 lines (command, unknown, pipelines, text-only,
+unknown in a pipeline, refused `>` / missing `<`, refusal first/second, throw, `>` write throwing,
+skill gate alone / in a pipeline): slots = audit rows = counter = stats stages = commands that ran,
+history exactly when one did; the throw cases assert they reached the throw path. P8 — every
+raw-text handler (31, 17 admin subcommands; 20 free-text sites, floor-checked) slices its free text
+where its layout says and reads only declared flags; every declared flag is read. P1: flags before
+the values. `verify-seed2-starter-hub`: `forum post junction --tags … "title" "text"` end to end. **14 controls
+RED** (7 for A — unknown charged as run, stages = every stage, a throw settles nothing, a skill-gate
+refusal keeps its slots, every stage counted as ran, a refused line in history, no stage starts
+reported; 7 for B — msg values 2, msg without flags, forum search 3, admin broadcast 2, splitter
+ignoring flags, forum handler reading flags by position, msg's handler drifting to `slice(2)`), 0
+restore failures. Suite 122 ok / 0 fail (2728 checks, check-fixture-leaks clean); golden 23/0.
+
 ---
 
 ## Effort summary

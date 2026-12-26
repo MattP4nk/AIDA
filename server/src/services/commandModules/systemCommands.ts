@@ -653,10 +653,12 @@ export class SystemCommandsModule implements CommandModule {
     }
 
     const filename = command.args[0]!;
-    // `write` is raw text (lineSyntax.ts splitRawText): quotes group the
-    // filename (`write 'my notes.txt' …`), and the content after it arrives
-    // exactly as typed, quotes and apostrophes included. No stripping here:
-    // it deleted a real leading or trailing quote character.
+    // `write` is raw text (lineSyntax.ts splitRawText, its layout): quotes
+    // group the filename (`write 'my notes.txt' …`); the content keeps its
+    // quotes, apostrophes and backslashes, except a double-quoted span that
+    // OPENS it, which is unquoted (`write f "a b"` writes a b), and its words
+    // are joined with single spaces. No stripping here: it deleted a real
+    // leading or trailing quote character.
     const content = command.args.slice(1).join(" ");
 
     const serverId = getServerId(context);
