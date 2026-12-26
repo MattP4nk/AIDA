@@ -18,6 +18,7 @@ import { PrismaClient } from "@prisma/client";
 import type { AIService } from "./aiService";
 import type { Logger } from "pino";
 import { safeExecute } from "../utils/safeExecute";
+import { validateOrRetry } from "../utils/aiOutputValidator";
 
 import type { ContentDraftService } from "./contentDraftService";
 import { stripPromptBoundaries } from "../utils/aiPromptSanitizer";
@@ -29,11 +30,25 @@ import { withAiKind, type GenerationKind } from "../utils/generationBudget";
 // Tool Definitions
 // ═══════════════════════════════════════════════════════════════
 
+/** Who a run is acting for — what a tool may scope itself to. */
+export interface AgentToolContext {
+  /** The AIPersona this run speaks as, when it is one. */
+  personaId?: string;
+}
+
+/** Per-run options for `runAgentLoop` beyond the sensitive-tool opt-ins. */
+export interface AgentRunOptions extends AgentToolContext {
+  /** Offer ONLY these tools (still subject to the sensitive and persona rules). */
+  onlyTools?: readonly string[];
+}
+
 export interface ToolDefinition {
   name: string;
   description: string;
   params: string; // Human-readable param description
-  execute: (prisma: PrismaClient, params: Record<string, any>) => Promise<any>; // prisma always passed even if tool uses DI instead
+  execute: (prisma: PrismaClient, params: Record<string, any>, ctx?: AgentToolContext) => Promise<any>; // prisma always passed even if tool uses DI instead
+  /** Offered only to a run acting as a persona (`AgentRunOptions.personaId`). */
+  needsPersona?: true;
   /**
    * S5b: withheld unless a caller explicitly asks for it.
    *
@@ -79,6 +94,10 @@ export interface ToolDefinition {
    */
   playerTextFree?: true;
 }
+
+/** recall_knowledge: newest rows an `about` search reads, and each entry's size. */
+const RECALL_SCAN_WINDOW = 200;
+const RECALL_CONTENT_CHARS = 600;
 
 /** Exported so harnesses can execute a tool directly and observe its scoping
  * — a structural grep cannot prove that search_files excludes player files. */
@@ -363,6 +382,44 @@ export const TOOLS: ToolDefinition[] = [
         take: params.limit || 20,
         orderBy: { discoveredAt: "desc" },
       });
+    },
+  },
+  {
+    name: "recall_knowledge",
+    description: "Recall what YOU have learned — your own intel on servers, players, files, faction activity, wars and mission feedback. Ask before you write so your content builds on what you know. With no params: your most recent intel and what kinds you hold.",
+    params: "{ type?: string, about?: string (a name, IP or word to look for), limit?: number (max 25) }",
+    needsPersona: true,
+    // NOT playerTextFree: intel is filed from forum posts, player messages
+    // and censorship alerts, so it can carry what players wrote.
+    execute: async (prisma, params, ctx) => {
+      if (!ctx?.personaId) return { error: "This run is not acting as a persona; it has no knowledge of its own." };
+      const live = { personaId: ctx.personaId, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] };
+      const type = typeof params.type === "string" && params.type.trim() ? params.type.trim().slice(0, 64) : undefined;
+      const about = typeof params.about === "string" && params.about.trim() ? params.about.trim().toLowerCase().slice(0, 100) : undefined;
+      const limit = Math.max(1, Math.min(25, Math.floor(Number(params.limit)) || 10));
+      const [rows, kinds] = await Promise.all([
+        prisma.aIKnowledge.findMany({
+          where: { ...live, ...(type ? { type } : {}) },
+          orderBy: { timestamp: "desc" },
+          // `about` matches inside the JSON content, filtered here: read a
+          // bounded window of the newest rows, never the persona's whole history.
+          take: about ? RECALL_SCAN_WINDOW : limit,
+          select: { type: true, source: true, content: true, confidence: true, timestamp: true },
+        }),
+        prisma.aIKnowledge.groupBy({ by: ["type"], where: live, _count: { _all: true } }),
+      ]);
+      const matched = about ? rows.filter((r) => JSON.stringify(r.content).toLowerCase().includes(about)) : rows;
+      return {
+        knowledge: matched.slice(0, limit).map((r) => ({
+          type: r.type,
+          source: r.source,
+          confidence: r.confidence,
+          learnedAt: r.timestamp,
+          content: JSON.stringify(r.content).slice(0, RECALL_CONTENT_CHARS),
+        })),
+        kindsYouHold: kinds.map((k) => ({ type: k.type, count: k._count._all })),
+        ...(matched.length === 0 ? { note: about ? `Nothing in your newest ${RECALL_SCAN_WINDOW} entries mentions "${about}".` : "You hold no intel of that kind." } : {}),
+      };
     },
   },
   {
@@ -809,24 +866,48 @@ const MAX_AGENT_PROMPT_CHARS = 32_000;
  */
 export const WORLD_BUILDER_TOOLS: readonly string[] = ["create_server"];
 
-/** Tools a given caller may use: non-sensitive by default, plus opt-ins. */
-function resolveAvailableTools(allowSensitive: readonly string[] = []): ToolDefinition[] {
+/**
+ * Tools a given caller may use: non-sensitive by default, plus opt-ins;
+ * persona-scoped tools only for a run acting as a persona; and, when the
+ * caller names a subset, only that subset.
+ */
+function resolveAvailableTools(allowSensitive: readonly string[] = [], opts: AgentRunOptions = {}): ToolDefinition[] {
   const allowed = new Set(allowSensitive);
-  return TOOLS.filter((t) => !t.sensitive || allowed.has(t.name));
+  const only = opts.onlyTools ? new Set(opts.onlyTools) : null;
+  return TOOLS.filter((t) =>
+    (!t.sensitive || allowed.has(t.name)) &&
+    (!t.needsPersona || !!opts.personaId) &&
+    (!only || only.has(t.name)));
 }
 
 /**
  * Generate the tool-use instruction block for AI system prompts.
  */
-export function buildToolUsePrompt(allowSensitive: readonly string[] = []): string {
+export function buildToolUsePrompt(allowSensitive: readonly string[] = [], opts: AgentRunOptions = {}): string {
   // Only advertise what this caller may actually use — listing a tool the
-  // loop will refuse just invites a wasted round.
-  const toolList = resolveAvailableTools(allowSensitive).map(t =>
+  // loop will refuse just invites a wasted round. The rules follow the list:
+  // a run offered no create_* tool is not told to create things.
+  const tools = resolveAvailableTools(allowSensitive, opts);
+  const toolList = tools.map(t =>
     `  - ${t.name}: ${t.description}\n    Params: ${t.params}`
   ).join("\n");
+  const has = (prefix: string) => tools.some((t) => t.name.startsWith(prefix));
+  const rules = [
+    ...(has("get_") ? ["Use lookup tools (get_*) to find REAL servers, IPs, networks, and forums"] : []),
+    ...(has("recall_") ? ["Use recall_knowledge to check what you already know before you write — build on your own intel"] : []),
+    ...(has("create_") ? [
+      "Use creation tools (create_*) when you need an entity that doesn't exist yet",
+      ...(has("create_server") ? ["When create_server builds a server, you CAN reference its IP in your content — it is live at once"] : []),
+      "If a file mentions a server, forum, or network that doesn't exist, CREATE IT with the appropriate tool",
+      "Every piece of information in your content must lead somewhere real — no dead-end references",
+    ] : []),
+    ...(has("get_") ? ["Use IPs in the correct range for the zone (call get_ip_ranges if unsure)"] : []),
+    "Maximum 5 tool calls per request — then you MUST give a final response",
+    "Always end with { \"final\": true, \"result\": ... }",
+  ];
 
   return `
-AVAILABLE TOOLS — You can query AND create game entities.
+AVAILABLE TOOLS — ${has("create_") ? "You can query AND create game entities." : "You can look things up before you answer."}
 To use a tool, respond with ONLY this JSON: { "tool": "<tool_name>", "params": { ... } }
 After receiving tool results, you can call another tool or give your final response.
 To give your final response, respond with ONLY: { "final": true, "result": <your_output> }
@@ -835,14 +916,7 @@ Tools:
 ${toolList}
 
 RULES:
-- Use lookup tools (get_*) to find REAL servers, IPs, networks, and forums
-- Use creation tools (create_*) when you need an entity that doesn't exist yet
-- When you create a server, you CAN reference its IP in your content — it will exist after admin review
-- If a file mentions a server, forum, or network that doesn't exist, CREATE IT with the appropriate tool
-- Every piece of information in your content must lead somewhere real — no dead-end references
-- Use IPs in the correct range for the zone (call get_ip_ranges if unsure)
-- Maximum 5 tool calls per request — then you MUST give a final response
-- Always end with { "final": true, "result": ... }
+${rules.map((r) => `- ${r}`).join("\n")}
 `;
 }
 
@@ -900,11 +974,14 @@ export async function runAgentLoop(
   maxRounds: number = 6,
   /** S5b: sensitive tools this caller may use. Empty = none, the default. */
   allowSensitiveTools: readonly string[] = [],
+  /** Who the run acts for (persona-scoped tools) and an optional tool subset. */
+  opts: AgentRunOptions = {},
 ): Promise<string | null> {
-  const availableTools = resolveAvailableTools(allowSensitiveTools);
+  const availableTools = resolveAvailableTools(allowSensitiveTools, opts);
   const availableToolMap = new Map(availableTools.map((t) => [t.name, t]));
+  const toolCtx: AgentToolContext = opts.personaId ? { personaId: opts.personaId } : {};
   const fullSystemPrompt =
-    systemPrompt + "\n" + buildToolUsePrompt(allowSensitiveTools);
+    systemPrompt + "\n" + buildToolUsePrompt(allowSensitiveTools, opts);
 
   // Build conversation as a growing prompt (since Ollama doesn't support
   // multi-turn natively in a single API call).
@@ -984,12 +1061,12 @@ export async function runAgentLoop(
 
       if (readPlayerText && WORLD_BUILDER_TOOLS.includes(tool.name)) {
         logger.warn({ tool: tool.name }, "agent asked to build after reading player text — refused");
-        conversationHistory += `\n\nTool "${parsed.tool}" refused: this run has read text players wrote (posts or files), and nothing is built on their word. Give your final response with { "final": true, "result": ... }`;
+        conversationHistory += `\n\nTool "${parsed.tool}" refused: this run has read text players wrote (posts, files or intel filed from them), and nothing is built on their word. Give your final response with { "final": true, "result": ... }`;
         continue;
       }
 
       try {
-        const toolResult = await tool.execute(prisma, params);
+        const toolResult = await tool.execute(prisma, params, toolCtx);
         if (!tool.playerTextFree) readPlayerText = true;
         const resultStr = JSON.stringify(toolResult, null, 2);
         // Truncate very large results
@@ -1029,3 +1106,35 @@ export async function runAgentLoop(
   logger.warn({ maxRounds }, "AI agent reached max rounds without final response");
   return null;
 }
+
+/**
+ * A persona writes something with its own knowledge at hand: a short agent
+ * loop that offers ONLY recall_knowledge. For writers that were single AI
+ * calls (mission briefings, mission designs) — a persona that answers
+ * without asking costs the same one call as before.
+ *
+ * Null when the run gives nothing that passes `validate`; the caller then
+ * makes its usual one-shot call, so this never leaves a writer worse off.
+ */
+export async function writeWithKnowledge<T>(args: {
+  kind: GenerationKind;
+  aiService: AIService;
+  prisma: PrismaClient;
+  logger: Logger;
+  personaId: string;
+  systemPrompt: string;
+  prompt: string;
+  expectedFormat: string;
+  validate: (parsed: any) => T | null;
+}): Promise<T | null> {
+  const text = await runAgentLoop(
+    args.kind, args.aiService, args.prisma, args.systemPrompt,
+    `${args.prompt}\n\nYour final response MUST be JSON: ${args.expectedFormat}`,
+    args.logger, WRITE_WITH_KNOWLEDGE_ROUNDS, [],
+    { personaId: args.personaId, onlyTools: ["recall_knowledge"] },
+  );
+  return text ? validateOrRetry(text, args.validate) : null;
+}
+
+/** Up to two recalls, then the answer. */
+const WRITE_WITH_KNOWLEDGE_ROUNDS = 3;

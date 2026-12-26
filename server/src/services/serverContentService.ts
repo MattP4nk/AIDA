@@ -506,6 +506,8 @@ export class ServerContentService {
           LORE_SYSTEM_PROMPT,
           buildLorePrompt(networkCtx),
           server.faction?.aiPersona?.systemPrompt ?? undefined,
+          // The faction's voice writes its lore, and may recall what it knows.
+          server.faction?.aiPersona?.id ?? undefined,
         );
         if (loreResult) lorePlan = loreResult;
       } catch (err) {
@@ -1086,6 +1088,8 @@ export class ServerContentService {
     systemPrompt: string,
     userPrompt: string,
     factionSystemPrompt?: string,
+    /** The persona writing (a faction's lore); unset for ambient content. */
+    personaId?: string,
   ): Promise<ServerContentPlan | null> {
     try {
       if (!this.aiService) {
@@ -1109,6 +1113,7 @@ export class ServerContentService {
       try {
         responseText = await runAgentLoop(
           "server_content", aiService, this.prisma, fullSystemPrompt, agentPrompt, this.logger, 6,
+          [], personaId ? { personaId } : {},
         );
       } catch { /* fall through */ }
 

@@ -7126,6 +7126,39 @@ with a stale-read check, RED). An alias check that spent the budget with cap-ref
 red after the budget fix — correct behaviour; it now spends the budget with `state:request`.
 Suite 127 ok / 0 fail (2932 checks, fixture leaks clean); golden green; tsc, eslint, typecheck:scripts, verify-doc-attachment clean. No client change.
 
+### Personas recall their own knowledge while writing (2026-12-26)
+
+Maintainer request: "AI personas should be able to ask for knowledge when creating missions, server
+o content". Before this a persona saw only the 5-10 newest `AIKnowledge` rows pasted into its
+decision prompt, and nothing at all while writing a mission briefing, a mission design or faction
+lore.
+
+- **`recall_knowledge`** (aiAgentTools.ts): the acting persona's own live `AIKnowledge` — `type`,
+  `about` (a name/IP/word matched inside the JSON content, over the newest 200 rows), `limit`
+  (default 10, max 25), plus `kindsYouHold` (counts by type). Each entry's content is cut to 600
+  characters. `needsPersona`: offered only to a run with `AgentRunOptions.personaId`; refuses with no
+  persona. NOT `playerTextFree` (intel is filed from forum posts, messages and censorship alerts), so
+  a run that recalls cannot `create_server` afterwards — the existing fail-closed rule.
+- **`runAgentLoop(..., allowSensitiveTools, opts)`**: `opts.personaId` is passed to every tool's
+  `execute` as `ctx`; `opts.onlyTools` narrows the offer. The tool-use prompt now states only the rules
+  for tools actually offered (no create_* rules for a run that cannot create; the stale "exists after
+  admin review" line now says create_server's servers are live at once).
+- **`writeWithKnowledge`**: for writers that were one AI call — a loop of at most 3 rounds offering
+  only `recall_knowledge`, then the caller's validator; null → the caller's unchanged `safeAI` call.
+  A persona that answers without asking costs the same one call.
+- **Wired at six places**: persona decisions (director and leaders), the Architect's evaluation (the
+  `game_master` persona), faction lore (the faction's persona; ambient content has none), and the
+  three mission writers — persona `issue_mission` briefings, dynamic faction missions (the leader),
+  Game Master mission design.
+
+Harness `verify-persona-recall.ts` (30 checks). **Controls: 9 RED** — no persona filter, no expiry
+filter, no limit clamp, offered without a persona, onlyTools ignored, recall marked player-text-free,
+ctx not passed to tools, writeWithKnowledge dropping the persona, a mission writer unwired.
+`verify-phase6-s5ab-agentloop.ts` read the sensitive-tool argument as the LAST argument; it now drops
+the run-options argument first (it grants no tools). A doc comment got stacked by my constant insert
+(caught by verify-doc-attachment, moved).
+Suite 128 ok / 0 fail (2962 checks, fixture leaks clean); golden green; tsc, eslint, typecheck:scripts clean. No client change.
+
 ## Effort summary
 
 | Phase | Focus | Est. | Gated on |

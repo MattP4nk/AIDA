@@ -513,20 +513,28 @@ Respond ONLY with JSON:
 { "title": "...", "description": "...", "type": "...", "target": { "name": "...", "role": "..." }, "objectives": [ { "type": "...", "description": "...", "target": ..., "metadata": { } } ] }`;
     const { enrichWithTopology } = await import("./worldTopologyContext");
     const systemPrompt = await enrichWithTopology(gameMaster.systemPrompt, db.client, this.logger);
-    const design = await safeAI<{ title: string; description: string; type: string; objectives: Array<Record<string, unknown>>; target: { name: string; role: string } | null } | null>({
+    const expectedFormat = '{ "title": "string (3-80 chars)", "description": "string (10-500 chars)", "type": "string", "objectives": [{ "type": "string", "description": "string", "target": "number or true", "metadata": {} }] }';
+    const validate = (parsed: any) => {
+      const words = validateMissionOutput(parsed);
+      if (!words) return null;
+      const objectives = buildDesignedObjectives(parsed.objectives, rules);
+      if (objectives.length < DESIGNED_OBJECTIVES_MIN) return null;
+      const type = (DESIGNABLE_MISSION_TYPES as readonly string[]).includes(parsed.type) ? parsed.type : "mixed";
+      return { ...words, type, objectives, target: sanitizeDesignedTarget(parsed.target) };
+    };
+    // The Game Master may recall its own intel before designing.
+    const { writeWithKnowledge } = await import("./aiAgentTools");
+    const recalled = await writeWithKnowledge({
+      kind: "missions", aiService: this.aiService, prisma: db.client, logger: this.logger,
+      personaId: gameMaster.id, systemPrompt, prompt, expectedFormat, validate,
+    });
+    const design = recalled ?? await safeAI<ReturnType<typeof validate>>({
       kind: "missions",
       aiService: this.aiService,
       prompt,
       systemPrompt,
-      expectedFormat: '{ "title": "string (3-80 chars)", "description": "string (10-500 chars)", "type": "string", "objectives": [{ "type": "string", "description": "string", "target": "number or true", "metadata": {} }] }',
-      validate: (parsed: any) => {
-        const words = validateMissionOutput(parsed);
-        if (!words) return null;
-        const objectives = buildDesignedObjectives(parsed.objectives, rules);
-        if (objectives.length < DESIGNED_OBJECTIVES_MIN) return null;
-        const type = (DESIGNABLE_MISSION_TYPES as readonly string[]).includes(parsed.type) ? parsed.type : "mixed";
-        return { ...words, type, objectives, target: sanitizeDesignedTarget(parsed.target) };
-      },
+      expectedFormat,
+      validate,
       fallback: null,
       context: "AI mission design",
       logger: this.logger,

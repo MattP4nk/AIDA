@@ -475,9 +475,12 @@ Routine hacks or mission completions usually don't.`;
     try {
       const { runAgentLoop, WORLD_BUILDER_TOOLS } = await import("./aiAgentTools");
       const agentPrompt = prompt + `\n\nYour final response MUST be JSON in this format:\n${expectedFormat}`;
-      // The Architect shapes the world: it may build servers.
+      // The Architect is the game_master persona: it recalls that persona's
+      // intel. It shapes the world: it may build servers.
+      const architect = await db.client.aIPersona.findFirst({ where: { type: "game_master" }, select: { id: true } });
       responseText = await runAgentLoop(
         "story", this.aiService, db.client as any, systemPrompt, agentPrompt, this.logger, 6, WORLD_BUILDER_TOOLS,
+        architect ? { personaId: architect.id } : {},
       );
     } catch { /* fall through to direct call */ }
 

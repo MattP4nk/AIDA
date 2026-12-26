@@ -179,12 +179,20 @@ Respond ONLY with JSON:
         const { enrichWithTopology } = await import("./worldTopologyContext");
         const enrichedSystemPrompt = await enrichWithTopology(leader.systemPrompt, this.prisma, this.logger);
 
-        const validated = await safeAI({
+        // The leader may recall its own intel before writing the briefing.
+        const flavorFormat = '{ "title": "string (3-80 chars)", "description": "string (10-500 chars)" }';
+        const { writeWithKnowledge } = await import("./aiAgentTools");
+        const recalled = await writeWithKnowledge({
+          kind: "missions", aiService: this.aiService, prisma: this.prisma, logger: this.logger,
+          personaId: leader.id, systemPrompt: enrichedSystemPrompt, prompt: flavorPrompt,
+          expectedFormat: flavorFormat, validate: validateMissionOutput,
+        });
+        const validated = recalled ?? await safeAI({
           kind: "missions",
           aiService: this.aiService,
           prompt: flavorPrompt,
           systemPrompt: enrichedSystemPrompt,
-          expectedFormat: '{ "title": "string (3-80 chars)", "description": "string (10-500 chars)" }',
+          expectedFormat: flavorFormat,
           validate: validateMissionOutput,
           fallback: { title, description },
           context: "Mission flavor text for dynamic faction mission",

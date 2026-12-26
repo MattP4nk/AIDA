@@ -195,7 +195,7 @@ Respond ONLY with JSON:
       let responseText: string | null = null;
       try {
         // The director is the Architect (the game_master persona): it may build servers.
-        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6, WORLD_BUILDER_TOOLS);
+        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6, WORLD_BUILDER_TOOLS, { personaId });
       } catch { /* fall through to safeAI */ }
 
       // If agent loop produced a response, validate it directly
@@ -342,7 +342,7 @@ Respond ONLY with JSON:
       try {
         // AIDA and the faction leaders may build servers; a persona of any other type may not.
         const builds = persona.type === "aida" || persona.type === "faction_leader";
-        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6, builds ? WORLD_BUILDER_TOOLS : []);
+        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6, builds ? WORLD_BUILDER_TOOLS : [], { personaId });
       } catch { /* fall through to safeAI */ }
 
       const knowledgeIds = knowledge.map(k => k.id);
@@ -525,12 +525,20 @@ Respond ONLY with JSON: { "title": "...", "description": "..." }`;
               const prismaRef = this.prisma;
               const personaId = action.persona.id;
 
-              const validated = await safeAI({
+              // The leader may recall its own intel before writing the briefing.
+              const flavorFormat = '{ "title": "string (3-80 chars)", "description": "string (10-500 chars)" }';
+              const { writeWithKnowledge } = await import("./aiAgentTools");
+              const recalled = await writeWithKnowledge({
+                kind: "missions", aiService: this.aiService, prisma: this.prisma, logger: this.logger,
+                personaId, systemPrompt: action.persona.systemPrompt, prompt: flavorPrompt,
+                expectedFormat: flavorFormat, validate: validateMissionOutput,
+              });
+              const validated = recalled ?? await safeAI({
                 kind: "missions",
                 aiService: this.aiService,
                 prompt: flavorPrompt,
                 systemPrompt: action.persona.systemPrompt,
-                expectedFormat: '{ "title": "string (3-80 chars)", "description": "string (10-500 chars)" }',
+                expectedFormat: flavorFormat,
                 validate: validateMissionOutput,
                 fallback: { title: mTitle, description: mDescription },
                 context: "Mission flavor text for issue_mission action",

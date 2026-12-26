@@ -164,7 +164,11 @@ async function body() {
     const builders: readonly string[] = (tools as any).WORLD_BUILDER_TOOLS ?? [];
     check("WORLD_BUILDER_TOOLS is exactly create_server, and opting in advertises it",
       builders.length === 1 && builders[0] === "create_server" && buildToolUsePrompt(builders).includes("create_server"), JSON.stringify(builders));
-    const calls = (rel: string) => [...read(rel).matchAll(/runAgentLoop\(([^;]*?)\);/g)].map((m) => m[1]!);
+    // A trailing run-options argument names the persona a run acts for
+    // (recall_knowledge, 2026-12-26) — it grants no tools; drop it so the
+    // checks read the sensitive-tool argument, which must stay last but one.
+    const dropRunOptions = (c: string) => c.trim().replace(/,\s*(\{ personaId \}|architect \? \{ personaId: architect\.id \} : \{\}|personaId \? \{ personaId \} : \{\})\s*,?$/, "");
+    const calls = (rel: string) => [...read(rel).matchAll(/runAgentLoop\(([^;]*?)\);/g)].map((m) => dropRunOptions(m[1]!));
     const story = calls("../src/services/storyProgressionService.ts");
     const persona = calls("../src/services/personaActionService.ts");
     const content = calls("../src/services/serverContentService.ts");
