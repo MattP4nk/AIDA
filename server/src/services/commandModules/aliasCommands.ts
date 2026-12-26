@@ -1,7 +1,7 @@
 import { Command, CommandResult } from "../../../../shared/types";
 import { CommandModule, CommandContext } from "./interface";
 import { successResult, errorResult } from "./helpers";
-import { aliases, users } from "./deps";
+import { aliases } from "./deps";
 
 
 export class AliasCommandsModule implements CommandModule {
@@ -50,7 +50,7 @@ export class AliasCommandsModule implements CommandModule {
           "alias create <name>",
           "alias destroy",
           "alias info",
-          "alias reveal <player>",
+          "alias reveal <alias>",
         ],
       },
     ];
@@ -66,7 +66,7 @@ export class AliasCommandsModule implements CommandModule {
     output += "  alias destroy           - Destroy your alias\n";
     output += "  alias info              - View your alias information\n";
     output +=
-      "  alias reveal <player>   - [Social 20] Attempt to reveal a player's true identity\n";
+      "  alias reveal <alias>    - [Social 20] Attempt to reveal who is behind an alias\n";
 
     return successResult(output);
   }
@@ -76,8 +76,8 @@ export class AliasCommandsModule implements CommandModule {
     args: string[],
   ): Promise<CommandResult> {
     const aliasName = args.join(" ").trim();
-    if (!aliasName || aliasName.length < 2 || aliasName.length > 30) {
-      return errorResult("Usage: alias create <name> (2-30 characters)");
+    if (!aliasName) {
+      return errorResult("Usage: alias create <name> (3-20 letters, numbers, _ or -)");
     }
 
     const aliasService = aliases();
@@ -121,11 +121,12 @@ export class AliasCommandsModule implements CommandModule {
   ): Promise<CommandResult> {
     const targetName = args.join(" ").trim();
     if (!targetName) {
-      return errorResult("Usage: alias reveal <player_name>");
+      return errorResult("Usage: alias reveal <alias>");
     }
 
-    // Find target user by username
-    const targetUser = await users().findByUsername(targetName);
+    // By the name you SEE — the alias. It took the real username, so you had
+    // to know who someone was before you could find out who they were.
+    const targetUser = await aliases().resolveName(targetName);
 
     if (!targetUser) {
       return errorResult(`Player "${targetName}" not found.`);

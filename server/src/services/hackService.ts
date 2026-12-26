@@ -10,6 +10,7 @@ import { BACKDOOR_SERVICE, LOGGER, MISSION_INTEGRATION_SERVICE, PERSONA_SERVICE,
 import type { PlayerPresenceService } from "./playerPresenceService";
 import { crewSize } from "../utils/crewRule";
 import { getService } from "../di/resolve";
+import { shownAs } from "../utils/publicIdentity";
 import type MissionIntegrationService from "./missionIntegration";
 import type ProgressService from "./progressService";
 import type PlayerProgressRepository from "../repositories/playerProgressRepository";
@@ -993,9 +994,12 @@ class HackService extends EventEmitter {
         }
         // L3 = also tell them who did it
         if (ownerDefenses.homeIds >= 3) {
+          // Named as the owner sees them (an alias hides the name; the IP is
+          // the trail the IDS caught, and stays).
+          const shown = (await shownAs(attacker.id, server.ownerId)).name;
           this.emit("ids_alert", {
             targetUserId: server.ownerId,
-            message: `INTRUSION REPORT: Attacker ${attacker.username} (${attacker.homeIp || "unknown"}) gained access level ${accessLevel}. Evidence: ${evidenceLeft}%`,
+            message: `INTRUSION REPORT: Attacker ${shown} (${attacker.homeIp || "unknown"}) gained access level ${accessLevel}. Evidence: ${evidenceLeft}%`,
             severity: "critical",
           });
         }

@@ -338,7 +338,7 @@ export class DynamicContentService {
       generator: (data) => {
         if (!data.serverId) return [];
         const timestamp = new Date().toISOString();
-        const logEntry = `[${timestamp}] HONEYPOT: Decoy '${data.fileName}' accessed by ${data.attackerId || "unknown"}.`;
+        const logEntry = `[${timestamp}] HONEYPOT: Decoy '${data.fileName}' accessed by ${data.attacker || "unknown"}.`;
 
         return [{
           serverId: data.serverId,

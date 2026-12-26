@@ -6843,6 +6843,70 @@ case-sensitive, register's log unguarded, allocate by `in`, typing with username
 Suite 125 ok / 0 fail (2822 checks, check-fixture-leaks clean); golden green; svelte-check 0 errors /
 25 warnings (baseline); tsc, eslint, typecheck:scripts, verify-doc-attachment clean.
 
+### Phase 9 step 5 — eleventh code review + aliases (2026-12-26)
+
+7 findings (2 mine, 2 pre-existing leaks, 3 smaller) plus the alias decision. Maintainer: "do
+all of it"; aliases apply to forums, socials and hacking traces.
+
+- **Moderation reply parse** (mine, review 10): the whole-reply-only parse refused "Here is my
+  verdict: {…}". `parseModerationReply` now scans for balanced top-level `{…}` (string-aware), keeps
+  those that parse as JSON objects, and accepts exactly one — a second means the reply quoted
+  something. **`dictatesVerdict` removed** (mine): it held a pasted `{"safe": false, …}` config
+  snippet, even in decision mode, while `{safe: true}` slipped past; the parse is the guard.
+- **AI tools**: `get_server_details` selects its columns (it returned `accessKey`, the keycard
+  passkey, and `ownerId`); `get_forum_posts` and `search_files` leave out hidden posts / files.
+- **`create_server` after reading player text**: the director reads the forums and holds
+  `create_server`. A required "story reason" would be written by a steered model too, so instead
+  tools that return player text are flagged `returnsPlayerText` (get_forum_posts), and a run that
+  has called one cannot call a `WORLD_BUILDER_TOOLS` tool for the rest of the run. Residual: the
+  director's and decideAction's PROMPTS include stored knowledge (`JSON.stringify(k.content)`),
+  which can carry player-influenced text; not closed by this.
+- **calc `set`**: `setVariable` is the one writer and holds the name rule (`set true 0` got past
+  calc's check); `set` evaluates its value (`set y x * 2` stored the text "x * 2"), plain words
+  stay text; literals are read before variables.
+- **Harness fixtures** (agent-loop): every row registered at creation, deleted in main's finally;
+  the summary/exit moved after cleanup — one run before that move had exited mid-cleanup and left
+  3 servers, 5 files, a forum and 2 posts, deleted by exact id.
+- **Aliases** (pre-existing: sold for 10000 credits, hid nothing). One rule,
+  `aliasService.publicIdentities(userIds, observerId)`: hidden behind the alias with an
+  `alias:<PlayerAlias.id>` key, except to themselves or a player in `revealedBy`; `null` observer =
+  a public surface. `resolveName` (username or alias) and `resolveKey` (`alias:` key → user) take
+  input back. `utils/publicIdentity.ts` `shownAs`/`shownAsMany` resolve it lazily for services.
+  Applied: chat (`message:received`, the msg echo, `chat` contacts incl. apparent faction and an
+  avatar from the alias, `chat history <key>`, typing both ways), mail (`message:new_mail` — one
+  `emitNewMail` for both paths — inbox, sent), contacts (add/accept/decline/remove resolve alias
+  names and echo the shown name; notifications name the shown sender), read receipts lost `readBy`;
+  traces (`trace.status`, `security.scan`, the victim alert, IDS level 3, the honeypot log; the
+  honeypot event no longer carries the raw attacker id), bounties (stored/WANTED post/wanted.txt
+  use the public name, the list and claim/complete resolve per viewer); forums (NPC memory stores
+  the handle; a handle may not be another player's username or alias). Alias names follow the
+  username rule and collide with no username either way. **`alias reveal` never worked**: it read
+  skills from the empty `skills` Json (always 0/40) and took the real username — now the columns,
+  by alias name. Deleted zero-caller `getMessage`, `getUnreadChatCounts`.
+- **Same empty-Json bug, DarkNet discovery**: `darknetDiscoveryService.checkSkillThreshold` read
+  hacking/stealth from `progress.skills` — the skill path to DarkNet could never trigger.
+- Left as is, outside the three areas: `who`/`players`/`whois`, `server:user_connected`, fragment
+  holders, `[CREW]` messages (crew are allies), `user:status_change` (raw ids to all; a hidden
+  contact simply shows no live presence).
+
+Harnesses: new `verify-alias-identity` (35: the rule, both resolvers, name collisions both ways,
+reveal and the discovery threshold from the columns plus a sweep for any reader of the empty Json,
+chat/mail/contacts/typing over real sockets with the revealer as control, trace.status /
+security.scan / victim alert / bounties live, the forum handle rule; IDS L3, WANTED post and NPC
+memory structurally). `verify-phase6-s7-moderation` reworked to the one-object rule (42),
+`verify-phase6-s5ab-agentloop` 34 (passkey, hidden posts/files, the player-text rule, fixture
+registry), `verify-calc-safety` 18 (C6 set), `verify-phase7-bus-hooks` honeypot by name.
+**Controls: 29 RED** — 10 for the review fixes (hidden posts, hidden files, passkey select, taint
+rule, taint flag, one-object, string-aware scan, literal order — the first try at that control
+removed the lookup entirely and proved nothing; a planted-variable check replaced it — setVariable
+rule, set evaluating) and 19 for aliases (rule, resolveName, alias vs username, registration vs
+alias, reveal columns, message:received, new_mail, inbox, msg echo, chat contacts, chat history,
+contact echo, typing, trace.status, security.scan, victim alert, bounties list, forum handle rule,
+DarkNet columns). The "alias vs username" control first stayed GREEN: the check asserted only that
+createAlias failed, and without the rule it failed on "Insufficient credits" — it now asserts the
+message. Suite 126 ok / 0 fail (2868 checks, check-fixture-leaks clean); golden green; svelte-check
+0 / 25 (baseline); tsc, eslint, typecheck:scripts, verify-doc-attachment clean.
+
 ---
 
 ## Effort summary

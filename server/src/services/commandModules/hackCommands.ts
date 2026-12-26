@@ -27,7 +27,7 @@ import {
 import { successResult, errorResult, lockedPathRefusal, minigameRefusal, refreshComputerSpec } from "./helpers";
 import logger from "../../logger";
 import { publicChallenge } from "../../utils/publicChallenge";
-import { backdoors as backdoorsSvc, hacks, memory, messageEncryption, missionIntegration, presence, servers, shop, traces } from "./deps";
+import { aliases, backdoors as backdoorsSvc, hacks, memory, messageEncryption, missionIntegration, presence, servers, shop, traces } from "./deps";
 import { bandForChance, skillAward, skillAwardLine, trainForDifficulty } from "../../utils/skillAward";
 
 /**
@@ -1726,8 +1726,10 @@ export class HackCommandsModule implements CommandModule {
         boxDivider(W),
       );
 
+      // As this owner sees them — an alias hides the installer's name.
+      const installers = await aliases().publicIdentities(discovered.map((bd: { installer?: { id: string } | null }) => bd.installer?.id ?? ""), context.userId);
       for (const bd of discovered) {
-        const installerName = bd.installer?.username ?? "Unknown";
+        const installerName = (bd.installer && installers.get(bd.installer.id)?.name) ?? "Unknown";
         const bdType = bd.type ?? "standard";
         const risk = bd.detectionRisk ?? 0;
         lines.push(
@@ -1812,8 +1814,10 @@ export class HackCommandsModule implements CommandModule {
     if (!tracesInitiated || tracesInitiated.length === 0) {
       lines.push(boxRow("  No traces initiated by you.", W));
     } else {
+      // As the tracer sees them — an alias hides the target's name.
+      const targets = await aliases().publicIdentities(tracesInitiated.map((tr: { targetId: string }) => tr.targetId), context.userId);
       for (const tr of tracesInitiated) {
-        const targetName = tr.target?.username ?? "Unknown";
+        const targetName = targets.get(tr.targetId)?.name ?? "Unknown";
         const pct = tr.progress ?? 0;
         const bar = progressBar(pct / 100, 12);
         const statusLabel =

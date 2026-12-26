@@ -13,11 +13,13 @@ import {
   FORUM_SERVICE,
   TUTORIAL_SERVICE,
   KEY_FRAGMENT_SERVICE,
+  ALIAS_SERVICE,
   FILE_SERVICE,
   NETWORK_TOPOLOGY_SERVICE,
   MEMORY_SERVICE,
   SHOP_SERVICE,
 } from "../di/tokens";
+import type AliasService from "../services/aliasService";
 
 import type GameStateManager from "../services/gameStateManager";
 import type ProgressService from "../services/progressService";
@@ -540,23 +542,21 @@ export function setupSocketHandlers(io: GameIO): void {
     });
 
     // ── Typing Indicators ────────────────────────────────────────
-    socket.on("typing:start", (data) => {
+    // The typist's key as the recipient knows them — `alias:<id>` behind an
+    // alias, or the indicator would show under their real id — and the
+    // recipient may be such a key too (the chat keys hidden contacts so).
+    const relayTyping = async (event: "typing:start" | "typing:stop", data: { recipientId?: unknown }) => {
       if (!generalRateLimit()) return;
       const userId = getUserId(socket);
       if (!userId || typeof data?.recipientId !== "string" || data.recipientId.length > 128) return;
-      // The id only: the chat already shows who this contact is, and nothing
-      // read the username this used to carry (code review 2026-12-26).
-      io.to(`user:${data.recipientId}`).emit("typing:start", { userId });
-    });
-
-    socket.on("typing:stop", (data) => {
-      if (!generalRateLimit()) return;
-      const userId = getUserId(socket);
-      if (!userId || typeof data?.recipientId !== "string" || data.recipientId.length > 128) return;
-      io.to(`user:${data.recipientId}`).emit("typing:stop", {
-        userId,
-      });
-    });
+      const aliasService = getService<AliasService>(ALIAS_SERVICE);
+      const recipientId = await aliasService.resolveKey(data.recipientId);
+      if (!recipientId) return;
+      const me = await aliasService.publicIdentity(userId, recipientId);
+      io.to(`user:${recipientId}`).emit(event, { userId: me.id });
+    };
+    socket.on("typing:start", (data) => { relayTyping("typing:start", data).catch((err) => logger.warn({ err }, "typing relay failed")); });
+    socket.on("typing:stop", (data) => { relayTyping("typing:stop", data).catch((err) => logger.warn({ err }, "typing relay failed")); });
 
     // ── Disconnection ────────────────────────────────────────────
     socket.on("disconnect", () => {

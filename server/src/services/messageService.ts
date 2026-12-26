@@ -27,7 +27,7 @@ const AI_MESSAGE_FLOOD_WINDOW_MS = 60 * 60 * 1000;
 import type { GameIO } from "../sockets/types";
 import { Logger } from "pino";
 import { injectable, inject } from "tsyringe";
-import { AI_SERVICE, LOGGER, MESSAGE_ENCRYPTION_SERVICE, MISSION_INTEGRATION_SERVICE, PLAYER_PROGRESS_REPOSITORY, SOCKET_IO, STORY_PROGRESSION_SERVICE } from "../di/tokens";
+import { ALIAS_SERVICE, AI_SERVICE, LOGGER, MESSAGE_ENCRYPTION_SERVICE, MISSION_INTEGRATION_SERVICE, PLAYER_PROGRESS_REPOSITORY, SOCKET_IO, STORY_PROGRESSION_SERVICE } from "../di/tokens";
 import type PlayerProgressRepository from "../repositories/playerProgressRepository";
 import { safeExecute } from "../utils/safeExecute";
 import type { MessageEncryptionService } from "./messageEncryptionService";
@@ -327,16 +327,7 @@ export class MessageService {
 
       // Emit new_mail event for messages with subjects (mail, not chat)
       if (filteredSubject !== "") {
-        this.io.to(`user:${recipientId}`).emit("message:new_mail", {
-          id: message.id,
-          senderId,
-          senderUsername: sender.username,
-          subject: filteredSubject,
-          timestamp: message.timestamp,
-          isEncrypted,
-          messageType: options.messageType || "private",
-          avatar: this.generateAvatarInfo(sender.username, "player"),
-        });
+        await this.emitNewMail({ ...message, subject: filteredSubject, messageType: options.messageType || "private" });
       }
 
       // Increment messagesSent stat (fire-and-forget).
@@ -368,9 +359,11 @@ export class MessageService {
       // isTrainingRelatedMessage) read gibberish.
       this.runSentHooks(senderId, recipientId, filteredContent, filteredSubject, message.id);
 
+      // The recipient as the sender sees them — typed by alias, echoed by alias.
+      const to = await (await this.aliases()).publicIdentity(recipientId, senderId);
       return {
         success: true,
-        message: `Message sent to ${recipient.username}`,
+        message: `Message sent to ${to.name}`,
         data: {
           messageId: message.id,
           delivered,
@@ -380,8 +373,8 @@ export class MessageService {
             id: message.id,
             senderId: message.senderId,
             senderUsername: sender.username,
-            recipientId: message.recipientId,
-            recipientUsername: recipient.username,
+            recipientId: to.id,
+            recipientUsername: to.name,
             subject: message.subject,
             content: finalContent,
             timestamp: message.timestamp,
@@ -637,7 +630,7 @@ export class MessageService {
         success: true,
         message: `Retrieved ${messages.length} messages`,
         data: {
-          messages: messages.map((msg) => this.formatMessageData(msg)),
+          messages: await this.formatMessages(messages, userId),
           total: messages.length,
           unreadCount,
         },
@@ -693,7 +686,7 @@ export class MessageService {
         success: true,
         message: `Retrieved ${messages.length} sent messages`,
         data: {
-          messages: messages.map((msg) => this.formatMessageData(msg)),
+          messages: await this.formatMessages(messages, userId),
           total: messages.length,
         },
       };
@@ -702,64 +695,6 @@ export class MessageService {
       return {
         success: false,
         message: "Failed to retrieve sent messages",
-        error: error.message,
-      };
-    }
-  }
-
-  /**
-   * Get a specific message by ID
-   */
-  async getMessage(
-    messageId: string,
-    userId: string,
-  ): Promise<MessageOperationResult> {
-    try {
-      const message = await prisma.message.findUnique({
-        where: { id: messageId },
-        include: {
-          sender: {
-            select: {
-              id: true,
-              username: true,
-            },
-          },
-          recipient: {
-            select: {
-              id: true,
-              username: true,
-            },
-          },
-        },
-      });
-
-      if (!message) {
-        return {
-          success: false,
-          message: "Message not found",
-          error: "NOT_FOUND",
-        };
-      }
-
-      // Check permission (sender or recipient)
-      if (message.senderId !== userId && message.recipientId !== userId) {
-        return {
-          success: false,
-          message: "Permission denied",
-          error: "PERMISSION_DENIED",
-        };
-      }
-
-      return {
-        success: true,
-        message: "Message retrieved",
-        data: this.formatMessageData(message),
-      };
-    } catch (error: any) {
-      this.logger.error({ err: error }, "Get message error");
-      return {
-        success: false,
-        message: "Failed to retrieve message",
         error: error.message,
       };
     }
@@ -816,9 +751,10 @@ export class MessageService {
       //
       // Guarded by the `isRead` early-return above, so re-reading a message
       // cannot emit twice.
+      // No `readBy`: the reader's raw id went to the sender (an alias's real
+      // key), and the client reads only messageId.
       this.io?.to(`user:${message.senderId}`).emit("message:read_receipt", {
         messageId,
-        readBy: userId,
         readAt: new Date().toISOString(),
       });
 
@@ -946,12 +882,14 @@ export class MessageService {
 
       if (!message) return false;
 
-      // Emit to recipient's room
+      // Emit to recipient's room — the sender as the recipient sees them.
+      const from = await (await this.aliases()).publicIdentity(message.senderId, recipientId);
+      const faction = from.aliased ? from.apparentFactionId : message.sender.factionMembers?.[0]?.factionId ?? null;
       this.io.to(`user:${recipientId}`).emit("message:received", {
         id: message.id,
         messageId: message.id,
-        senderId: message.senderId,
-        senderUsername: message.sender.username,
+        senderId: from.id,
+        senderUsername: from.name,
         recipientId: message.recipientId,
         recipientUsername: null, // Recipient already knows their own username
         subject: message.subject,
@@ -960,15 +898,11 @@ export class MessageService {
         isEncrypted: message.isEncrypted,
         messageType: message.messageType,
         isRead: message.isRead,
-        from: message.sender.username,
+        from: from.name,
         preview: message.isEncrypted
           ? "[ENCRYPTED]"
           : message.content.substring(0, 50),
-        avatar: this.generateAvatarInfo(
-          message.sender.username,
-          "player",
-          message.sender.factionMembers?.[0]?.factionId ?? undefined,
-        ),
+        avatar: this.generateAvatarInfo(from.name, "player", faction ?? undefined),
       });
 
       return true;
@@ -1047,16 +981,42 @@ export class MessageService {
 
   // ==================== HELPERS ====================
 
+  private async aliases(): Promise<import("./aliasService").default> {
+    const { getService } = await import("../di/container");
+    return getService<import("./aliasService").default>(ALIAS_SERVICE);
+  }
+
+  /** The new-mail notice — the sender as the recipient sees them. */
+  private async emitNewMail(m: { id: string; senderId: string; recipientId: string; subject: string; timestamp: Date; isEncrypted: boolean; messageType: string }): Promise<void> {
+    const from = await (await this.aliases()).publicIdentity(m.senderId, m.recipientId);
+    this.io.to(`user:${m.recipientId}`).emit("message:new_mail", {
+      id: m.id,
+      senderId: from.id,
+      senderUsername: from.name,
+      subject: m.subject,
+      timestamp: m.timestamp,
+      isEncrypted: m.isEncrypted,
+      messageType: m.messageType as MessageType,
+      avatar: this.generateAvatarInfo(from.name, "player"),
+    });
+  }
+
+  /** Messages for `observerId`: both parties as they see them (aliasService). */
+  private async formatMessages(messages: any[], observerId: string): Promise<MessageData[]> {
+    const who = await (await this.aliases()).publicIdentities(messages.flatMap((m) => [m.senderId, m.recipientId]), observerId);
+    return messages.map((m) => this.formatMessageData(m, who));
+  }
+
   /**
    * Format message data for client
    */
-  private formatMessageData(message: any): MessageData {
+  private formatMessageData(message: any, who: Map<string, { id: string; name: string }>): MessageData {
     return {
       id: message.id,
-      senderId: message.senderId,
-      senderUsername: message.sender?.username,
-      recipientId: message.recipientId,
-      recipientUsername: message.recipient?.username,
+      senderId: who.get(message.senderId)?.id ?? message.senderId,
+      senderUsername: who.get(message.senderId)?.name ?? message.sender?.username,
+      recipientId: who.get(message.recipientId)?.id ?? message.recipientId,
+      recipientUsername: who.get(message.recipientId)?.name ?? message.recipient?.username,
       subject: message.subject,
       content: message.content,
       timestamp: message.timestamp,
@@ -1662,7 +1622,6 @@ export class MessageService {
   private async releaseHeldMessage(messageId: string, deliver: boolean): Promise<boolean> {
     const message = await prisma.message.findUnique({
       where: { id: messageId },
-      include: { sender: { select: { username: true } } },
     });
     if (!message || !message.isHidden) return false;
     const actioned = await prisma.messageReport.count({ where: { messageId, status: "actioned" } });
@@ -1678,18 +1637,7 @@ export class MessageService {
     }
     const delivered = await this.deliverMessageRealtime(message.id, message.recipientId);
     if (!delivered) this.queueMessage(message.recipientId, { messageId: message.id, timestamp: new Date() });
-    if (message.subject !== "") {
-      this.io.to(`user:${message.recipientId}`).emit("message:new_mail", {
-        id: message.id,
-        senderId: message.senderId,
-        senderUsername: message.sender.username,
-        subject: message.subject,
-        timestamp: message.timestamp,
-        isEncrypted: message.isEncrypted,
-        messageType: message.messageType as MessageType,
-        avatar: this.generateAvatarInfo(message.sender.username, "player"),
-      });
-    }
+    if (message.subject !== "") await this.emitNewMail(message);
     if (this.missionIntegration) {
       await this.missionIntegration.onMessageSent(message.senderId, message.recipientId, message.id);
     }

@@ -216,33 +216,24 @@ export class MathCommandsModule implements CommandModule {
       return errorResult("Usage: set <variable> <value>\nExample: set x 10");
     }
 
-    const varName = args[0];
-    const valueStr = args.slice(1).join(" ");
-
-    // Validate variable name
-    if (!varName || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
-      return errorResult("Invalid variable name. Use letters, numbers, and underscores only.");
-    }
-
+    const varName = args[0]!;
+    const valueStr = args.slice(1).join(" ").trim();
     const engine = this.getEngine(context.userId);
 
-    // Try to parse as number first
-    const numValue = parseFloat(valueStr);
-    if (!isNaN(numValue) && valueStr.trim() === numValue.toString()) {
-      engine.setVariable(varName, numValue, "number");
-      return successResult(`Set ${varName} = ${numValue}`);
+    // The value is an expression (`set y x * 2`, as the help shows) — it was
+    // stored as the text "x * 2" (code review 2026-12-26, review 11). Plain
+    // words with no operator in them (`set name Alice`) are still text.
+    const result = engine.evaluate(`${varName} = ${valueStr}`);
+    if (result.success) return successResult(`Set ${result.result}`);
+    if (/^[^-+*/()<>=!&|,"']+$/.test(valueStr)) {
+      try {
+        engine.setVariable(varName, valueStr, "string");
+      } catch (e) {
+        return errorResult((e as Error).message);
+      }
+      return successResult(`Set ${varName} = "${valueStr}"`);
     }
-
-    // Check for boolean
-    if (valueStr === "true" || valueStr === "false") {
-      const boolValue = valueStr === "true";
-      engine.setVariable(varName, boolValue, "boolean");
-      return successResult(`Set ${varName} = ${boolValue}`);
-    }
-
-    // Treat as string
-    engine.setVariable(varName, valueStr, "string");
-    return successResult(`Set ${varName} = "${valueStr}"`);
+    return errorResult(result.error ?? "Could not set the variable");
   }
 
   private async handleUnsetVariable(

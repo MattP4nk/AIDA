@@ -11,6 +11,7 @@
  * Phase 2, Day 8
  */
 
+import { shownAs } from "../utils/publicIdentity";
 import { Logger } from "pino";
 import { prisma, Prisma } from "../database/client";
 import type { GameIO } from "../sockets/types";
@@ -190,8 +191,10 @@ export class FileService {
         // that it compares every candidate, naming the victim here is what
         // gives `tap <username>` something to deliver. Safe to include: a
         // watcher receives this metadata SCRUBBED of identifiers, only the
-        // named owner sees the raw ids.
-        { serverId, targetUserId: ownerId, fileName, attackerId, action },
+        // named owner sees the raw ids. NOT the attacker's: a raw User.id is
+        // the key an alias exists to hide, and nothing read it here (the
+        // client kept it unrendered).
+        { serverId, targetUserId: ownerId, fileName, action },
         EventSeverity.WARNING,
         [ownerId],
         false,
@@ -201,14 +204,17 @@ export class FileService {
     }
 
     // The hidden /var/log/honeypot.log trap entry. dynamicContentService's
-    // `honeypot:triggered` hook reads exactly { serverId, fileName, attackerId }
+    // `honeypot:triggered` hook reads exactly { serverId, fileName, attacker }
     // — FILE honeypots — and was never fed; the only event of that name was
     // the FORUM honeypot's, whose payload matched none of it. Separate try:
     // a log failure must not read as a failed alert.
     try {
       const { getService } = await import("../di/container");
       const dynamicContent = getService<import("./dynamicContentService").DynamicContentService>(DYNAMIC_CONTENT_SERVICE);
-      await dynamicContent.processEvent("honeypot:triggered", { serverId, fileName, attackerId, action });
+      // The owner's own log: the intruder as the owner sees them (an alias,
+      // unless revealed) — it wrote the raw User.id.
+      const attacker = attackerId ? (await shownAs(attackerId, ownerId)).name : "unknown";
+      await dynamicContent.processEvent("honeypot:triggered", { serverId, fileName, attacker, action });
     } catch (err) {
       this.logger.warn({ err, serverId, fileName }, "Failed to write honeypot trap log");
     }

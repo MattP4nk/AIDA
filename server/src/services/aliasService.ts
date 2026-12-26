@@ -13,6 +13,28 @@ import type PlayerProgressRepository from "../repositories/playerProgressReposit
 const BASE_ALIAS_COST = 10000;
 const REPLACEMENT_MULTIPLIER = 3;
 
+/** An alias name: the username rule (middleware/validation.ts validateUsername). */
+const ALIAS_NAME = /^[A-Za-z0-9_-]{3,20}$/;
+
+/**
+ * The key a hidden player is known by in payloads: `alias:<PlayerAlias.id>`.
+ * Their User.id would undo the alias — the chat files messages under the
+ * sender's id, so an aliased message landed in the thread with their real
+ * name above it.
+ */
+export const ALIAS_KEY_PREFIX = "alias:";
+
+/** How one player appears to another. */
+export interface PublicIdentity {
+  /** User.id, or `alias:<id>` while hidden from this observer. */
+  id: string;
+  /** Username, or the alias name. */
+  name: string;
+  /** Hidden from this observer: show `apparentFactionId`, not the real faction. */
+  aliased: boolean;
+  apparentFactionId: string | null;
+}
+
 @injectable()
 export default class AliasService {
   private missionIntegration: MissionIntegrationService | null = null;
@@ -45,11 +67,17 @@ export default class AliasService {
       ? BASE_ALIAS_COST * REPLACEMENT_MULTIPLIER
       : BASE_ALIAS_COST;
 
-    // Check if alias name is taken
-    const nameTaken = await this.prisma.playerAlias.findUnique({
-      where: { aliasName },
-    });
-    if (nameTaken) {
+    // An alias is addressed like a player (`msg <alias>`), so it follows the
+    // username rule and is unique against usernames and other aliases,
+    // ignoring case — or `msg` could reach the wrong person.
+    if (!ALIAS_NAME.test(aliasName)) {
+      return { success: false, message: "An alias is 3-20 letters, numbers, _ or -." };
+    }
+    const [aliasTaken, userTaken] = await Promise.all([
+      this.prisma.playerAlias.findFirst({ where: { aliasName: { equals: aliasName, mode: "insensitive" }, NOT: { userId } } }),
+      this.prisma.user.findFirst({ where: { username: { equals: aliasName, mode: "insensitive" } }, select: { id: true } }),
+    ]);
+    if (aliasTaken || userTaken) {
       return { success: false, message: "That alias name is already in use." };
     }
 
@@ -140,24 +168,62 @@ export default class AliasService {
   }
 
   /**
-   * Get the apparent identity of a player — returns alias name if active,
-   * otherwise null (meaning use real identity).
+   * How each player appears to `observerId` — THE one rule, for the forums,
+   * chat, mail, contacts and hacking traces (maintainer, 2026-12-26). Hidden
+   * behind an active alias unless the observer is that player or has revealed
+   * them. `observerId` null: a public surface (a world file, a forum post),
+   * where nobody's reveal applies.
+   *
+   * It replaces getApparentIdentity, which had zero callers: aliases were sold
+   * for 10000 credits ("You are now hidden behind this identity") and hid
+   * nothing. Resolved when shown, so destroying an alias shows the real name
+   * on old messages too — as `alias destroy` says.
    */
-  async getApparentIdentity(
-    userId: string,
-    observerId?: string,
-  ): Promise<string | null> {
-    const alias = await this.prisma.playerAlias.findUnique({
-      where: { userId },
-    });
-    if (!alias || !alias.isActive) return null;
-
-    // If observer has revealed this alias, show real identity
-    if (observerId && alias.revealedBy.includes(observerId)) {
-      return null;
+  async publicIdentities(userIds: readonly string[], observerId: string | null): Promise<Map<string, PublicIdentity>> {
+    const ids = [...new Set(userIds.filter(Boolean))];
+    const out = new Map<string, PublicIdentity>();
+    if (ids.length === 0) return out;
+    const [users, aliasRows] = await Promise.all([
+      this.prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, username: true } }),
+      this.prisma.playerAlias.findMany({ where: { userId: { in: ids }, isActive: true } }),
+    ]);
+    const byUser = new Map(aliasRows.map((a) => [a.userId, a]));
+    for (const u of users) {
+      const a = byUser.get(u.id);
+      const hidden = !!a && u.id !== observerId && !(observerId && a.revealedBy.includes(observerId));
+      out.set(u.id, hidden
+        ? { id: `${ALIAS_KEY_PREFIX}${a.id}`, name: a.aliasName, aliased: true, apparentFactionId: a.apparentFactionId }
+        : { id: u.id, name: u.username, aliased: false, apparentFactionId: null });
     }
+    return out;
+  }
 
-    return alias.aliasName;
+  /** One player's identity to `observerId`; a deleted user reads "unknown". */
+  async publicIdentity(userId: string, observerId: string | null): Promise<PublicIdentity> {
+    return (await this.publicIdentities([userId], observerId)).get(userId)
+      ?? { id: userId, name: "unknown", aliased: false, apparentFactionId: null };
+  }
+
+  /**
+   * The player a typed name means: a username, or an active alias name —
+   * so `msg <alias>` and a mail reply to an alias reach them. Both ignore
+   * case and cannot collide (createAlias and registration check each other).
+   */
+  async resolveName(name: string): Promise<{ id: string; username: string } | null> {
+    const user = await this.prisma.user.findFirst({ where: { username: { equals: name, mode: "insensitive" } }, select: { id: true, username: true } });
+    if (user) return user;
+    const alias = await this.prisma.playerAlias.findFirst({
+      where: { aliasName: { equals: name, mode: "insensitive" }, isActive: true },
+      select: { user: { select: { id: true, username: true } } },
+    });
+    return alias?.user ?? null;
+  }
+
+  /** A User.id from a payload key: `alias:<id>` back to its player, any other id as it is. */
+  async resolveKey(key: string): Promise<string | null> {
+    if (!key.startsWith(ALIAS_KEY_PREFIX)) return key;
+    const alias = await this.prisma.playerAlias.findFirst({ where: { id: key.slice(ALIAS_KEY_PREFIX.length), isActive: true }, select: { userId: true } });
+    return alias?.userId ?? null;
   }
 
   /**
@@ -187,17 +253,20 @@ export default class AliasService {
       };
     }
 
-    // Skill check: forensics + socialEng vs threshold
+    // Skill check: forensics + socialEng vs threshold. They are COLUMNS: this
+    // read the `skills` Json, which nothing fills (default {}), so every
+    // attempt scored 0/40 and no alias could ever be revealed (found
+    // 2026-12-26).
     const observerProgress = await this.prisma.playerProgress.findFirst({
       where: { userId: observerId },
+      select: { forensics: true, socialEng: true },
     });
     if (!observerProgress) {
       return { success: false, message: "Cannot assess your skills." };
     }
 
-    const skills = observerProgress.skills as Record<string, number> | null;
-    const forensics = skills?.forensics ?? 0;
-    const socialEng = skills?.socialEng ?? 0;
+    const forensics = observerProgress.forensics;
+    const socialEng = observerProgress.socialEng;
     const combinedSkill = forensics + socialEng;
     const threshold = 40; // Combined skill needed to reveal
 

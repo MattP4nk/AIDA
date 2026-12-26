@@ -623,6 +623,17 @@ export class ForumAccessService extends EventEmitter {
         throw new GameError("Handle already taken on this forum", "CONFLICT", 409);
       }
 
+      // A handle may not be ANOTHER player's name — their username or their
+      // alias — or anyone could post as them (aliases are identities now,
+      // 2026-12-26). Your own username or alias is yours to use.
+      const [nameOwner, aliasOwner] = await Promise.all([
+        prisma.user.findFirst({ where: { username: { equals: handle, mode: "insensitive" } }, select: { id: true } }),
+        prisma.playerAlias.findFirst({ where: { aliasName: { equals: handle, mode: "insensitive" } }, select: { userId: true } }),
+      ]);
+      if ((nameOwner && nameOwner.id !== userId) || (aliasOwner && aliasOwner.userId !== userId)) {
+        throw new GameError("That handle is another player's name", "CONFLICT", 409);
+      }
+
       // Create membership
       const member = await prisma.forumMember.create({
         data: {

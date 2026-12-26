@@ -160,7 +160,13 @@ export class AuthService {
         where: { username: { equals: username, mode: "insensitive" } },
         select: { id: true },
       });
-      if (taken) {
+      // An alias is addressed like a username (`msg <name>`), so a new
+      // username may not be one (aliasService.createAlias checks the reverse).
+      const aliasTaken = taken ? null : await tx.playerAlias.findFirst({
+        where: { aliasName: { equals: username, mode: "insensitive" } },
+        select: { id: true },
+      });
+      if (taken || aliasTaken) {
         throw new GameError("Username or email already in use", "CONFLICT", 409);
       }
 

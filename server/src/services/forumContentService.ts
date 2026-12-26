@@ -4,6 +4,7 @@
  * A8: split out of forumService.ts (3,102 lines). Methods moved verbatim; only
  * calls into another forum domain were re-pointed (`this.x(` -> `this.access.x(`).
  */
+import { shownAs } from "../utils/publicIdentity";
 import { prisma } from "../database/client";
 import { resolveAiPersonaUserId, resolveNpcHandleUserId } from "../utils/aiUserIdentity";
 import type { Post, PostReply } from "@prisma/client";
@@ -505,7 +506,7 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
 
     const playerHandle = (await prisma.forumMember.findUnique({
       where: { userId_forumId: { userId: input.playerId, forumId: post.forumId } }, select: { handle: true },
-    }))?.handle ?? player.username;
+    }))?.handle ?? (await shownAs(input.playerId, null)).name; // never a hidden real name
 
     const pool = NPC_ANSWER_POOL[forumPoolKey({ isHoneypot: post.forum.isHoneypot, category: post.forum.category, factionShortName: post.forum.faction?.shortName ?? null })];
     const poolLine = pool[Math.floor(Math.random() * pool.length)]!.replace(/\{player\}/g, playerHandle);
@@ -527,7 +528,10 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
       const entry = {
         timestamp: new Date().toISOString(),
         userId: input.playerId,
-        username: player.username,
+        // The handle the player posted under. This stored the real username,
+        // which the NPC's later answers to ANYONE replay as the speaker —
+        // naming a player who posts under a handle (review 11).
+        username: playerHandle,
         summary: parsed.memoryEntry.summary.slice(0, 200),
         topic: parsed.memoryEntry.topic || "general",
       };
@@ -578,7 +582,7 @@ ${forum.description ? `Description: ${forum.description}` : ""}`;
     if (!release) return { skipped: "player answered enough this hour" };
     const playerHandle = (await prisma.forumMember.findUnique({
       where: { userId_forumId: { userId: input.playerId, forumId: post.forumId } }, select: { handle: true },
-    }))?.handle ?? username;
+    }))?.handle ?? (await shownAs(input.playerId, null)).name; // never a hidden real name
 
     const lines = LEADER_RECRUIT_ANSWERS[key]!;
     const fallback: ValidatedForumReply = { reply: lines[Math.floor(Math.random() * lines.length)]!.replace(/\{player\}/g, playerHandle), memoryEntry: null };

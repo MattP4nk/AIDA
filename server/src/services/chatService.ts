@@ -14,13 +14,13 @@ import { prisma } from "../database/client";
 import type { GameIO } from "../sockets/types";
 import { Logger } from "pino";
 import { injectable, inject } from "tsyringe";
-import { LOGGER, SOCKET_IO, USER_REPOSITORY } from "../di/tokens";
+import { ALIAS_SERVICE, LOGGER, SOCKET_IO } from "../di/tokens";
+import type AliasService from "./aliasService";
 import { generateAvatar, getCompactAvatar } from "../utils/asciiAvatars";
 import type { AvatarInfo } from "../../../shared/types";
 
 import type { MessageOperationResult, ChatContact } from "./messageService";
 import { getService } from "../di/resolve";
-import type { UserRepository } from "../repositories/userRepository";
 import { notifyUser } from "../utils/notify";
 
 // ==================== CHAT SERVICE CLASS ====================
@@ -79,17 +79,20 @@ export class ChatService {
       // conversation upside down (found 2026-12-22, MD5).
       messages.reverse();
 
+      // Both sides as THIS player sees them (an alias hides the other one).
+      const who = await this.aliases().publicIdentities([userId, contactId], userId);
+      const shown = (id: string, fallback: string | undefined) => who.get(id) ?? { id, name: fallback ?? "Unknown" };
       const formattedMessages = messages.map((msg) => ({
         id: msg.id,
-        senderId: msg.senderId,
-        senderUsername: msg.sender?.username ?? "Unknown",
-        recipientId: msg.recipientId,
-        recipientUsername: msg.recipient?.username ?? "Unknown",
+        senderId: shown(msg.senderId, msg.sender?.username).id,
+        senderUsername: shown(msg.senderId, msg.sender?.username).name,
+        recipientId: shown(msg.recipientId, msg.recipient?.username).id,
+        recipientUsername: shown(msg.recipientId, msg.recipient?.username).name,
         content: msg.isEncrypted ? "[ENCRYPTED]" : msg.content,
         timestamp: msg.timestamp,
         isRead: msg.isRead,
         isEncrypted: msg.isEncrypted,
-        avatar: this.generateAvatarInfo(msg.sender?.username ?? "Unknown"),
+        avatar: this.generateAvatarInfo(shown(msg.senderId, msg.sender?.username).name),
       }));
 
       return {
@@ -117,8 +120,13 @@ export class ChatService {
   // `remove` ends it from both sides. Before this there was no accept flow at
   // all: every contact read "(pending)" forever.
 
-  private users() {
-    return getService<UserRepository>(USER_REPOSITORY);
+  private aliases() {
+    return getService<AliasService>(ALIAS_SERVICE);
+  }
+
+  /** `id` as `observerId` sees them: a username, or their alias. */
+  private async nameFor(id: string, observerId: string): Promise<string> {
+    return (await this.aliases().publicIdentity(id, observerId)).name;
   }
 
   /**
@@ -127,13 +135,15 @@ export class ChatService {
    */
   async listContacts(userId: string): Promise<{ accepted: string[]; outgoing: string[]; incoming: string[] }> {
     const [mine, toMe] = await Promise.all([
-      prisma.contact.findMany({ where: { userId }, select: { status: true, contact: { select: { username: true } } } }),
-      prisma.contact.findMany({ where: { contactUserId: userId, status: "pending" }, select: { owner: { select: { username: true } } } }),
+      prisma.contact.findMany({ where: { userId }, select: { status: true, contactUserId: true } }),
+      prisma.contact.findMany({ where: { contactUserId: userId, status: "pending" }, select: { userId: true } }),
     ]);
+    const who = await this.aliases().publicIdentities([...mine.map((c) => c.contactUserId), ...toMe.map((c) => c.userId)], userId);
+    const name = (id: string) => who.get(id)?.name ?? "unknown";
     return {
-      accepted: mine.filter((c) => c.status === "accepted").map((c) => c.contact.username),
-      outgoing: mine.filter((c) => c.status === "pending").map((c) => c.contact.username),
-      incoming: toMe.map((c) => c.owner.username),
+      accepted: mine.filter((c) => c.status === "accepted").map((c) => name(c.contactUserId)),
+      outgoing: mine.filter((c) => c.status === "pending").map((c) => name(c.contactUserId)),
+      incoming: toMe.map((c) => name(c.userId)),
     };
   }
 
@@ -144,16 +154,19 @@ export class ChatService {
    * not a P2002 thrown as "Command execution failed".
    */
   async addContact(userId: string, username: string): Promise<{ ok: boolean; message: string }> {
-    const target = await this.users().findByUsername(username);
-    if (!target) return { ok: false, message: "User not found" };
-    if (target.id === userId) return { ok: false, message: "You can't add yourself as a contact." };
+    const found = await this.aliases().resolveName(username);
+    if (!found) return { ok: false, message: "User not found" };
+    if (found.id === userId) return { ok: false, message: "You can't add yourself as a contact." };
+    // Named as the caller sees them — echoing the username would unmask an
+    // alias they typed.
+    const target = { id: found.id, username: found.username, shown: await this.nameFor(found.id, userId) };
 
     const existing = await prisma.contact.findUnique({
       where: { userId_contactUserId: { userId, contactUserId: target.id } },
       select: { status: true },
     });
-    if (existing?.status === "accepted") return { ok: false, message: `${target.username} is already a contact.` };
-    if (existing) return { ok: false, message: `Request to ${target.username} already sent.` };
+    if (existing?.status === "accepted") return { ok: false, message: `${target.shown} is already a contact.` };
+    if (existing) return { ok: false, message: `Request to ${target.shown} already sent.` };
 
     const theirs = await prisma.contact.findUnique({
       where: { userId_contactUserId: { userId: target.id, contactUserId: userId } },
@@ -161,29 +174,30 @@ export class ChatService {
     });
     if (theirs?.status === "pending") return this.acceptContact(userId, target.username);
 
-    const me = await this.users().findById(userId);
+    const me = await this.nameFor(userId, target.id);
     try {
       await prisma.contact.create({
         data: { userId, contactUserId: target.id, handle: target.username, status: "pending" },
       });
     } catch (err) {
-      if ((err as { code?: string }).code === "P2002") return { ok: false, message: `Request to ${target.username} already sent.` };
+      if ((err as { code?: string }).code === "P2002") return { ok: false, message: `Request to ${target.shown} already sent.` };
       throw err;
     }
     await notifyUser(this.io, target.id, {
       type: "contact_request",
       category: "social",
       title: "Contact request",
-      message: `${me?.username ?? "Someone"} wants to add you as a contact. 'contact accept ${me?.username}' or 'contact decline ${me?.username}'.`,
+      message: `${me} wants to add you as a contact. 'contact accept ${me}' or 'contact decline ${me}'.`,
     });
-    return { ok: true, message: `Contact request sent to ${target.username}.` };
+    return { ok: true, message: `Contact request sent to ${target.shown}.` };
   }
 
   /** Accept `requesterName`'s pending request. Makes the contact mutual. */
   async acceptContact(userId: string, requesterName: string): Promise<{ ok: boolean; message: string }> {
-    const requester = await this.users().findByUsername(requesterName);
-    if (!requester) return { ok: false, message: "User not found" };
-    const me = await this.users().findById(userId);
+    const found = await this.aliases().resolveName(requesterName);
+    if (!found) return { ok: false, message: "User not found" };
+    const requester = { id: found.id, username: found.username, shown: await this.nameFor(found.id, userId) };
+    const me = await this.nameFor(userId, requester.id);
     const accepted = await prisma.$transaction(async (tx) => {
       // The transition is the authorization: only a PENDING request moves.
       const moved = await tx.contact.updateMany({
@@ -198,25 +212,26 @@ export class ChatService {
       });
       return true;
     });
-    if (!accepted) return { ok: false, message: `No pending request from ${requester.username}.` };
+    if (!accepted) return { ok: false, message: `No pending request from ${requester.shown}.` };
     await notifyUser(this.io, requester.id, {
       type: "contact_accepted",
       category: "social",
       title: "Contact accepted",
-      message: `${me?.username ?? "Someone"} accepted your contact request.`,
+      message: `${me} accepted your contact request.`,
     });
-    return { ok: true, message: `${requester.username} is now a contact.` };
+    return { ok: true, message: `${requester.shown} is now a contact.` };
   }
 
   /** Decline `requesterName`'s pending request (deletes it). */
   async declineContact(userId: string, requesterName: string): Promise<{ ok: boolean; message: string }> {
-    const requester = await this.users().findByUsername(requesterName);
+    const requester = await this.aliases().resolveName(requesterName);
     if (!requester) return { ok: false, message: "User not found" };
+    const shown = await this.nameFor(requester.id, userId);
     const gone = await prisma.contact.deleteMany({
       where: { userId: requester.id, contactUserId: userId, status: "pending" },
     });
-    if (gone.count === 0) return { ok: false, message: `No pending request from ${requester.username}.` };
-    return { ok: true, message: `Declined ${requester.username}'s request.` };
+    if (gone.count === 0) return { ok: false, message: `No pending request from ${shown}.` };
+    return { ok: true, message: `Declined ${shown}'s request.` };
   }
 
   /**
@@ -224,12 +239,13 @@ export class ChatService {
    * pending request. Says so when there was nothing to remove.
    */
   async removeContact(userId: string, username: string): Promise<{ ok: boolean; message: string }> {
-    const target = await this.users().findByUsername(username);
+    const target = await this.aliases().resolveName(username);
     if (!target) return { ok: false, message: "User not found" };
+    const shown = await this.nameFor(target.id, userId);
     const mine = await prisma.contact.deleteMany({ where: { userId, contactUserId: target.id } });
-    if (mine.count === 0) return { ok: false, message: `${target.username} is not in your contacts.` };
+    if (mine.count === 0) return { ok: false, message: `${shown} is not in your contacts.` };
     await prisma.contact.deleteMany({ where: { userId: target.id, contactUserId: userId, status: "accepted" } });
-    return { ok: true, message: `Removed ${target.username} from contacts` };
+    return { ok: true, message: `Removed ${shown} from contacts` };
   }
 
   /**
@@ -364,6 +380,19 @@ export class ChatService {
         contact.isOnline = sockets.length > 0;
       }
 
+      // As this player sees them: a hidden contact gets its alias key, name,
+      // apparent faction and an avatar drawn from the alias (the avatar was
+      // a hash of the real username — a fingerprint).
+      const who = await this.aliases().publicIdentities(contacts.map((c) => c.userId), userId);
+      for (const contact of contacts) {
+        const id = who.get(contact.userId);
+        if (!id?.aliased) continue;
+        contact.userId = id.id;
+        contact.username = id.name;
+        contact.factionId = id.apparentFactionId;
+        contact.avatar = this.generateAvatarInfo(id.name, "player", id.apparentFactionId ?? undefined);
+      }
+
       // Sort by last message time (most recent first)
       contacts.sort(
         (a, b) => new Date(b.lastMessageTime).getTime() - new Date(a.lastMessageTime).getTime(),
@@ -425,41 +454,6 @@ export class ChatService {
   }
 
   // ==================== UNREAD COUNTS ====================
-
-  /**
-   * Get unread chat message counts grouped by sender
-   */
-  async getUnreadChatCounts(userId: string): Promise<MessageOperationResult> {
-    try {
-      const counts = await prisma.message.groupBy({
-        by: ["senderId"],
-        where: {
-          recipientId: userId,
-          isRead: false,
-          subject: "",
-        },
-        _count: { id: true },
-      });
-
-      const countMap: Record<string, number> = {};
-      for (const c of counts) {
-        countMap[c.senderId] = c._count.id;
-      }
-
-      return {
-        success: true,
-        message: "Unread counts retrieved",
-        data: { counts: countMap },
-      };
-    } catch (error: any) {
-      this.logger.error({ err: error }, "Get unread chat counts error");
-      return {
-        success: false,
-        message: "Failed to get unread counts",
-        error: error.message,
-      };
-    }
-  }
 }
 
 export default ChatService;

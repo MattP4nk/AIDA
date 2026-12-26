@@ -50,14 +50,8 @@ export class ExpressionEngine {
       const assign = /^([^=<>!"']+?)\s*=(?!=)([^]*)$/.exec(cleanExpr);
       if (assign) {
         const varName = assign[1]!.trim();
-        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
-          throw new Error("Invalid variable name. Use letters, numbers, and underscores only.");
-        }
-        if (["true", "false", "Infinity", "NaN"].includes(varName)) {
-          throw new Error(`"${varName}" is a value, not a variable name.`);
-        }
         const value = this.evaluateExpression(assign[2]!);
-        this.variables.set(varName, { name: varName, value, type: typeOf(value) });
+        this.setVariable(varName, value, typeOf(value));
         return { success: true, result: `${varName} = ${this.formatValue(value, typeOf(value))}`, type: "assignment" };
       }
 
@@ -173,9 +167,17 @@ export class ExpressionEngine {
   }
 
   /**
-   * Set variable programmatically
+   * The ONE writer of a variable — `calc x = …` and `set` both come here, so
+   * the name rule holds for both (`set true 0` got past a check that lived in
+   * calc's assignment only; code review 2026-12-26, review 11). Throws.
    */
   setVariable(name: string, value: any, type?: string): void {
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) {
+      throw new Error("Invalid variable name. Use letters, numbers, and underscores only.");
+    }
+    if (["true", "false", "Infinity", "NaN"].includes(name)) {
+      throw new Error(`"${name}" is a value, not a variable name.`);
+    }
     const inferredType = type || typeof value;
     this.variables.set(name, {
       name,
@@ -423,12 +425,13 @@ export function evaluateExpression(text: string, lookup: (name: string) => Value
       expect(")");
       return MATH_FUNCTIONS[t.v]!(...args);
     }
-    const known = lookup(t.v);
-    if (known !== undefined) return known;
+    // Literals before names: no variable can stand in for one.
     if (t.v === "true") return true;
     if (t.v === "false") return false;
     if (t.v === "Infinity") return Infinity;
     if (t.v === "NaN") return NaN;
+    const known = lookup(t.v);
+    if (known !== undefined) return known;
     throw new Error(`Unknown name: ${t.v}`);
   };
   const v = or();

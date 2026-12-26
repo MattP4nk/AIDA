@@ -116,14 +116,16 @@ export default class DarkNetDiscoveryService {
   }
 
   private async checkSkillThreshold(userId: string): Promise<boolean> {
+    // The skill COLUMNS. This read the `skills` Json, which nothing fills
+    // (default {}), so the skill path to the DarkNet could never open —
+    // alias reveal had the same read (found 2026-12-26).
     const progress = await this.prisma.playerProgress.findFirst({
       where: { userId },
+      select: { hacking: true, stealth: true },
     });
     if (!progress) return false;
 
-    const skills = progress.skills as Record<string, number> | null;
-    const hacking = skills?.hacking ?? 0;
-    const stealth = skills?.stealth ?? 0;
+    const { hacking, stealth } = progress;
 
     return (
       hacking >= SKILL_THRESHOLD.hacking && stealth >= SKILL_THRESHOLD.stealth

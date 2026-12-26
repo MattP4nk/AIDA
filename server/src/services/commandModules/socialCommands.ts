@@ -22,7 +22,7 @@ import {
   resolvePersonaName,
   shouldRequireToken,
 } from "../../utils/tokenConsumption";
-import { chat, forums as forumsSvc, messages as messagesSvc, users } from "./deps";
+import { aliases, chat, forums as forumsSvc, messages as messagesSvc } from "./deps";
 import { forumHandle } from "../../utils/forumHandle";
 
 
@@ -178,7 +178,8 @@ export class SocialCommandsModule implements CommandModule {
 
     // Case-insensitive, as persona detection below already was: an exact
     // match refused `msg aida …` before persona routing could run.
-    const recipient = await users().findByUsername(recipientUsername);
+    // A username or an alias name (aliasService.resolveName).
+    const recipient = await aliases().resolveName(recipientUsername);
 
     if (!recipient) {
       return errorResult(`User '${recipientUsername}' not found`);
@@ -368,7 +369,8 @@ export class SocialCommandsModule implements CommandModule {
     const sanitizedContent = sanitizeMessageContent(content);
     const sanitizedSubject = sanitizeMessageContent(subject);
 
-    const recipient = await users().findByUsername(recipientUsername);
+    // A username or an alias name (aliasService.resolveName).
+    const recipient = await aliases().resolveName(recipientUsername);
 
     if (!recipient) {
       return errorResult(`User '${recipientUsername}' not found`);
@@ -1538,9 +1540,12 @@ export class SocialCommandsModule implements CommandModule {
 
       try {
         const chatService = chat();
+        // The client keys a hidden contact `alias:<id>` (aliasService).
+        const contactUserId = await aliases().resolveKey(contactId);
+        if (!contactUserId) return errorResult("That contact is no longer reachable");
         const historyResult = await chatService.getChatHistory(
           userId,
-          contactId,
+          contactUserId,
         );
 
         if (!historyResult.success) {
@@ -1548,7 +1553,7 @@ export class SocialCommandsModule implements CommandModule {
         }
 
         // Mark conversation as read
-        await chatService.markConversationRead(userId, contactId);
+        await chatService.markConversationRead(userId, contactUserId);
 
         return {
           success: true,

@@ -73,15 +73,17 @@ async function main() {
   console.log("\nH-2 — honeypot:triggered -> the owner's hidden trap log (FILE honeypots)");
   {
     const fs = src("../src/services/fileService.ts");
-    check("alertHoneypot forwards serverId, fileName and attackerId",
-      /processEvent\("honeypot:triggered",\s*\{\s*serverId,\s*fileName,\s*attackerId/.test(fs));
+    // The intruder's NAME as the owner sees them (an alias, unless revealed)
+    // — it forwarded the raw User.id, which the log printed (review 11).
+    check("alertHoneypot forwards serverId, fileName and the attacker as the owner sees them",
+      /processEvent\("honeypot:triggered",\s*\{\s*serverId,\s*fileName,\s*attacker,/.test(fs) && /const attacker = attackerId \? \(await shownAs\(attackerId, ownerId\)\)\.name/.test(fs));
     const forum = src("../src/services/forumAccessService.ts");
     check("the FORUM honeypot no longer emits the same name with an unusable payload",
       !/emit\("honeypot:triggered"/.test(forum));
-    const r = await run("honeypot:triggered", { serverId: "srv-h", fileName: "bait.txt", attackerId: "u-9", action: "read" });
+    const r = await run("honeypot:triggered", { serverId: "srv-h", fileName: "bait.txt", attacker: "Gh0st", action: "read" });
     const c = String(r.out[0]?.content ?? "");
     check("the hook renders the decoy and who touched it",
-      r.out[0]?.serverId === "srv-h" && r.out[0]?.isHidden === true && c.includes("bait.txt") && c.includes("u-9"), c.trim());
+      r.out[0]?.serverId === "srv-h" && r.out[0]?.isHidden === true && c.includes("bait.txt") && c.includes("Gh0st"), c.trim());
   }
 
   console.log("\nH-3 — dungeon:conquered -> DarkNet servers only");

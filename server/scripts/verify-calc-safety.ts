@@ -25,6 +25,7 @@
  * In-process, no DB, no dev server.
  * Run: npx tsx scripts/verify-calc-safety.ts
  */
+import "reflect-metadata";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { ExpressionEngine, evaluateExpression } from "../src/utils/expressionEngine";
@@ -138,5 +139,36 @@ console.log("\nC5 — variables are values, not text");
   check(`${cases.length} variable, string and number-form cases`, bad.length === 0, bad.join(" | "));
 }
 
+void (async () => {
+console.log("\nC6 — `set` evaluates, and keeps calc's name rule (review 11)");
+{
+  const { MathCommandsModule } = await import("../src/services/commandModules/mathCommands");
+  const m = new MathCommandsModule();
+  const ctx = { userId: `calc-c6-${process.pid}` } as never;
+  const set = async (...args: string[]) => {
+    const r = await m.execute({ command: "set", args } as never, ctx);
+    return { ok: r.success, text: Array.isArray(r.output) ? r.output.join("\n") : String(r.output ?? r.error ?? "") };
+  };
+  const engine = (m as unknown as { getEngine(u: string): ExpressionEngine }).getEngine(`calc-c6-${process.pid}`);
+  const val = (e: string) => { const r = engine.evaluate(e); return r.success ? r.result : `ERR ${r.error}`; };
+  const outs = [await set("x", "10"), await set("y", "x * 2"), await set("name", "Alice"), await set("flag", "true")];
+  check("`set x 10`, `set y x * 2` (the help's example), `set name Alice`, `set flag true`",
+    outs.every((o) => o.ok) && val("y") === "20" && val("name") === '"Alice"' && val("flag") === "true", JSON.stringify([...outs.map((o) => o.text), val("y"), val("name")]));
+  const reserved = await set("true", "0");
+  check("`set true 0` is refused (calc refused it; set did not)", !reserved.ok && /is a value/.test(reserved.text), reserved.text);
+  check("…and `true` is still true", val("1 == true") === "true" && val("true") === "true", `${val("1 == true")} / ${val("true")}`);
+  const typo = await set("z", "x * nope");
+  check("an expression naming an unknown word is an error, not stored as text", !typo.ok && /Unknown name: nope/.test(typo.text) && /Unknown name: z/.test(String(val("z"))), typo.text);
+  engine.setVariable("w", 5, "number");
+  let threw = "";
+  try { engine.setVariable("NaN", 1, "number"); } catch (e) { threw = (e as Error).message; }
+  check("setVariable itself refuses a literal's name (the one writer)", /is a value/.test(threw), threw || "no throw");
+  // Literals are read before names, so even a variable planted past the
+  // writer cannot stand in for one.
+  (engine as unknown as { variables: Map<string, unknown> }).variables.set("false", { name: "false", value: 7, type: "number" });
+  check("a planted variable named `false` does not change `false`", val("false") === "false" && val("false + 1") === "1", `${val("false")} / ${val("false + 1")}`);
+}
+
 console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);
 process.stdout.write("", () => process.exit(fail > 0 ? 1 : 0));
+})().catch((e) => { console.error("HARNESS ERROR:", e); process.exit(1); });

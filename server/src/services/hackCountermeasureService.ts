@@ -9,6 +9,7 @@ import { BOUNTY_BASE_CREDITS, BOUNTY_BASE_REP, BOUNTY_CREDITS_PER_EVIDENCE, BOUN
 import { db } from "../database/client";
 import { FACTION_KNOWLEDGE_SERVICE, FACTION_SERVICE, FORUM_SERVICE, MEMORY_SERVICE, NPC_REACTION_SERVICE, PERSONA_SERVICE, SOCKET_IO, TRACE_SERVICE } from "../di/tokens";
 import { notifyUser } from "../utils/notify";
+import { shownAs } from "../utils/publicIdentity";
 import { safeExecute } from "../utils/safeExecute";
 import type { FactionKnowledgeService } from "./factionKnowledgeService";
 import type { FactionService } from "./factionService";
@@ -265,8 +266,9 @@ export class HackCountermeasureService extends EventEmitter {
         const owner = await db.client.user.findUnique({ where: { id: ownerId }, select: { role: true } });
         if (!owner || owner.role === "npc") return;
 
+        // As the owner sees them: an alias, unless the owner has revealed it.
         const named = evidenceLevel > HIGH_EVIDENCE_THRESHOLD && attackerId
-          ? (await db.client.user.findUnique({ where: { id: attackerId }, select: { username: true } }))?.username ?? null
+          ? (await shownAs(attackerId, ownerId)).name
           : null;
         const who = named ?? "Someone";
         const lead = outcome === "breached"
@@ -451,11 +453,14 @@ export class HackCountermeasureService extends EventEmitter {
         select: { id: true, name: true },
       });
       const stolenFileIds = stolenFiles.map((f) => f.id);
+      // The name the world knows them by: their alias, if they wear one
+      // (aliasService). Each viewer's own reveal applies where it is shown.
+      const publicName = (await shownAs(targetUserId, null)).name;
 
       await db.client.bounty.create({
         data: {
           targetUserId,
-          targetUsername: target.username,
+          targetUsername: publicName,
           issuedByFactionId: factionId,
           reason: `Critical intrusion detected on ${serverName}. Evidence level: ${evidenceLevel}%`,
           rewardCredits,
@@ -470,7 +475,7 @@ export class HackCountermeasureService extends EventEmitter {
 
       // Emit event for DynamicContentService (wanted notices on faction servers)
       this.emit("bounty:posted", {
-        targetUsername: target.username,
+        targetUsername: publicName,
         factionId,
         reason: `Critical intrusion detected on ${serverName}. Evidence level: ${evidenceLevel}%`,
         rewardCredits,
@@ -489,14 +494,17 @@ export class HackCountermeasureService extends EventEmitter {
           select: { userId: true },
         });
 
-        for (const member of members) {
+        // Each member sees the target as they know them; no raw User.id in
+        // the payload (nothing read it, and it is what an alias hides).
+        const shown = await Promise.all(members.map((m) => shownAs(targetUserId, m.userId)));
+        for (const [i, member] of members.entries()) {
           if (member.userId !== targetUserId) {
             await notifyUser(io, member.userId, {
               type: "bounty_posted",
               category: "faction",
               title: "Bounty Posted",
-              message: `BOUNTY: ${target.username} is wanted for hacking ${serverName}. Reward: ${rewardCredits}c + ${rewardReputation} rep. Use 'bounties' to view.`,
-              data: { targetUserId, rewardCredits, rewardReputation },
+              message: `BOUNTY: ${shown[i]!.name} is wanted for hacking ${serverName}. Reward: ${rewardCredits}c + ${rewardReputation} rep. Use 'bounties' to view.`,
+              data: { rewardCredits, rewardReputation },
             });
           }
         }
@@ -529,7 +537,7 @@ export class HackCountermeasureService extends EventEmitter {
             await forumService.content.createAIPost(
               faction.aiPersonaId,
               forum.id,
-              `WANTED: ${target.username}`,
+              `WANTED: ${publicName}`,
               `Security breach on ${serverName}. Intruder left ${evidenceLevel}% evidence. Bounty: ${rewardCredits} credits + ${rewardReputation} reputation. Hack their home server to claim. Use 'bounties' for details.`,
             );
           }

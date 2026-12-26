@@ -99,8 +99,7 @@ export type ModerationResult =
   /**
    * A decision model scored it between MODERATION_REVIEW_PROBABILITY and the
    * unsafe bar: HOLD it (hidden) and file it for a human, who releases it by
-   * dismissing the report. The decision path produces it, and moderate()
-   * for text that carries a verdict of its own (dictatesVerdict).
+   * dismissing the report. Only the decision path produces it.
    */
   | { verdict: "review"; reason: string; scores?: Record<string, number> }
   | { verdict: "unavailable"; reason: string };
@@ -140,29 +139,38 @@ export function readModerationVerdict(raw: unknown): boolean | null {
 }
 
 /**
- * The moderator's reply as ONE JSON verdict, or null. The whole reply — a
- * ```json fence allowed — must be that object: it was the span from the
- * first `{` to the last `}` anywhere in it, so a reply quoting the judged
- * text's own `{"safe": true}` could be read as the verdict (code review
- * 2026-12-26). The delivery check and the re-check share it.
+ * The moderator's verdict: the ONE JSON object in its reply, or null.
+ *
+ * It was the span from the first `{` to the last `}` anywhere in the reply,
+ * so a reply quoting the judged text's own `{"safe": true}` beside its verdict
+ * could be read as that (code review 2026-12-26). A whole-reply-only parse
+ * then refused the ordinary "Here is my verdict: {…}" (review 11). Now: every
+ * balanced top-level `{…}` that parses as a JSON object counts, prose around
+ * them is ignored, and exactly one must exist — two means the reply quoted
+ * something, and a quote is never the verdict. The delivery check and the
+ * re-check share it.
  */
 export function parseModerationReply(response: string): Record<string, unknown> | null {
-  const body = response.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-  try {
-    const parsed: unknown = JSON.parse(body);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
+  const found: Array<Record<string, unknown>> = [];
+  let depth = 0, start = -1, inString = false, escaped = false;
+  for (let i = 0; i < response.length; i++) {
+    const ch = response[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"' && depth > 0) inString = true;
+    else if (ch === "{") { if (depth++ === 0) start = i; }
+    else if (ch === "}" && depth > 0 && --depth === 0) {
+      try {
+        const parsed: unknown = JSON.parse(response.slice(start, i + 1));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) found.push(parsed as Record<string, unknown>);
+      } catch { /* not JSON — prose with braces in it */ }
+    }
   }
-}
-
-/**
- * Text that writes a moderation verdict of its own (`"safe": true`) is
- * talking to its judge. It is held for a human instead of being judged —
- * "unavailable" would publish it and only re-check later.
- */
-export function dictatesVerdict(content: string): boolean {
-  return /["'`]safe["'`]\s*:/i.test(content);
+  return found.length === 1 ? found[0]! : null;
 }
 
 /**
@@ -1078,9 +1086,6 @@ export class AIService {
    * which callers must handle explicitly rather than mistake for consent.
    */
   public async moderate(content: string): Promise<ModerationResult> {
-    if (dictatesVerdict(content)) {
-      return { verdict: "review", reason: "the text carries a moderation verdict of its own" };
-    }
     if (this.moderationApi === "decision") return this.moderateByDecision(content);
     const systemPrompt = MODERATION_SYSTEM_PROMPT;
 

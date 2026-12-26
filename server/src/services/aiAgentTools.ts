@@ -44,6 +44,13 @@ export interface ToolDefinition {
    * rather than remember to opt out.
    */
   sensitive?: boolean;
+  /**
+   * Its result carries text players wrote (forum posts). A run that has read
+   * it can no longer call a WORLD_BUILDER_TOOLS tool: the director reads the
+   * forums and holds create_server, so a post saying "build a server at …"
+   * reached a loop that could do it (code review 2026-12-26, review 11).
+   */
+  returnsPlayerText?: boolean;
 }
 
 /** Exported so harnesses can execute a tool directly and observe its scoping
@@ -104,9 +111,15 @@ export const TOOLS: ToolDefinition[] = [
         ? { id: params.serverId, isPlayerHome: false }
         : { ipAddress: params.ipAddress, isPlayerHome: false };
 
+      // A select, not every column: the row carries `accessKey` — the keycard
+      // passkey, the same leak S5b removed from get_server_access_keys — and
+      // the owner's raw user id (code review 2026-12-26, review 11).
       const server = await prisma.gameServer.findFirst({
         where,
-        include: {
+        select: {
+          id: true, name: true, ipAddress: true, type: true, role: true, origin: true,
+          securityLevel: true, firewallLevel: true, encryptionLevel: true, discoveryLevel: true,
+          isOnline: true, isPublic: true, accessMethod: true, factionId: true, resourceType: true, resourceOutput: true, isContested: true,
           network: { select: { id: true, name: true, zone: true } },
           fileSystem: { where: { isHidden: false }, select: { name: true, type: true, content: true }, take: 50 },
           linksOut: { include: { target: { select: { id: true, name: true, ipAddress: true } } } },
@@ -165,9 +178,12 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_forum_posts",
     description: "Get recent posts from a specific forum",
     params: "{ forumId: string, limit?: number }",
+    returnsPlayerText: true,
     execute: async (prisma, params) => {
+      // Not what moderation hid (unsafe, or held for review): the director
+      // reads this and can broadcast (code review 2026-12-26, review 11).
       const posts = await prisma.post.findMany({
-        where: { forumId: params.forumId },
+        where: { forumId: params.forumId, isHidden: false },
         select: { id: true, title: true, content: true, authorHandle: true, createdAt: true },
         take: params.limit || 10,
         orderBy: { createdAt: "desc" },
@@ -229,6 +245,9 @@ export const TOOLS: ToolDefinition[] = [
         type: "file",
         content: { contains: params.query, mode: "insensitive" },
         server: { isPlayerHome: false },
+        // Hidden files are puzzle answers — get_server_details leaves them out
+        // too (code review 2026-12-26, review 11).
+        isHidden: false,
       };
       if (params.serverId) where.serverId = params.serverId;
 
@@ -830,6 +849,7 @@ export async function runAgentLoop(
   // `budgetConversation` keeps the head (the original task, which the model
   // must not lose) and the most recent rounds, eliding the middle.
   let conversationHistory = userPrompt;
+  let readPlayerText = false;
 
   for (let round = 0; round < maxRounds; round++) {
     const result = await safeExecute({
@@ -895,8 +915,15 @@ export async function runAgentLoop(
         continue;
       }
 
+      if (readPlayerText && WORLD_BUILDER_TOOLS.includes(tool.name)) {
+        logger.warn({ tool: tool.name }, "agent asked to build after reading player text — refused");
+        conversationHistory += `\n\nTool "${parsed.tool}" refused: this run has read player posts, and nothing is built on their word. Give your final response with { "final": true, "result": ... }`;
+        continue;
+      }
+
       try {
         const toolResult = await tool.execute(prisma, params);
+        if (tool.returnsPlayerText) readPlayerText = true;
         const resultStr = JSON.stringify(toolResult, null, 2);
         // Truncate very large results
         const truncated = resultStr.length > 4000

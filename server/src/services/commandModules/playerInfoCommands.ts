@@ -26,7 +26,7 @@ import { generateMemoryTraceChallenge, validateAnswer } from "../hackMinigameGen
 import type { MinigameChallenge } from "../../../../shared/types";
 import { publicChallenge } from "../../utils/publicChallenge";
 import type { CreditIntel } from "../../utils/whoisIntel";
-import { achievements, bounties as bountiesSvc, factionKnowledge, factions as factionsSvc, fragments, leaderboard, missionIntegration as missionIntegrationSvc, missions as missionsSvc, presence, servers, topology, users } from "./deps";
+import { achievements, aliases, bounties as bountiesSvc, factionKnowledge, factions as factionsSvc, fragments, leaderboard, missionIntegration as missionIntegrationSvc, missions as missionsSvc, presence, servers, topology, users } from "./deps";
 import { SKILL_LABEL, skillAwardLine, trainForDifficulty } from "../../utils/skillAward";
 import type { SkillName } from "../../repositories/playerProgressRepository";
 
@@ -950,6 +950,9 @@ export class PlayerInfoCommandsModule implements CommandModule {
     lines.push(boxCenter("ACTIVE BOUNTIES", W));
     lines.push(boxDivider(W));
 
+    // Each target as THIS player sees them — an alias, unless they revealed
+    // it. Resolved live: rows written before aliases applied hold real names.
+    const targets = await aliases().publicIdentities(bounties.map((b) => b.targetUserId), context.userId);
     for (const b of bounties) {
       const fName = factionMap.get(b.issuedByFactionId) || "unknown";
       const remaining = b.expiresAt.getTime() - Date.now();
@@ -957,7 +960,7 @@ export class PlayerInfoCommandsModule implements CommandModule {
       const tag = isMine ? " [YOUR FACTION]" : "";
       const claimed = b.claimedByUserId ? " [CLAIMED]" : "";
 
-      lines.push(boxRow(` TARGET: ${b.targetUsername}${tag}${claimed}`, W));
+      lines.push(boxRow(` TARGET: ${targets.get(b.targetUserId)?.name ?? b.targetUsername}${tag}${claimed}`, W));
       lines.push(
         boxRow(`   ID: ${b.id.substring(0, 16)}  Faction: ${fName}`, W),
       );
@@ -997,13 +1000,14 @@ export class PlayerInfoCommandsModule implements CommandModule {
       const r = await bountiesSvc().claim(found.bounty.id, context.userId);
       if (!r.ok) return errorResult(r.error);
       const bounty = r.bounty;
+      const targetName = (await aliases().publicIdentity(bounty.targetUserId, context.userId)).name;
 
       const W = context.terminalWidth;
       const lines: string[] = [];
       lines.push(boxTop(W));
       lines.push(boxCenter("BOUNTY CLAIMED", W));
       lines.push(boxDivider(W));
-      lines.push(boxRow(` Target: ${bounty.targetUsername}`, W));
+      lines.push(boxRow(` Target: ${targetName}`, W));
       lines.push(
         boxRow(
           ` Reward: ${bounty.rewardCredits}c + ${bounty.rewardReputation} rep`,
@@ -1012,7 +1016,7 @@ export class PlayerInfoCommandsModule implements CommandModule {
       );
       lines.push(boxDivider(W));
       lines.push(boxRow(" OBJECTIVE:", W));
-      lines.push(boxRow(` Hack ${bounty.targetUsername}'s home server`, W));
+      lines.push(boxRow(` Hack ${targetName}'s home server`, W));
       if (r.targetHomeIp) {
         lines.push(boxRow(` Home IP: ${r.targetHomeIp}`, W));
       }
@@ -1028,13 +1032,14 @@ export class PlayerInfoCommandsModule implements CommandModule {
       const r = await bountiesSvc().complete(found.bounty.id, context.userId);
       if (!r.ok) return errorResult(r.error);
       const { bounty, filesDeleted, decoysHit, keysRevoked, filesShielded } = r;
+      const targetName = (await aliases().publicIdentity(bounty.targetUserId, context.userId)).name;
 
       const W = context.terminalWidth;
       const lines: string[] = [];
       lines.push(boxTop(W));
       lines.push(boxCenter("BOUNTY COMPLETED", W));
       lines.push(boxDivider(W));
-      lines.push(boxRow(` Target: ${bounty.targetUsername}`, W));
+      lines.push(boxRow(` Target: ${targetName}`, W));
       lines.push(boxDivider(W));
       if (filesDeleted > 0) {
         lines.push(boxRow(` Stolen files purged: ${filesDeleted}`, W));
