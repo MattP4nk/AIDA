@@ -168,6 +168,28 @@ async function main() {
         try { await aliases.attemptReveal(c.id, aliasName); } catch (e) { threw = (e as Error).message; } finally { (aliases as any).prisma = realPrisma; }
         check("a DB error after a successful roll releases the wait (the error still surfaces)", threw === "db down" && !(aliases as any).revealCooldowns.size, `threw "${threw}", ${(aliases as any).revealCooldowns.size} wait(s) held`);
         r = await aliases.attemptReveal(c.id, aliasName); // no clear: the retry works at once
+        // Review 15: the wait was released after a success, so an attempt
+        // that read the alias BEFORE the save passed the check afterwards,
+        // rolled again and saved the reveal twice. B's alias read is held
+        // until A has finished.
+        await prisma.playerAlias.update({ where: { id: alias.id }, data: { revealedBy: [] } });
+        (aliases as any).revealCooldowns.clear();
+        let reads = 0, releaseB: () => void = () => {};
+        const aDone = new Promise<void>((res) => { releaseB = res; });
+        (aliases as any).prisma = new Proxy(realPrisma, {
+          get: (t, k) => k === "playerAlias"
+            ? new Proxy(t.playerAlias, { get: (d, m) => m === "findFirst" ? async (q: unknown) => { const n = ++reads; const got = await d.findFirst(q); if (n === 2) await aDone; return got; } : Reflect.get(d, m) })
+            : Reflect.get(t, k),
+        });
+        try {
+          const pA = aliases.attemptReveal(c.id, aliasName);
+          const pB = aliases.attemptReveal(c.id, aliasName);
+          const rA = await pA; releaseB(); const rB = await pB;
+          const saved = (await prisma.playerAlias.findUniqueOrThrow({ where: { id: alias.id }, select: { revealedBy: true } })).revealedBy.filter((x) => x === c.id).length;
+          check("an attempt overlapping a success does not roll again: the reveal is saved ONCE", rA.success && !rB.success && saved === 1, `${rA.message} | ${rB.message} | saved ${saved}×`);
+        } finally {
+          (aliases as any).prisma = realPrisma;
+        }
       } finally {
         aliases.roll = saved;
       }

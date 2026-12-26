@@ -283,14 +283,17 @@ export default class AliasService {
     }
     // Claim the wait NOW, before any await: it was written only after a failed
     // roll, so ten concurrent attempts all passed the check above and rolled
-    // ten times (review 13). It is KEPT only when a roll failed; every other
-    // way out releases it, a throw included — a DB error after a successful
-    // roll locked the player out for ten minutes with nothing saved (review
-    // 14). A success needs no wait: revealedBy answers first.
+    // ten times (review 13). It is KEPT when a roll failed and when a reveal
+    // was saved; every other way out releases it, a throw included — a DB
+    // error after a successful roll locked the player out for ten minutes
+    // with nothing saved (review 14). Kept after a success because an attempt
+    // that read the alias before the save would otherwise pass the check,
+    // roll again and save the reveal twice (review 15); later attempts are
+    // answered by revealedBy before they reach the wait.
     const now = Date.now();
     for (const [k, until] of this.revealCooldowns) if (until <= now) this.revealCooldowns.delete(k);
     this.revealCooldowns.set(cooldownKey, now + REVEAL_COOLDOWN_MS);
-    let rollFailed = false;
+    let keepWait = false;
     try {
       // Skill check: forensics + socialEng vs threshold. They are COLUMNS: this
       // read the `skills` Json, which nothing fills (default {}), so every
@@ -319,7 +322,7 @@ export default class AliasService {
       // Random element: 60% base chance + skill bonus
       const chance = Math.min(0.95, 0.6 + (combinedSkill - threshold) * 0.01);
       if (this.roll() > chance) {
-        rollFailed = true;
+        keepWait = true;
         return {
           success: false,
           message: `Your investigation didn't uncover anything this time. Try again in ${REVEAL_COOLDOWN_MS / 60000} minutes.`,
@@ -331,6 +334,7 @@ export default class AliasService {
         where: { id: alias.id },
         data: { revealedBy: { push: observerId } },
       });
+      keepWait = true;
 
       this.logger.info(
         { observerId, targetUserId: alias.userId, aliasName: alias.aliasName },
@@ -342,7 +346,7 @@ export default class AliasService {
         realName: alias.user.username,
       };
     } finally {
-      if (!rollFailed) this.revealCooldowns.delete(cooldownKey);
+      if (!keepWait) this.revealCooldowns.delete(cooldownKey);
     }
   }
 }

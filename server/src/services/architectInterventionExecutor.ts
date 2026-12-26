@@ -189,8 +189,13 @@ export class ArchitectInterventionExecutor {
               category: "system",
               actorId: "architect",
               actorType: "system",
-              summary: `Architect ${intervention.type}: ${(intervention.reasoning || "").slice(0, 200)}`,
+              // No reasoning in the summary: it is the AI's own words from a
+              // run that may have read forum posts, and summaries reach later
+              // runs — the Architect's prompt and get_recent_events, which is
+              // cleared to precede create_server (review 15). Kept in data.
+              summary: `Architect ${intervention.type}`,
               data: {
+                reasoning: (intervention.reasoning || "").slice(0, 500),
                 trackingId,
                 interventionType: intervention.type,
                 targetId: intervention.targetId || null,
@@ -946,7 +951,9 @@ export class ArchitectInterventionExecutor {
         category: "narrative",
         actorId: "architect",
         actorType: "persona",
-        summary: `Architect intervention [${intervention.type}]: ${intervention.reasoning.slice(0, 100)}`,
+        // The reasoning stays in `detail`, out of the summary (see the
+        // tracking entry above; review 15).
+        summary: `Architect intervention [${intervention.type}]`,
         detail: intervention.reasoning,
         data: {
           interventionType: intervention.type,

@@ -7043,6 +7043,47 @@ restart, RED), review 13's whole typing relay, and the sequence skip. Suite 126 
 checks, fixture leaks clean); golden green; tsc, eslint, typecheck:scripts, verify-doc-attachment
 clean. No client change, so no svelte-check run.
 
+### Phase 9 step 5 — fifteenth code review (2026-12-26)
+
+Review of `978e4ce`: 9 findings, all fixed. Five were in review 14's own fixes.
+
+- **Self-verdict guard could freeze the server**: review 14's `(QUOTE?)\s*safe\s*(QUOTE?)\s*`
+  backtracked cubically on runs of spaces (122 ms at 990 chars here; the review measured 13 s at
+  5 KB), on the event loop. The pattern now has one way to match each space run; the whole-line and
+  open-brace checks scan only until the first other character. Harness: six 20 KB adversarial inputs,
+  each under 100 ms (they take 1-2 ms).
+- **`safe: true` on its own line got past it** (review 14 narrowed the check — the review cited
+  CLAUDE.md §1b, fairly). Now also held: an unquoted key that is the whole line.
+- **Escape + full-width combined, zero-width and look-alike letters got past it.** `verdictSkeleton`:
+  decode `\uXXXX`, THEN NFKC, strip `\p{Cf}`, fold a small Cyrillic/Greek look-alike and curly-quote
+  table; the JSON check compares keys on the same skeleton.
+- **The `,` rule held "ran {ls} on it, safe: no"**: the `{` must still be OPEN (prefix brace depth).
+- **Declared scope**: the guard's doc now calls it a TRIPWIRE for verdicts written as a key, not a
+  boundary. Instructions in words, and look-alikes beyond the table, are named residuals that are
+  the model's to resist. Proposal to the maintainer: further findings of that shape go to the
+  moderation prompt, not to more pattern rules — the pattern cannot be complete.
+- **set**: a leading `+` (phone numbers) and more than 15 mantissa digits (`12345678901234567890.0`)
+  stay text. `+5` is now text too (rarely typed as a number).
+- **Typing queue extracted** to `src/sockets/typingQueue.ts` so it is tested without the server or
+  its shared rate limit (`verify-typing-queue`, 13 checks). Fixed in it: the shown cap applies when a
+  key is added by coalescing (review 14's bypass grew the set without bound, each key banking a free
+  stop); `clearAll` on disconnect sends a stop for every key still showing (closing the tab left
+  "typing" on). TI-3 in verify-typing-indicator covers the disconnect wiring end to end.
+- **Architect reasoning out of ledger summaries** (pre-existing): summaries carried the AI's own
+  reasoning, from runs that may have read forum posts, into get_recent_events (cleared to precede
+  create_server) and the Architect's own prompt. Summaries are now the intervention type only; the
+  reasoning stays in `data.reasoning` / `detail`, which neither reads. (targetId left out too: it is
+  model-written free text.) Older dev-DB rows keep their old summaries until they age out of "recent".
+- **Reveal**: the wait is kept after a saved success too, so an attempt that read the alias before
+  the save cannot roll again and save twice (harness holds B's alias read until A finishes).
+
+**Controls: 15 RED** — the review-14 regex (the harness hung and was killed at 90 s), own-line rule,
+decode-before-NFKC order (green at first: the JSON check folds `{"\uFF53afe": …}` either way; a
+non-JSON variant was added, then RED), zero-width strip, look-alikes, open brace, leading `+`, 15
+digits, both ledger summaries, shown cap on coalesce, free stop, sequence skip (green at first: the
+test queued everything before the first relay started, so the race never formed; it now waits a tick,
+then RED), clearAll, disconnect wiring, keep-wait-after-success. Suite 127 ok / 0 fail (2918 checks, fixture leaks clean; the new harness is verify-typing-queue); golden green; tsc, eslint, typecheck:scripts, verify-doc-attachment clean. No client change.
+
 ## Effort summary
 
 | Phase | Focus | Est. | Gated on |

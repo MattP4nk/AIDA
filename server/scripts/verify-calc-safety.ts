@@ -168,12 +168,14 @@ console.log("\nC6 — `set` stores as typed, `=` calculates, calc's name rule ho
     JSON.stringify(["pin", "zip", "id", "nan", "two", "neg"].map(val)));
   // Review 14: "reads back exactly as typed" also made ordinary decimals
   // text, and calc then refused them.
-  const decimals = [await set("rate", "0.50"), await set("one", "1.0"), await set("k", "1e3"), await set("half", ".5"), await set("plus", "+5"), await set("zero", "0"), await set("safe", "9007199254740991")];
-  check("ordinary numbers are numbers: 0.50, 1.0, 1e3, .5, +5, 0, 2^53-1 (calc can use them)",
-    decimals.every((o) => o.ok) && val("rate * 2") === "1" && val("one + 1") === "2" && val("k") === "1000" && val("half + half") === "1" && val("plus - 1") === "4" && val("zero + 1") === "1" && val("safe - 1") === "9007199254740990",
-    JSON.stringify(["rate * 2", "one + 1", "k", "half + half", "plus - 1", "zero + 1", "safe - 1"].map(val)));
-  const over = [await set("big", "9007199254740993"), await set("inf", "1e999")];
-  check("a whole number past 2^53 and an overflowing exponent stay text", over.every((o) => o.ok) && val("big") === '"9007199254740993"' && val("inf") === '"1e999"', JSON.stringify(["big", "inf"].map(val)));
+  const decimals = [await set("rate", "0.50"), await set("one", "1.0"), await set("k", "1e3"), await set("half", ".5"), await set("zero", "0"), await set("safe", "900719925474099")];
+  check("ordinary numbers are numbers: 0.50, 1.0, 1e3, .5, 0, 15 digits (calc can use them)",
+    decimals.every((o) => o.ok) && val("rate * 2") === "1" && val("one + 1") === "2" && val("k") === "1000" && val("half + half") === "1" && val("zero + 1") === "1" && val("safe - 1") === "900719925474098",
+    JSON.stringify(["rate * 2", "one + 1", "k", "half + half", "zero + 1", "safe - 1"].map(val)));
+  const over = [await set("big", "9007199254740993"), await set("inf", "1e999"), await set("phone", "+15551234567"), await set("idf", "12345678901234567890.0"), await set("plus", "+5")];
+  check("identifiers Number() would change stay text: 16+ digits (with or without .0), an overflowing exponent, a leading + (review 15)",
+    over.every((o) => o.ok) && val("big") === '"9007199254740993"' && val("inf") === '"1e999"' && val("phone") === '"+15551234567"' && val("idf") === '"12345678901234567890.0"' && val("plus") === '"+5"',
+    JSON.stringify(["big", "inf", "phone", "idf", "plus"].map(val)));
   const del = await set("delete", "=", "5");
   check("`set delete = 5` assigns a variable named delete (not read as the delete command)", del.ok && engine.getVariable("delete")?.value === 5, del.text);
   const reserved = await set("true", "0");

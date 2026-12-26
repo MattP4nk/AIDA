@@ -33,6 +33,7 @@ import type { FileService } from "../services/fileService";
 import type { NetworkTopologyService } from "../services/networkTopologyService";
 import type MemoryService from "../services/memoryService";
 import type ShopService from "../services/shopService";
+import { createTypingQueue, type TypingEvent } from "./typingQueue";
 import type { CommandReply } from "../../../shared/types";
 
 /**
@@ -545,79 +546,27 @@ export function setupSocketHandlers(io: GameIO): void {
     // The typist's key as the recipient knows them — `alias:<id>` behind an
     // alias, or the indicator would show under their real id — and the
     // recipient may be such a key too (the chat keys hidden contacts so).
-    //
-    // One relay at a time, in arrival order: each awaits DB lookups, so a
-    // `stop` sent right after a `start` could finish first and leave the
-    // recipient seeing "typing" with nothing to clear it — the client keeps
-    // no timeout (code review 2026-12-26, review 12). Events waiting for the
-    // same key COALESCE: only the latest is sent (review 13).
-    //
-    // A `stop` for a key this socket last STARTED on is never refused. Review
-    // 13 ran the rate limit and the waiting cap before coalescing, so a stop
-    // after a fast burst, or behind eight waiting recipients, was dropped and
-    // "typing" stayed on (review 14). That stays bounded: starts are rate
-    // limited and capped at MAX_TYPING_SHOWN keys, and each start buys one
-    // free stop. A stop for any other key pays the rate limit; under a spent
-    // budget it can still be dropped, which only matters if the client
-    // started on one of a person's keys and stopped on the other.
-    //
-    // Two keys can name one person (their alias key and their id). Every
-    // event carries a sequence number, and a relay older than one already
-    // delivered to the same person is skipped — otherwise a stop folded into
-    // an early slot could reach them before a start queued behind it
-    // (review 14).
-    const MAX_TYPING_RECIPIENTS = 8;
-    const MAX_TYPING_SHOWN = 32;
-    type TypingEvent = "typing:start" | "typing:stop";
-    let typingChain: Promise<void> = Promise.resolve();
-    let typingSeq = 0;
-    const typingWaiting = new Map<string, { event: TypingEvent; seq: number }>();
-    const typingShown = new Set<string>(); // keys whose latest state is `start`
-    const typingDelivered = new Map<string, number>(); // recipient id → seq last sent
-    const relayTyping = async (userId: string, key: string) => {
-      const slot = typingWaiting.get(key)!;
-      typingWaiting.delete(key);
-      const aliasService = getService<AliasService>(ALIAS_SERVICE);
-      const recipientId = await aliasService.resolveKey(key);
-      if (!recipientId) return;
-      if ((typingDelivered.get(recipientId) ?? 0) > slot.seq) return;
-      typingDelivered.delete(recipientId); // re-insert: the Map's order is recency
-      typingDelivered.set(recipientId, slot.seq);
-      if (typingDelivered.size > MAX_TYPING_SHOWN) typingDelivered.delete(typingDelivered.keys().next().value!);
-      const me = await aliasService.publicIdentity(userId, recipientId);
-      io.to(`user:${recipientId}`).emit(slot.event, { userId: me.id });
-    };
-    const queueTyping = (event: TypingEvent, data: { recipientId?: unknown }) => {
-      const userId = getUserId(socket);
+    // Ordering, coalescing and every cap live in typingQueue.ts.
+    const typing = createTypingQueue({
+      rateLimit: generalRateLimit,
+      resolve: (key) => getService<AliasService>(ALIAS_SERVICE).resolveKey(key),
+      deliver: async (recipientId, event) => {
+        const me = await getService<AliasService>(ALIAS_SERVICE).publicIdentity(userId, recipientId);
+        io.to(`user:${recipientId}`).emit(event, { userId: me.id });
+      },
+      onError: (err) => logger.warn({ err }, "typing relay failed"),
+    });
+    const onTyping = (event: TypingEvent, data: { recipientId?: unknown }) => {
       const key = data?.recipientId;
-      if (!userId || typeof key !== "string" || key.length > 128) return;
-      const waiting = typingWaiting.get(key);
-      if (event === "typing:start") {
-        if (!waiting) {
-          if (!generalRateLimit()) return;
-          if (typingWaiting.size >= MAX_TYPING_RECIPIENTS) return;
-          if (!typingShown.has(key) && typingShown.size >= MAX_TYPING_SHOWN) return;
-        }
-        typingShown.add(key);
-      } else {
-        // A stop for a key this socket never started on may still clear one
-        // (the same person under their other key), so it is not dropped —
-        // it just pays the rate limit like a start.
-        if (!waiting && !typingShown.has(key) && !generalRateLimit()) return;
-        typingShown.delete(key);
-      }
-      const seq = ++typingSeq;
-      if (waiting) { waiting.event = event; waiting.seq = seq; return; }
-      typingWaiting.set(key, { event, seq });
-      typingChain = typingChain
-        .then(() => relayTyping(userId, key))
-        .catch((err) => logger.warn({ err }, "typing relay failed"));
+      if (typeof key === "string" && key.length <= 128) typing.queue(event, key);
     };
-    socket.on("typing:start", (data) => queueTyping("typing:start", data));
-    socket.on("typing:stop", (data) => queueTyping("typing:stop", data));
+    socket.on("typing:start", (data) => onTyping("typing:start", data));
+    socket.on("typing:stop", (data) => onTyping("typing:stop", data));
 
     // ── Disconnection ────────────────────────────────────────────
     socket.on("disconnect", () => {
+      // Clear every indicator this socket left on (typingQueue.ts, review 15).
+      typing.clearAll();
       // S9: drop the socket from both indexes. The limiter is NOT released
       // here — see `limiterSweep` for why releasing it on disconnect handed
       // the user a fresh budget on every reconnect.

@@ -8,6 +8,7 @@
  *
  *   TI-1  B, the recipient, gets `typing:start` with exactly `{ userId: A }`
  *   TI-2  and `typing:stop` with exactly `{ userId: A }`
+ *   TI-3  a socket that closes mid-typing sends the stop itself (review 15)
  *
  * Needs the dev server. Fixture accounts are registered and deleted.
  * Run: npx tsx scripts/verify-typing-indicator.ts
@@ -65,6 +66,17 @@ async function main() {
     sa.emit("typing:stop", { recipientId: b.id });
     const s2 = await stopped;
     check("TI-2 and typing:stop with exactly { userId: A }", JSON.stringify(s2) === JSON.stringify({ userId: a.id }), JSON.stringify(s2));
+
+    // TI-3 (review 15): closing the tab mid-typing left B's indicator on —
+    // the disconnect handler sent nothing, and the client keeps no timeout.
+    const sa2 = await connect(a.token); sockets.push(sa2);
+    const shown = next(sb, "typing:start");
+    sa2.emit("typing:start", { recipientId: b.id });
+    const s3 = await shown;
+    const cleared = next(sb, "typing:stop");
+    sa2.close();
+    const s4 = await cleared;
+    check("TI-3 A starts typing then closes the tab: B gets typing:stop", !!s3 && JSON.stringify(s4) === JSON.stringify({ userId: a.id }), JSON.stringify([s3, s4]));
   } finally {
     for (const s of sockets) s.close();
     await deleteRegisteredUsers(prisma).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${e}`); });
