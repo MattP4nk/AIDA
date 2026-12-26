@@ -6675,6 +6675,43 @@ stages not walked; stages not synced; parseCommand / records dropping flags; fla
 unvalidated), 0 restore failures. Suite 122 ok / 0 fail (2737 checks, check-fixture-leaks clean);
 golden 23/0; svelte-check 0 errors / 25 warnings (baseline).
 
+### Phase 9 step 5 — seventh code review (2026-12-26)
+
+3 important findings, all from the sixth review's per-subcommand flags, 1 pre-existing, 1 nit.
+Common cause: shortcuts in that design (plain-object lookups keyed by player input; "any
+subcommand's flags" before the subcommand is known; the lexed-words source dropping quoting), and
+checks that tried only the cases I listed. Maintainer: "do all of it".
+
+- **Crash on `forum constructor hi` / `mail __proto__ s b`** (finding 1): `own(rec, key)` (own keys
+  only) for every lookup keyed by what a player typed — `declaredFor` and `FORUM_VALUE_WORDS`.
+- **Quoted flag in a later pipeline stage counted** (2): `RawSource.wasQuoted`; `rawTextStage`
+  takes `{text, quoted}` words (`wordIsQuoted` from the lexer). A quoted word is never a flag.
+- **A flag before the subcommand accepted for every subcommand** (3): flags taken before the
+  subcommand is known are checked once it is; one the subcommand does not take refuses the line
+  (`"forum reply" doesn't take --tags.`, `"forum" alone doesn't take --proxy.`). mail's flag
+  list gained `decrypt: []`; P8 now fails when a `"*"` flag list lacks a key for any subcommand
+  the handler names.
+- **ChatDialog encrypted a message starting/ending with `-e`** (4, pre-existing): new
+  `client/src/utils/quoteText.ts` (mirrors the server's `quotedSpan`), used by ChatDialog,
+  MailDialog (it also sent a report reason unquoted — found by the new wiring check) and
+  ForumDialog; their hand-rolled escaping is gone.
+- **A bare value flag at the end lost the word** (5): a value flag with no value is a word.
+
+Harnesses: `verify-phase9-pipes` P9 — GENERATED: every raw-text command × subcommand (handler's,
+layout keys, `constructor`/`__proto__`/`toString`/`hasOwnProperty`/`valueOf`) × flag × position
+(before the subcommand, mid-text, trailing, quoted, quoted before, bare value flag), each first and
+later in a pipeline (3063 lines × 2): no throw; a flag taken only where declared; refused before a
+subcommand that does not take it; never mid-text, quoted or valueless; same in both positions; a
+prototype-named subcommand behaves as an unknown one. `verify-command-data`: the dialogs' real
+form via `quoteText` (`-e is the flag …` / `… -e` in clear; encryption on encrypts), the typed bare
+form, and a wiring check that the three dialogs build their text lines with `quoteText`.
+**10 controls RED** (bare record lookup; quoted word as flag; later stage forgetting quoting; no
+early-flag check; bare value flag taken; mail `decrypt` key removed — P8; FORUM_VALUE_WORDS bare
+lookup — P9's prototype-name rule; ChatDialog text bare; MailDialog reason bare; `quoteText` not
+escaping — first GREEN: no test text held a `"`, so a round-trip text with quotes and backslashes
+was added, then RED), 0 restore failures. Suite 122 ok / 0 fail (2745 checks, check-fixture-leaks
+clean); golden 23/0; svelte-check 0 errors / 25 warnings (baseline).
+
 ---
 
 ## Effort summary

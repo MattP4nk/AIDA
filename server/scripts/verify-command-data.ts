@@ -27,6 +27,7 @@ import { io as ioClient } from "../../client/node_modules/socket.io-client/build
 import { deleteRegisteredUsers } from "./lib/fixture-users";
 import { runSocketCommand, replyText, type SocketCommandReply } from "./lib/socket-command";
 import { stripComments } from "./lib/strip-comments";
+import { quoteText } from "../../client/src/utils/quoteText";
 
 const prisma = new PrismaClient();
 const BASE = "http://localhost:3001";
@@ -199,10 +200,13 @@ async function main() {
     // `[`, `<` and backslashes were refused ("Command contains invalid
     // characters") until the end-of-Phase-7 review.
     const freeText = `¿Dónde está el archivo? ñ 🙂 a;b & [x] <y> ${tag}`;
-    const chatLine = await run(a, `msg ${b.name} ${freeText}`); // ChatDialog's form
+    const chatLine = await run(a, `msg ${quoteText(b.name)} ${quoteText(freeText)}`); // ChatDialog's form (client utils/quoteText)
     check("chat free text with accents/emoji/;&[<> is sent (was refused)",
       chatLine.success === true && chatLine.data?.message?.content === freeText,
       `${replyText(chatLine).slice(0, 60)} | ${chatLine.data?.message?.content ?? ""}`);
+    const typedLine = await run(a, `msg ${b.name} ${freeText}`); // the same, typed bare in the terminal
+    check("…and typed bare in the terminal", typedLine.success === true && typedLine.data?.message?.content === freeText,
+      `${replyText(typedLine).slice(0, 60)} | ${typedLine.data?.message?.content ?? ""}`);
     // validators.ts's "injection" blocklist refused these too (no shell exists).
     const codeText = `use \`ls -a\` then $(pwd) and a; rm it | rm ${tag}`;
     const codeLine = await run(a, `msg ${b.name} ${codeText}`);
@@ -210,8 +214,7 @@ async function main() {
       codeLine.success === true && codeLine.data?.message?.content === codeText,
       `${replyText(codeLine).slice(0, 60)} | ${codeLine.data?.message?.content ?? ""}`);
     const slashBody = `path C:\\temp\\x ${tag}`;
-    const esc = (t: string) => t.replace(/\\/g, "\\\\").replace(/"/g, '\\"'); // MailDialog's quoting
-    const mailLine = await run(a, `mail ${b.name} "${esc(`bs-${tag}`)}" "${esc(slashBody)}"`); // MailDialog's form
+    const mailLine = await run(a, `mail ${quoteText(b.name)} ${quoteText(`bs-${tag}`)} ${quoteText(slashBody)}`); // MailDialog's form
     check("a mail body with backslashes is sent (was refused)", mailLine.success === true, replyText(mailLine).slice(0, 80));
     const bsInbox = await run(b, "inbox");
     const bsMail = bsInbox.data?.messages?.find((x) => x.subject === `bs-${tag}`);
@@ -252,6 +255,32 @@ async function main() {
     await run(a, `msg ${b.name} hush ${tag} -e`);
     const endFlag = await lastFromA();
     check("CONTROL: `msg <user> <text> -e` — the flag ending the line — still encrypts", endFlag?.isEncrypted === true && endFlag.content !== `hush ${tag}`, JSON.stringify(endFlag));
+    // ChatDialog, encryption off, a message that starts or ends with the flag:
+    // quoted (utils/quoteText), it is text. Sent bare, it set the flag.
+    // …and the third is the escaping itself: quotes, `\"`, `\\` and a trailing backslash read back exactly.
+    for (const text of [`-e is the flag ${tag}`, `run it with ${tag} -e`, `he said "no" then \\" and \\\\ ${tag} end\\`]) {
+      await run(a, `msg ${quoteText(b.name)} ${quoteText(text)}`);
+      const viaDialog = await lastFromA();
+      check(`ChatDialog's form, encryption off: "${text.replace(tag, "…")}" arrives whole and in clear (was: encrypted, the flag word gone)`,
+        viaDialog?.content === text && viaDialog.isEncrypted === false, JSON.stringify(viaDialog));
+    }
+    // The dialogs must really build their lines with it (the client is not run here).
+    {
+      const dlg = (f: string) => stripComments(readFileSync(`../client/src/components/${f}`, "utf8"), f);
+      const chatSrc = dlg("ChatDialog.svelte"), mailSrc = dlg("MailDialog.svelte"), forumSrc = dlg("ForumDialog.svelte");
+      const msgLines = [...chatSrc.matchAll(/`msg [^`]*`/g)].map((x) => x[0]);
+      check("ChatDialog builds its msg line with quoteText for the recipient and the text, --encrypt only when on",
+        msgLines.length === 1 && /^`msg \$\{quoteText\([^)]*\)\} \$\{quoteText\(content\)\}\$\{encryptEnabled \? " --encrypt" : ""\}`$/.test(msgLines[0]!), JSON.stringify(msgLines));
+      const handEscaped = [chatSrc, mailSrc, forumSrc].filter((x) => /replace\(\/"\/g/.test(x)).length;
+      const bareText = [...mailSrc.matchAll(/`(?:mail|msg) [^`]*`/g), ...forumSrc.matchAll(/`forum (?:post|reply) [^`]*`/g)].map((x) => x[0])
+        .filter((l) => !/^`mail (?:read|delete|decrypt|sent)\b/.test(l)) // ids only, no text
+        .filter((l) => !/quoteText\(/.test(l) || /"\$\{/.test(l));
+      check("MailDialog and ForumDialog quote their text with quoteText too — no hand-rolled escaping left", handEscaped === 0 && bareText.length === 0,
+        `hand-escaping files ${handEscaped}; lines ${JSON.stringify(bareText)}`);
+    }
+    await run(a, `msg ${quoteText(b.name)} ${quoteText(`on ${tag}`)} --encrypt`);
+    const dialogOn = await lastFromA();
+    check("CONTROL: ChatDialog's form with encryption on encrypts", dialogOn?.isEncrypted === true, JSON.stringify(dialogOn));
     await run(a, `mail ${b.name} "midsubj-${tag}" "a body" that says --encrypt is off`);
     const midMail = await lastFromA();
     check("a mail body that mentions --encrypt is sent in clear, word kept",

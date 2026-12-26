@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { quoteText } from "../utils/quoteText";
     import { onMount, onDestroy } from "svelte";
     import { createEventDispatcher } from "svelte";
     import AsciiDialog from "./AsciiDialog.svelte";
@@ -212,15 +213,11 @@
             // Use 'mail' command if subject is provided, otherwise 'msg'
             // Quote recipient if it contains spaces (e.g., "The Architect")
             const encryptFlag = isEncrypted ? " --encrypt" : "";
-            const cleanRecipient = composeRecipient.replace(/"/g, "");
-            const safeRecipient = cleanRecipient.includes(" ")
-                ? `"${cleanRecipient}"`
-                : cleanRecipient;
-            const safeSubject = composeSubject.trim().replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            const safeBody = composeBody.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            const command = safeSubject
-                ? `mail ${safeRecipient} "${safeSubject}" "${safeBody}"${encryptFlag}`
-                : `msg ${safeRecipient} "${safeBody}"${encryptFlag}`;
+            const recipient = quoteText(composeRecipient.trim());
+            const subject = composeSubject.trim();
+            const command = subject
+                ? `mail ${recipient} ${quoteText(subject)} ${quoteText(composeBody)}${encryptFlag}`
+                : `msg ${recipient} ${quoteText(composeBody)}${encryptFlag}`;
             const response = await terminalService.executeCommand(command);
 
             if (response.success) {
@@ -285,7 +282,7 @@
 
         try {
             const response = await terminalService.executeCommand(
-                `mail report ${messageId} ${reason.trim()}`,
+                `mail report ${messageId} ${quoteText(reason.trim())}`,
             );
             if (response.success) {
                 // R13: route the confirmation through the notification service

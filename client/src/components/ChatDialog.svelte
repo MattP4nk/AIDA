@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { quoteText } from "../utils/quoteText";
     import { onMount, onDestroy } from "svelte";
     import { createEventDispatcher } from "svelte";
     import AsciiDialog from "./AsciiDialog.svelte";
@@ -308,9 +309,9 @@
 
         try {
             // Send via backend
-            const command = encryptEnabled
-                ? `msg ${selectedContact.username} ${content} --encrypt`
-                : `msg ${selectedContact.username} ${content}`;
+            // Quoted, so the text is exactly what was typed: bare, a message
+            // starting or ending with -e / --encrypt set the flag itself.
+            const command = `msg ${quoteText(selectedContact.username)} ${quoteText(content)}${encryptEnabled ? " --encrypt" : ""}`;
             const response = await terminalService.executeCommand(command);
 
             if (response.success && response.data?.message) {

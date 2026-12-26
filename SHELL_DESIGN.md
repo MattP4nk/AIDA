@@ -107,9 +107,13 @@ post), and whether its text is an expression. Flags are the SPLITTER's: it takes
 arguments into `Command.flags`, and handlers read only that (sixth review 2026-12-26 — handlers
 that searched their arguments took `-e` out of the middle of a message and sent it encrypted). A
 flag counts before the free text, or in a run of flags that ends the line (the dialogs append
-`--encrypt`); in the middle of the text it is a word (`msg bob use -e to encrypt`). A value flag's
-value groups by quotes. A raw-text command later in a pipeline gets the same walk over its lexed
-words. `verify-phase9-pipes` P8 reads every handler and fails on drift, or on a flag literal
+`--encrypt`); in the middle of the text it is a word (`msg bob use -e to encrypt`). A quoted word
+is never a flag, nor a value flag with nothing after it; a value flag's value groups by quotes. A
+flag typed before the subcommand counts only if that subcommand takes it — a flag of another
+subcommand there refuses the line (`"forum reply" doesn't take --tags.`). Subcommand lookups use
+own keys only (`constructor` is an unknown subcommand, not a crash). A raw-text command later in a
+pipeline gets the same walk over its lexed words, with the lexer's quoting. The client dialogs
+build these lines with `client/src/utils/quoteText.ts`, so a message is exactly what was typed. `verify-phase9-pipes` P8 reads every handler and fails on drift, or on a flag literal
 anywhere but a `….flags[…]` read. So:
 `msg bob I can't, won't do it` sends exactly that. The lexer paired those apostrophes and removed
 them (fourth review 2026-12-25). Inside `"…"` a backslash escapes `"` and `\`. Free text that

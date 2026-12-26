@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { quoteText } from "../utils/quoteText";
     import { onMount, tick, createEventDispatcher } from "svelte";
     import AsciiDialog from "./AsciiDialog.svelte";
     import { terminalService } from "../services/terminal";
@@ -131,8 +132,7 @@
                 mode = "browse";
                 return;
             }
-            const safeContent = val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            await runCommand(`forum reply ${nav.forumId} ${nav.postId} "${safeContent}"`);
+            await runCommand(`forum reply ${nav.forumId} ${nav.postId} ${quoteText(val)}`);
             // Refresh post to show new reply
             await runCommand(`forum read ${nav.forumId} ${nav.postId}`);
             mode = "browse";
@@ -152,9 +152,7 @@
             }
             // Step 2: got content, submit
             // Escape backslashes then double quotes to prevent command injection
-            const safeTitle = inputStash.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            const safeContent = val.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            await runCommand(`forum post ${nav.forumId} "${safeTitle}" "${safeContent}"`);
+            await runCommand(`forum post ${nav.forumId} ${quoteText(inputStash)} ${quoteText(val)}`);
             await runCommand(`forum access ${nav.forumId}`);
             mode = "browse";
         } else if (inputAction === "search") {

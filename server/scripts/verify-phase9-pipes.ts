@@ -130,7 +130,7 @@ async function main() {
     eq(args(`calc "a"`), [`"a"`]) && eq(args(`set x "hi"`), ["x", `"hi"`]) && eq(args(`msg bob 'cause it's late`), ["bob", "'cause", "it's", "late"]),
     show([args(`calc "a"`), args(`set x "hi"`)]));
   check("raw text: a quote that does not close where a word ends is a character, even in a value word",
-    eq(L.splitRawText(`a "b c"d e"`).argv, ["a", `"b`, `c"d`, `e"`]) && eq(args(`msg 'bob hi`), ["'bob", "hi"]), show(L.splitRawText(`a "b c"d e"`)));
+    eq((L.splitRawText(`a "b c"d e"`) as { argv: string[] }).argv, ["a", `"b`, `c"d`, `e"`]) && eq(args(`msg 'bob hi`), ["'bob", "hi"]), show(L.splitRawText(`a "b c"d e"`)));
   check("every raw-text command named in the decision is raw",
     ["msg", "dm", "message", "mail", "forum", "chat", "contact", "calc", "expr", "math", "set"].every((c) => L.RAW_TEXT_COMMANDS.has(c)));
   const syn = plan("grep it's notes.txt");
@@ -585,6 +585,8 @@ async function main() {
 
   // ── P8 ── each raw-text command's declared layout against its handler.
   console.log("\nP8 — every raw-text command's RawTextLayout matches what its handler reads (fifth review 2026-12-26)");
+  /** Each raw-text command's subcommands, as its handler names them — P9 uses them. */
+  const handlerSubs = new Map<string, string[]>();
   {
     const MODS = "src/services/commandModules";
     const parsed = new Map<string, { text: string; sf: ts.SourceFile }>();
@@ -688,6 +690,15 @@ async function main() {
       siteCount += known.length;
       if (process.env.P8_DEBUG) console.log(`      ${where}: ${known.map((s) => `${s.root}@${s.index}${s.sub ? `[${s.sub}]` : ""}`).join(", ") || "-"}`);
       const subs = e.bySub ? ["", ...new Set(subsOf(e.file, m))] : [e.sub ?? ""];
+      handlerSubs.set(e.cmd, [...(handlerSubs.get(e.cmd) ?? []), ...subs.filter(Boolean)]);
+      // A per-subcommand flag list with a "*" default: every subcommand the
+      // handler names needs its own key, or it inherits the flags (seventh
+      // review: mail's `decrypt` took -e).
+      for (const list of [L.RAW_TEXT_COMMANDS.get(e.cmd)!.flags, L.RAW_TEXT_COMMANDS.get(e.cmd)!.valueFlags]) {
+        if (list && !Array.isArray(list) && Object.hasOwn(list, "*")) {
+          for (const sub of subs.filter(Boolean)) if (!Object.hasOwn(list, sub)) problems.push(`${where}: names the subcommand "${sub}", which has no key in its "*" flag list — it inherits the default flags`);
+        }
+      }
       for (const sub of subs) {
         const here = e.bySub ? known.filter((s) => s.sub === sub) : known;
         const declared = valuesOf(e.cmd, sub);
@@ -713,6 +724,98 @@ async function main() {
     check(`each raw-text handler slices its free text where its layout says, and reads only declared flags (${entries.length} handlers, ${adminSubs} of them admin subcommands)`,
       // Floors, so a parse that finds nothing cannot pass: 20 free-text sites as of 2026-12-26.
       problems.length === 0 && adminSubs >= 10 && siteCount >= 20 && flagLiterals >= 6, problems.join(" | ") || `admin subcommands ${adminSubs}, free-text sites ${siteCount}, flag reads ${flagLiterals}`);
+  }
+
+  // ── P9 ── the flag rule, generated over every command × subcommand × flag × position.
+  console.log("\nP9 — the raw-text flag rule over every command, subcommand, flag and position, first and later in a pipeline (seventh review 2026-12-26)");
+  {
+    type Plan = ReturnType<typeof plan>;
+    const ODD = ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"];
+    const asList = (x: RawTextLayout["flags"]): Record<string, readonly string[]> | readonly string[] | undefined => x as never;
+    /** What the layout declares for `sub` — read here independently, own keys only. */
+    const spec = (cmd: string, sub: string, which: "flags" | "valueFlags"): readonly string[] => {
+      const list = asList(L.RAW_TEXT_COMMANDS.get(cmd)![which]);
+      if (!list) return [];
+      if (Array.isArray(list)) return list;
+      const rec = list as Record<string, readonly string[]>;
+      return Object.hasOwn(rec, sub) ? rec[sub]! : Object.hasOwn(rec, "*") ? rec["*"]! : [];
+    };
+    const allOf = (cmd: string, which: "flags" | "valueFlags") => {
+      const list = asList(L.RAW_TEXT_COMMANDS.get(cmd)![which]);
+      return !list ? [] : Array.isArray(list) ? [...list] : Object.values(list as Record<string, readonly string[]>).flat();
+    };
+    const valuesFor = (cmd: string, sub: string) => { const v = L.RAW_TEXT_COMMANDS.get(cmd)!.values; return typeof v === "number" ? v : v(sub); };
+    const stageOf = (p: Plan) => p.kind === "pipeline" ? p.plan.stages[1] : p.kind === "error" ? { error: p.message } : { odd: p.kind };
+    const firstOf = (p: Plan) => p.kind === "command" ? { command: p.command, args: p.args, ...(p.flags ? { flags: p.flags } : {}) } : p.kind === "error" ? { error: p.message } : { odd: p.kind };
+    const problems: string[] = [];
+    let lines = 0;
+    for (const cmd of L.RAW_TEXT_COMMANDS.keys()) {
+      const perSubKeys = (["flags", "valueFlags"] as const).flatMap((w) => { const l = asList(L.RAW_TEXT_COMMANDS.get(cmd)![w]); return l && !Array.isArray(l) ? Object.keys(l).filter((k) => k !== "*") : []; });
+      const subs = [...new Set(["", "bob", ...(handlerSubs.get(cmd) ?? []), ...perSubKeys, ...ODD])];
+      const valueFlags = new Set(allOf(cmd, "valueFlags"));
+      const candidates = [...new Set([...allOf(cmd, "flags"), ...valueFlags, "-e", "--encrypt", "--tags", "--proxy"])];
+      for (const sub of subs) {
+        const lead = sub ? `${sub} ` : "";
+        for (const f of candidates) {
+          const isValue = valueFlags.has(f);
+          const declaredAnywhere = allOf(cmd, "flags").includes(f) || valueFlags.has(f);
+          const F = isValue ? `${f} v1` : f;
+          const Fq = isValue ? `"${f}" v1` : `"${f}"`;
+          const takes = (resolved: string) => spec(cmd, resolved, "flags").includes(f) || spec(cmd, resolved, "valueFlags").includes(f);
+          const numeric = typeof L.RAW_TEXT_COMMANDS.get(cmd)!.values === "number" && L.RAW_TEXT_COMMANDS.get(cmd)!.values === 0;
+          const withWords = (sub || "w1").toLowerCase();
+          const cases: Array<{ t: string; line: string; resolved: string; expect: (p: Plan) => string | null; sameLater: "all" | "flags" }> = [
+            { t: "before", line: `${cmd} ${F} ${lead}w1 w2 w3 w4 w5`, resolved: numeric ? "" : withWords, sameLater: "all",
+              expect: (p) => takes(numeric ? "" : withWords)
+                ? (p.kind === "command" && p.flags?.[f] !== undefined ? null : "a flag before the subcommand that it takes was not taken")
+                : declaredAnywhere
+                  ? (p.kind === "error" ? null : "a flag before the subcommand that it does NOT take was not refused")
+                  : (p.kind === "command" && p.flags?.[f] === undefined && p.args[0] === f ? null : "a word that is no flag of this command was not kept as a word") },
+            { t: "mid", line: `${cmd} ${lead}w1 w2 w3 w4 w5 ${F} w6`, resolved: numeric ? "" : withWords, sameLater: "all",
+              expect: (p) => p.kind !== "command" ? `refused: ${p.kind === "error" ? p.message : p.kind}`
+                : Number.isFinite(valuesFor(cmd, numeric ? "" : withWords)) && p.flags?.[f] !== undefined ? "a flag in the middle of the text was taken" : null },
+            { t: "trailing", line: `${cmd} ${lead}w1 w2 w3 w4 w5 ${F}`, resolved: numeric ? "" : withWords, sameLater: "all",
+              expect: (p) => p.kind !== "command" ? `refused: ${p.kind === "error" ? p.message : p.kind}`
+                : takes(numeric ? "" : withWords) === (p.flags?.[f] !== undefined) ? null : `trailing flag taken=${p.flags?.[f] !== undefined}, declared=${takes(numeric ? "" : withWords)}` },
+            { t: "quoted", line: `${cmd} ${lead}w1 w2 w3 w4 w5 ${Fq}`, resolved: numeric ? "" : withWords, sameLater: "flags",
+              expect: (p) => p.kind === "command" && p.flags?.[f] === undefined ? null : "a QUOTED flag was taken (or the line refused)" },
+            { t: "quoted-before", line: `${cmd} ${Fq} ${lead}w1 w2`, resolved: "", sameLater: "flags",
+              expect: (p) => p.kind === "command" && p.flags?.[f] === undefined ? null : "a QUOTED flag before the subcommand was taken (or the line refused)" },
+            ...(isValue ? [{ t: "bare-value", line: `${cmd} ${lead}w1 w2 w3 w4 w5 ${f}`, resolved: numeric ? "" : withWords, sameLater: "all" as const,
+              expect: (p: Plan) => p.kind === "command" && p.flags?.[f] === undefined && p.args.at(-1) === f ? null : "a value flag with no value was taken (the word lost)" }] : []),
+          ];
+          for (const c of cases) {
+            lines++;
+            let first: Plan, later: Plan;
+            try { first = plan(c.line); } catch (e) { problems.push(`THROW ${c.line}: ${(e as Error).message}`); continue; }
+            try { later = plan(`echo x | ${c.line}`); } catch (e) { problems.push(`THROW echo x | ${c.line}: ${(e as Error).message}`); continue; }
+            const why = c.expect(first);
+            if (why) problems.push(`${c.t} \`${c.line}\`: ${why} → ${show(firstOf(first))}`);
+            if (first.kind === "command") for (const name of Object.keys(first.flags ?? {})) {
+              if (!(spec(cmd, c.resolved, "flags").includes(name) || spec(cmd, c.resolved, "valueFlags").includes(name)) && c.t !== "quoted-before")
+                problems.push(`${c.t} \`${c.line}\`: took ${name}, which "${cmd} ${c.resolved}" does not declare`);
+            }
+            const a = firstOf(first), b = stageOf(later);
+            const same = c.sameLater === "all" ? eq(a, b) : eq((a as { flags?: unknown }).flags ?? ("error" in a ? a.error : {}), (b as { flags?: unknown } | undefined)?.flags ?? (b && "error" in b ? b.error : {}));
+            if (!same) problems.push(`${c.t} \`${c.line}\`: first ${show(a)} ≠ later-in-a-pipeline ${show(b)}`);
+          }
+        }
+      }
+    }
+    // A subcommand named like a prototype property is an unknown subcommand,
+    // in every lookup — flags and value words alike.
+    for (const cmd of L.RAW_TEXT_COMMANDS.keys()) {
+      const tail = (p: Plan) => (p.kind === "command" ? { args: p.args.slice(1), flags: p.flags ?? {} } : p.kind === "error" ? p.message : p.kind);
+      const unknown = tail(plan(`${cmd} zzunknown x "a b" w -e --proxy`));
+      for (const odd of ODD) {
+        lines++;
+        let got: unknown;
+        try { got = tail(plan(`${cmd} ${odd} x "a b" w -e --proxy`)); } catch (e) { problems.push(`THROW ${cmd} ${odd}: ${(e as Error).message}`); continue; }
+        if (!eq(got, unknown)) problems.push(`\`${cmd} ${odd} …\` ≠ an unknown subcommand: ${show(got)} vs ${show(unknown)}`);
+      }
+    }
+    check(`no line throws; a flag is taken only where its subcommand declares it — before the subcommand (a flag of another subcommand there is refused), or ending the line — never mid-text, never quoted, never without its value; the same later in a pipeline (${lines} lines × 2)`,
+      problems.length === 0 && lines >= 500, `${problems.length} problems: ${problems.slice(0, 6).join(" | ")}`);
   }
 
   // ── P5 / P6 ──

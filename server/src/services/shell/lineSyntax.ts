@@ -14,11 +14,32 @@
  *     control (step 9) exist. Before this step they reached the command as
  *     stray arguments.
  */
-import { parse, tokenize, wordText, ShellParseError, type CommandNode } from "../../../../shared/shell";
+import { parse, tokenize, wordText, wordIsQuoted, ShellParseError, type CommandNode } from "../../../../shared/shell";
 import type { PipelinePlan } from "../../../../shared/types";
 
-/** Flags by subcommand (`{ post: ["--tags"] }`, `"*"` for any other), or the same for all. */
+/**
+ * Flags by subcommand (`{ post: ["--tags"] }`, `"*"` for any other), or the
+ * same for all. With `"*"`, every subcommand the handler names needs its own
+ * key (verify-phase9-pipes P8): a missing one inherits the flags.
+ */
 type FlagList = readonly string[] | Readonly<Record<string, readonly string[]>>;
+
+/**
+ * `rec[key]` when `key` is rec's OWN entry. The keys here are what a player
+ * typed: a bare `rec[key]` found `constructor` / `__proto__` on the
+ * prototype and crashed the line (seventh review 2026-12-26).
+ */
+function own<T>(rec: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(rec, key) ? rec[key] : undefined;
+}
+
+/** The flags `list` declares for subcommand `sub` ("" when there is none). */
+function declaredFor(list: FlagList | undefined, sub: string): readonly string[] {
+  if (!list) return [];
+  if (Array.isArray(list)) return list as readonly string[];
+  const bySub = list as Readonly<Record<string, readonly string[]>>;
+  return own(bySub, sub) ?? own(bySub, "*") ?? [];
+}
 
 /**
  * How one raw-text command's handler reads its arguments — declared here, in
@@ -76,8 +97,8 @@ export const RAW_TEXT_COMMANDS: ReadonlyMap<string, RawTextLayout> = new Map<str
   ["dm", { values: 1, flags: ENCRYPT_FLAGS }],
   ["message", { values: 1, flags: ENCRYPT_FLAGS }],
   // <user> <subject> <text> [-e]; report <id> <reason> takes no flag
-  ["mail", { values: 2, flags: { "*": ENCRYPT_FLAGS, report: [], read: [], delete: [], sent: [] } }],
-  ["forum", { values: (sub) => FORUM_VALUE_WORDS[sub] ?? ALL, flags: { scan: ["--proxy"], access: ["--proxy"] }, valueFlags: { post: ["--tags"] } }],
+  ["mail", { values: 2, flags: { "*": ENCRYPT_FLAGS, report: [], read: [], delete: [], sent: [], decrypt: [] } }],
+  ["forum", { values: (sub) => own(FORUM_VALUE_WORDS, sub) ?? ALL, flags: { scan: ["--proxy"], access: ["--proxy"] }, valueFlags: { post: ["--tags"] } }],
   ["chat", { values: ALL }], ["contact", { values: ALL }], // subcommands and ids only
   ["key.contact", { values: 0 }], // all of it is the message
   ["admin", { values: (sub) => (sub === "broadcast" ? 1 : sub === "kick" || sub === "ban" ? 2 : ALL) }],
@@ -123,7 +144,7 @@ function quotedSpan(line: string, i: number): { text: string; end: number } | nu
 }
 
 /**
- * A raw-text line's words, never failing, and never through the shell lexer
+ * A raw-text line's words, never through the shell lexer
  * — it pairs apostrophes as quotes and removes them, so `msg bob I can't,
  * won't do it` sent "I cant, wont do it" (fourth review 2026-12-25).
  *
@@ -135,6 +156,11 @@ function quotedSpan(line: string, i: number): { text: string; end: number } | nu
  * into `flags` — before the text, or in a run that ends the line — and count
  * as neither: `msg -e bob "hi there"` has bob as the recipient, "hi there" as
  * the text and `-e` set; `msg bob use -e to encrypt` sends all five words.
+ * A quoted word is never a flag (`forum post f "--proxy" body` is titled
+ * --proxy), nor a value flag with nothing after it (`… I forget --tags` keeps
+ * the word). A flag typed before the subcommand counts only if that
+ * subcommand takes it; if not, the line is refused, naming both (`forum
+ * --tags x reply …` dropped the tags silently — seventh review).
  *
  * FREE TEXT after the value words keeps every character — quotes,
  * apostrophes, backslashes: `msg bob 'cause the admins' logs` sends exactly
@@ -145,18 +171,25 @@ function quotedSpan(line: string, i: number): { text: string; end: number } | nu
  * unquoted, its escapes read; the words after it stay as typed.
  * Not for an `expression` layout, whose engine reads the quotes as a string.
  */
-export function splitRawText(line: string): { argv: string[]; flags: CommandFlags } {
+export function splitRawText(line: string): RawWalk {
   return walkRawText(lineSource(line));
 }
 
+/** A raw-text line split: its words and flags, or why it is refused. */
+export type RawWalk = { argv: string[]; flags: CommandFlags; error?: undefined } | { error: string };
+
 /**
  * A raw-text command that is a LATER pipeline stage (`echo hi | msg bob -e`):
- * the shell lexer already split and unquoted its words. The same walk takes
- * its flags out, so a handler sees the same shape wherever the command stood.
+ * the shell lexer already split and unquoted its words, and says which were
+ * quoted. The same walk takes its flags out, a quoted word never one, so a
+ * handler sees the same flags wherever the command stood. (Its free text is
+ * the lexer's: quotes there are already gone.)
  */
-export function rawTextStage(command: string, args: string[]): { args: string[]; flags?: CommandFlags } {
-  const { argv, flags } = walkRawText(wordsSource([command, ...args]));
-  return { args: argv.slice(1), ...(Object.keys(flags).length > 0 ? { flags } : {}) };
+export function rawTextStage(words: Array<{ text: string; quoted: boolean }>):
+  { args: string[]; flags?: CommandFlags; error?: undefined } | { error: string } {
+  const walked = walkRawText(wordsSource(words));
+  if (walked.error !== undefined) return { error: walked.error };
+  return { args: walked.argv.slice(1), ...(Object.keys(walked.flags).length > 0 ? { flags: walked.flags } : {}) };
 }
 
 /**
@@ -172,31 +205,43 @@ interface RawSource {
   text(from: number, to: number): string;
   /** A quoted span opening at `pos` (only `"` when doubleOnly), or null. */
   quoted(pos: number, doubleOnly: boolean): { text: string; end: number } | null;
+  /** The word at `pos` was typed with quotes (then it is never a flag). */
+  wasQuoted(pos: number): boolean;
 }
 
 function lineSource(line: string): RawSource {
+  const end = (pos: number) => {
+    while (pos < line.length && !/\s/.test(line[pos]!)) pos++;
+    return pos;
+  };
   return {
     length: line.length,
     skip: (pos) => {
       while (pos < line.length && /\s/.test(line[pos]!)) pos++;
       return pos;
     },
-    end: (pos) => {
-      while (pos < line.length && !/\s/.test(line[pos]!)) pos++;
-      return pos;
-    },
+    end,
     text: (from, to) => line.slice(from, to),
     quoted: (pos, doubleOnly) => (line[pos] === '"' || (!doubleOnly && line[pos] === "'") ? quotedSpan(line, pos) : null),
+    // A bare word that holds a quote is not a flag name as typed: `"-e"` ≠ `-e`.
+    wasQuoted: (pos) => /["']/.test(line.slice(pos, end(pos))),
   };
 }
 
-/** Lexed words: each one a word, already unquoted. */
-function wordsSource(words: string[]): RawSource {
-  return { length: words.length, skip: (pos) => pos, end: (pos) => pos + 1, text: (from) => words[from]!, quoted: () => null };
+/** Lexed words: each one a word, already unquoted; `quoted` as the lexer saw it. */
+function wordsSource(words: Array<{ text: string; quoted: boolean }>): RawSource {
+  return {
+    length: words.length,
+    skip: (pos) => pos,
+    end: (pos) => pos + 1,
+    text: (from) => words[from]!.text,
+    quoted: () => null,
+    wasQuoted: (pos) => words[pos]!.quoted,
+  };
 }
 
 /** The rule itself, once — see splitRawText. */
-function walkRawText(src: RawSource): { argv: string[]; flags: CommandFlags } {
+function walkRawText(src: RawSource): RawWalk {
   const words: string[] = [];
   const flags: CommandFlags = {};
   const start0 = src.skip(0);
@@ -209,20 +254,27 @@ function walkRawText(src: RawSource): { argv: string[]; flags: CommandFlags } {
     if (!layout) return ALL;
     return typeof layout.values === "number" ? layout.values : layout.values((firstValue ?? "").toLowerCase());
   };
-  /** The flags of `list` for the subcommand — or, before it is known, of any subcommand. */
+  /**
+   * The flags of `list` for the subcommand — or, before it is known, of any
+   * subcommand: those are checked against it once known (see `early`).
+   */
   const flagsIn = (list: FlagList | undefined): readonly string[] => {
     if (!list) return [];
     if (Array.isArray(list)) return list as readonly string[];
-    const bySub = list as Readonly<Record<string, readonly string[]>>;
-    return firstValue === undefined ? Object.values(bySub).flat() : bySub[firstValue.toLowerCase()] ?? bySub["*"] ?? [];
+    return firstValue === undefined
+      ? Object.values(list as Readonly<Record<string, readonly string[]>>).flat()
+      : declaredFor(list, firstValue.toLowerCase());
   };
+  /** Flags taken before the subcommand was known. */
+  const early: string[] = [];
   /** One flag at `pos`, with its value if it takes one (quotes group it); null when the word is not a flag. */
   const flagAt = (pos: number): { name: string; value: string | true; end: number } | null => {
+    if (src.wasQuoted(pos)) return null;
     const name = src.text(pos, src.end(pos));
     if (flagsIn(layout?.flags).includes(name)) return { name, value: true, end: src.end(pos) };
     if (!flagsIn(layout?.valueFlags).includes(name)) return null;
     const at = src.skip(src.end(pos));
-    if (at >= src.length) return { name, value: "", end: at };
+    if (at >= src.length) return null; // a value flag with no value is a word
     const v = src.quoted(at, false) ?? { text: src.text(at, src.end(at)), end: src.end(at) };
     return { name, value: v.text, end: v.end };
   };
@@ -248,6 +300,7 @@ function walkRawText(src: RawSource): { argv: string[]; flags: CommandFlags } {
       if (!freeTextStarted) {
         const f = flagAt(i);
         if (f) {
+          if (firstValue === undefined) early.push(f.name);
           flags[f.name] = f.value;
           i = f.end;
           continue;
@@ -272,12 +325,21 @@ function walkRawText(src: RawSource): { argv: string[]; flags: CommandFlags } {
       valuesSeen++;
     }
   }
+  const sub = (firstValue ?? "").toLowerCase();
+  for (const name of early) {
+    if (!declaredFor(layout?.flags, sub).includes(name) && !declaredFor(layout?.valueFlags, sub).includes(name)) {
+      const cmd = (words[0] ?? "").toLowerCase();
+      return { error: sub ? `"${cmd} ${sub}" doesn't take ${name}.` : `"${cmd}" alone doesn't take ${name}.` };
+    }
+  }
   return { argv: words, flags };
 }
 
 /** A raw-text line as a command: splitRawText's words, and its flags apart. */
 function rawText(trimmed: string): LinePlan {
-  const { argv, flags } = splitRawText(trimmed);
+  const walked = splitRawText(trimmed);
+  if (walked.error !== undefined) return { kind: "error", message: walked.error };
+  const { argv, flags } = walked;
   return {
     kind: "command",
     command: (argv[0] ?? "").toLowerCase(),
@@ -314,14 +376,20 @@ export function planLine(trimmed: string): LinePlan {
     return { kind: "command", command: names[0]!.toLowerCase(), args: stages[0]!.words.slice(1).map(wordText) };
   }
 
-  const plan: PipelinePlan = {
-    stages: stages.map((s, i) => {
-      const command = names[i]!.toLowerCase();
-      const args = s.words.slice(1).map(wordText);
-      // A raw-text command later in the line: its flags as if it began one.
-      return RAW_TEXT_COMMANDS.has(command) ? { command, ...rawTextStage(command, args) } : { command, args };
-    }),
-  };
+  const planned: PipelinePlan["stages"] = [];
+  for (let i = 0; i < stages.length; i++) {
+    const command = names[i]!.toLowerCase();
+    const words = stages[i]!.words;
+    if (!RAW_TEXT_COMMANDS.has(command)) {
+      planned.push({ command, args: words.slice(1).map(wordText) });
+      continue;
+    }
+    // A raw-text command later in the line: its flags as if it began one.
+    const stage = rawTextStage(words.map((w) => ({ text: wordText(w), quoted: wordIsQuoted(w) })));
+    if (stage.error !== undefined) return { kind: "error", message: stage.error };
+    planned.push({ command, ...stage });
+  }
+  const plan: PipelinePlan = { stages: planned };
   for (let i = 0; i < stages.length; i++) {
     for (const r of stages[i]!.redirects) {
       const path = wordText(r.target);
