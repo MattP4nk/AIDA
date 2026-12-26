@@ -140,7 +140,7 @@ console.log("\nC5 — variables are values, not text");
 }
 
 void (async () => {
-console.log("\nC6 — `set` evaluates, and keeps calc's name rule (review 11)");
+console.log("\nC6 — `set` stores as typed, `=` calculates, calc's name rule holds (reviews 11, 12)");
 {
   const { MathCommandsModule } = await import("../src/services/commandModules/mathCommands");
   const m = new MathCommandsModule();
@@ -151,14 +151,22 @@ console.log("\nC6 — `set` evaluates, and keeps calc's name rule (review 11)");
   };
   const engine = (m as unknown as { getEngine(u: string): ExpressionEngine }).getEngine(`calc-c6-${process.pid}`);
   const val = (e: string) => { const r = engine.evaluate(e); return r.success ? r.result : `ERR ${r.error}`; };
-  const outs = [await set("x", "10"), await set("y", "x * 2"), await set("name", "Alice"), await set("flag", "true")];
-  check("`set x 10`, `set y x * 2` (the help's example), `set name Alice`, `set flag true`",
-    outs.every((o) => o.ok) && val("y") === "20" && val("name") === '"Alice"' && val("flag") === "true", JSON.stringify([...outs.map((o) => o.text), val("y"), val("name")]));
+  const outs = [await set("x", "10"), await set("y", "=", "x", "*", "2"), await set("name", "Alice"), await set("flag", "true"), await set("q", '"hi', 'there"')];
+  check("`set x 10`, `set y = x * 2`, `set name Alice`, `set flag true`, `set q \"hi there\"`",
+    outs.every((o) => o.ok) && val("y") === "20" && val("name") === '"Alice"' && val("flag") === "true" && val("q") === '"hi there"', JSON.stringify([...outs.map((o) => o.text), val("y"), val("name"), val("q")]));
+  // Review 12: every value was an expression, so these turned into arithmetic
+  // or were refused. Without `=` a value is stored as typed.
+  const asTyped = [await set("date", "2026-12-26"), await set("phone", "555-1234"), await set("host", "my-server"), await set("who", "O'Brien"), await set("sum", "2+3")];
+  check("without `=`, text stays text: a date, a phone number, a hyphenated host, O'Brien, `2+3`",
+    asTyped.every((o) => o.ok) && val("date") === '"2026-12-26"' && val("phone") === '"555-1234"' && val("host") === '"my-server"' && val("who") === `"O'Brien"` && val("sum") === '"2+3"',
+    JSON.stringify(["date", "phone", "host", "who", "sum"].map(val)));
+  const del = await set("delete", "=", "5");
+  check("`set delete = 5` assigns a variable named delete (not read as the delete command)", del.ok && engine.getVariable("delete")?.value === 5, del.text);
   const reserved = await set("true", "0");
   check("`set true 0` is refused (calc refused it; set did not)", !reserved.ok && /is a value/.test(reserved.text), reserved.text);
   check("…and `true` is still true", val("1 == true") === "true" && val("true") === "true", `${val("1 == true")} / ${val("true")}`);
-  const typo = await set("z", "x * nope");
-  check("an expression naming an unknown word is an error, not stored as text", !typo.ok && /Unknown name: nope/.test(typo.text) && /Unknown name: z/.test(String(val("z"))), typo.text);
+  const typo = await set("z", "=", "x * nope");
+  check("an `=` expression naming an unknown word is an error, not stored as text", !typo.ok && /Unknown name: nope/.test(typo.text) && /Unknown name: z/.test(String(val("z"))), typo.text);
   engine.setVariable("w", 5, "number");
   let threw = "";
   try { engine.setVariable("NaN", 1, "number"); } catch (e) { threw = (e as Error).message; }

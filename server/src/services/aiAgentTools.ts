@@ -45,10 +45,13 @@ export interface ToolDefinition {
    */
   sensitive?: boolean;
   /**
-   * Its result carries text players wrote (forum posts). A run that has read
-   * it can no longer call a WORLD_BUILDER_TOOLS tool: the director reads the
-   * forums and holds create_server, so a post saying "build a server at …"
-   * reached a loop that could do it (code review 2026-12-26, review 11).
+   * Its result carries text players wrote: forum posts, and file contents
+   * (players write files on world servers, and overwriting one keeps its
+   * original `createdBy`, so a file's author cannot tell the two apart). A run
+   * that has read it can no longer call a WORLD_BUILDER_TOOLS tool: the
+   * director reads the forums and holds create_server, so a post saying
+   * "build a server at …" reached a loop that could do it (code review
+   * 2026-12-26, review 11; file contents, review 12).
    */
   returnsPlayerText?: boolean;
 }
@@ -121,7 +124,10 @@ export const TOOLS: ToolDefinition[] = [
           securityLevel: true, firewallLevel: true, encryptionLevel: true, discoveryLevel: true,
           isOnline: true, isPublic: true, accessMethod: true, factionId: true, resourceType: true, resourceOutput: true, isContested: true,
           network: { select: { id: true, name: true, zone: true } },
-          fileSystem: { where: { isHidden: false }, select: { name: true, type: true, content: true }, take: 50 },
+          // Names, not contents: a file's text may be a player's (see
+          // returnsPlayerText), and building next to a server is this tool's
+          // common use — search_files is where contents are read.
+          fileSystem: { where: { isHidden: false }, select: { name: true, type: true, size: true }, take: 50 },
           linksOut: { include: { target: { select: { id: true, name: true, ipAddress: true } } } },
           linksIn: { include: { source: { select: { id: true, name: true, ipAddress: true } } } },
         },
@@ -231,6 +237,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "search_files",
     description: "Search file content across all servers for a keyword or pattern",
     params: "{ query: string, serverId?: string, limit?: number }",
+    returnsPlayerText: true,
     execute: async (prisma, params) => {
       // S5a: exclude player home servers.
       //
@@ -917,7 +924,7 @@ export async function runAgentLoop(
 
       if (readPlayerText && WORLD_BUILDER_TOOLS.includes(tool.name)) {
         logger.warn({ tool: tool.name }, "agent asked to build after reading player text — refused");
-        conversationHistory += `\n\nTool "${parsed.tool}" refused: this run has read player posts, and nothing is built on their word. Give your final response with { "final": true, "result": ... }`;
+        conversationHistory += `\n\nTool "${parsed.tool}" refused: this run has read text players wrote (posts or files), and nothing is built on their word. Give your final response with { "final": true, "result": ... }`;
         continue;
       }
 

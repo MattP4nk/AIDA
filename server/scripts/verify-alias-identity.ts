@@ -16,7 +16,8 @@
  *   AI-2  a typed name or key reaches the player: resolveName (username or
  *         alias), resolveKey; alias names follow the username rule and can
  *         collide with no username (both directions) or other alias
- *   AI-3  reveal works, by the alias name, scored from the skill COLUMNS;
+ *   AI-3  reveal works, by the alias name only, scored from the skill COLUMNS,
+ *         with a cooldown after a failed roll;
  *         AI-3b DarkNet discovery had the same empty-Json read
  *   AI-4  chat: message:received, the msg echo, `chat` contacts, `chat
  *         history <alias key>`, typing — never the real name or id; a reply
@@ -24,7 +25,9 @@
  *   AI-5  mail: new_mail and the inbox name the alias
  *   AI-6  contacts: `contact add <alias>` echoes the alias
  *   AI-7  traces: trace.status, security.scan, the victim alert, bounties
- *   AI-8  forums: a handle that is another player's name or alias is refused
+ *   AI-8  forums: a handle that is another player's name or alias is refused,
+ *         and an alias that is another player's handle;
+ *         AI-8b an NPC handle never takes a player's account, name or alias
  *
  * Needs the dev server. Accounts are registered and deleted (the alias,
  * trace, backdoor and notifications cascade with them; the bounty is
@@ -123,12 +126,30 @@ async function main() {
     {
       await prisma.playerAlias.update({ where: { id: alias.id }, data: { revealedBy: [] } });
       await prisma.playerProgress.update({ where: { userId: b.id }, data: { forensics: 7, socialEng: 8 } });
-      const weak = await aliases.attemptReveal(b.id, a.id);
+      const weak = await aliases.attemptReveal(b.id, aliasName);
       check("the skill check reads the columns (7 + 8 = 15/40; the Json read 0)", !weak.success && /15\/40/.test(weak.message), weak.message);
+      // Review 12: a real username was accepted, and its answer differed from
+      // a hidden player's — a free test of who has an alias.
+      const byUsername = await aliases.attemptReveal(b.id, a.name);
+      const byNobody = await aliases.attemptReveal(b.id, `nobody${process.pid}`);
+      check("a real username is not a way in, and answers exactly like a name nobody uses", !byUsername.success && byUsername.message.replace(a.name, "X") === byNobody.message.replace(`nobody${process.pid}`, "X"),
+        `${byUsername.message} | ${byNobody.message}`);
       await prisma.playerProgress.update({ where: { userId: c.id }, data: { forensics: 60, socialEng: 60 } });
+      const saved = aliases.roll;
       let r: any = null;
-      for (let i = 0; i < 6 && !r?.success; i++) r = await aliases.attemptReveal(c.id, a.id); // 95% per try
-      check("a skilled player reveals the alias", !!r?.success && r.realName === a.name, r?.message);
+      try {
+        aliases.roll = () => 1; // the roll fails
+        const missed = await aliases.attemptReveal(c.id, aliasName);
+        aliases.roll = () => 0; // …and would succeed now
+        const retried = await aliases.attemptReveal(c.id, aliasName.toUpperCase());
+        check("a failed roll starts a cooldown: the retry is refused, not re-rolled (review 12)", !missed.success && !retried.success && /Try again in 10 minutes/.test(missed.message) && /went cold/.test(retried.message),
+          `${missed.message} | ${retried.message}`);
+        (aliases as any).revealCooldowns.clear(); // the wait, passed
+        r = await aliases.attemptReveal(c.id, aliasName);
+      } finally {
+        aliases.roll = saved;
+      }
+      check("CONTROL: once the wait is over, a skilled player reveals the alias", !!r?.success && r.realName === a.name, r?.message);
       const sc = await connect(c.token); sockets.push(sc);
       const byCmd = await cmd(sc, "alias", "reveal", aliasName);
       check("`alias reveal <alias name>` finds the player (it took the real username)", /already know this is/.test(replyText(byCmd)), replyText(byCmd));
@@ -184,6 +205,16 @@ async function main() {
       sb.emit("typing:start", { recipientId: KEY });
       const t2 = await typingAtA;
       check("B typing to the alias key reaches A", t2?.userId === b.id, JSON.stringify(t2));
+      // Review 12: each relay awaits DB lookups, so a `stop` right behind a
+      // `start` could overtake it and leave B seeing "typing" for good.
+      const seen: string[] = [];
+      const onStart = () => seen.push("start"), onStop = () => seen.push("stop");
+      sb.on("typing:start", onStart); sb.on("typing:stop", onStop);
+      const burst: string[] = [];
+      for (let i = 0; i < 12; i++) { const ev = i % 2 ? "stop" : "start"; burst.push(ev); sa.emit(`typing:${ev}`, { recipientId: b.id }); }
+      for (let i = 0; i < 40 && seen.length < burst.length; i++) await new Promise((r) => setTimeout(r, 100));
+      sb.off("typing:start", onStart); sb.off("typing:stop", onStop);
+      check("a burst of start/stop arrives in the order it was sent (ends on stop)", seen.join() === burst.join(), seen.join());
 
       const atC = next(sc, "message:received");
       await cmd(sa, "msg", c.name, `hi ${tag}`);
@@ -234,6 +265,13 @@ async function main() {
         const list = replyText(await cmd(sb, "bounties"));
         const row = list.split("\n").find((l) => l.includes("TARGET") && list.indexOf(bounty.id.slice(0, 16)) > -1 && l.includes(aliasName)) ?? "";
         check("`bounties` names the target by the alias — even a row stored with the real name", list.includes(aliasName) && !leaks(list), row || list.slice(0, 200));
+        // Review 12: `bounty complete` without the hack printed the stored
+        // (real) name in its error.
+        const bounties = getService<any>(TOKENS.BOUNTY_SERVICE);
+        const claimed = await bounties.claim(bounty.id, b.id);
+        const done = await bounties.complete(bounty.id, b.id);
+        check("`bounty complete` before the hack names the target by the alias, not the stored name",
+          claimed?.ok !== false && done?.ok === false && String(done.error).includes(aliasName) && !leaks(done.error), `${JSON.stringify(claimed)} | ${done?.error}`);
       }
     }
 
@@ -247,6 +285,34 @@ async function main() {
         const asAlias = await err(access.registerForumAccount(b.id, forum.id, aliasName));
         const asName = await err(access.registerForumAccount(b.id, forum.id, a.name));
         check("B may not register as A's alias or A's username", /another player's name/.test(asAlias) && /another player's name/.test(asName), `${asAlias} | ${asName}`);
+        // …and the reverse (review 12): an alias may not be the handle
+        // another player posts under.
+        const handle = `h${process.pid}x${Date.now() % 100000}`;
+        const reg = await err(access.registerForumAccount(c.id, forum.id, handle));
+        const taken = await aliases.createAlias(b.id, handle.toUpperCase());
+        check("B may not take C's forum handle as an alias (CONTROL: C registered it)", reg === "OK" && !taken.success && /already in use/.test(taken.message), `${reg} | ${taken.message}`);
+      }
+    }
+
+    // Review 12: the NPC resolver matched an AI-invented handle to a PLAYER
+    // by username, filed the NPC's posts under them and demoted them to npc.
+    console.log("\nAI-8b — an NPC forum handle never takes a player's account, name or alias");
+    {
+      const { resolveNpcHandleUserId } = await import("../src/utils/aiUserIdentity");
+      // Tracked like any fixture account: deleteRegisteredUsers in the
+      // outer finally removes them, by id (never the player's own id).
+      const keep = (id: string) => (id === a.id || id === b.id || id === c.id ? id : trackFixtureUser(id));
+      {
+        const asPlayer = keep(await resolveNpcHandleUserId(a.name.toLowerCase()));
+        const asAlias = keep(await resolveNpcHandleUserId(aliasName.toLowerCase()));
+        const rows = await prisma.user.findMany({ where: { id: { in: [a.id, asPlayer, asAlias] } }, select: { id: true, username: true, role: true } });
+        const row = (id: string) => rows.find((r) => r.id === id);
+        check("a handle equal to a player's name: a NEW npc account, and the player is untouched",
+          a.name === a.name.toLowerCase() && asPlayer !== a.id && row(a.id)?.role === "player" && row(asPlayer)?.role === "npc" && row(asPlayer)?.username.toLowerCase() !== a.name.toLowerCase(),
+          JSON.stringify(rows));
+        check("a handle equal to an alias: the npc account does not take the alias's name either", row(asAlias)?.username.toLowerCase() !== aliasName.toLowerCase(), JSON.stringify(row(asAlias)));
+        const again = await resolveNpcHandleUserId(a.name.toLowerCase());
+        check("CONTROL: the same handle resolves to the same npc account next time", again === asPlayer, `${again} vs ${asPlayer}`);
       }
     }
 

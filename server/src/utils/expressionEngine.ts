@@ -48,12 +48,7 @@ export class ExpressionEngine {
 
       // `name = expression` — one `=` that is not part of ==, !=, <=, >=.
       const assign = /^([^=<>!"']+?)\s*=(?!=)([^]*)$/.exec(cleanExpr);
-      if (assign) {
-        const varName = assign[1]!.trim();
-        const value = this.evaluateExpression(assign[2]!);
-        this.setVariable(varName, value, typeOf(value));
-        return { success: true, result: `${varName} = ${this.formatValue(value, typeOf(value))}`, type: "assignment" };
-      }
+      if (assign) return this.assign(assign[1]!.trim(), assign[2]!);
 
       // Formatted for display, like every other branch. The raw value went
       // out as-is: `calc 2+2` returned the NUMBER 4 as command output, and
@@ -156,6 +151,21 @@ export class ExpressionEngine {
           : value.toFixed(6).replace(/\.?0+$/, "");
       default:
         return String(value);
+    }
+  }
+
+  /**
+   * `name = expression`: evaluate it and store the result. `set name = …`
+   * calls this directly rather than through evaluate()'s text dispatch, where
+   * a variable called `delete` or `vars` would be read as that command.
+   */
+  assign(name: string, expression: string): ExpressionResult {
+    try {
+      const value = this.evaluateExpression(expression);
+      this.setVariable(name, value, typeOf(value));
+      return { success: true, result: `${name} = ${this.formatValue(value, typeOf(value))}`, type: "assignment" };
+    } catch (error) {
+      return { success: false, result: null, error: error instanceof Error ? error.message : "Unknown error", type: "error" };
     }
   }
 

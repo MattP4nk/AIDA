@@ -22,6 +22,7 @@
  *     claimed it. Access must have been gained after the bounty was posted.
  *   - EXPIRED CLAIMS. The listing hid expired bounties; `claim` did not check.
  */
+import { shownAs } from "../utils/publicIdentity";
 import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
 import type { GameIO } from "../sockets/types";
@@ -153,7 +154,11 @@ export class BountyService {
       select: { id: true },
     });
     if (!access) {
-      return { ok: false, error: `You haven't hacked ${bounty.targetUsername}'s home server since this bounty was posted. Hack ${target.homeIp} first.` };
+      // The target as THIS hunter sees them — the stored targetUsername is
+      // whatever was public when it was posted (review 12: it unmasked an
+      // alias here while every other bounty screen showed it).
+      const shown = (await shownAs(bounty.targetUserId, userId)).name;
+      return { ok: false, error: `You haven't hacked ${shown}'s home server since this bounty was posted. Hack ${target.homeIp} first.` };
     }
 
     // The transition IS the authorization: only the request that moves the

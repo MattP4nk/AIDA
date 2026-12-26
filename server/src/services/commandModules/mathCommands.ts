@@ -98,8 +98,8 @@ export class MathCommandsModule implements CommandModule {
         command: "set",
         category: "math",
         description: "Set a variable value",
-        usage: "set <name> <value>",
-        examples: ["set x 10", "set y x * 2"],
+        usage: "set <name> <value>  |  set <name> = <expression>",
+        examples: ["set x 10", "set y = x * 2", "set host my-server"],
       },
       {
         command: "unset",
@@ -213,27 +213,39 @@ export class MathCommandsModule implements CommandModule {
   ): Promise<CommandResult> {
     const args = command.args || [];
     if (args.length < 2) {
-      return errorResult("Usage: set <variable> <value>\nExample: set x 10");
+      return errorResult("Usage: set <variable> <value>  (stored as typed)\n       set <variable> = <expression>  (calculated)\nExample: set x 10, set y = x * 2");
     }
 
     const varName = args[0]!;
     const valueStr = args.slice(1).join(" ").trim();
     const engine = this.getEngine(context.userId);
 
-    // The value is an expression (`set y x * 2`, as the help shows) — it was
-    // stored as the text "x * 2" (code review 2026-12-26, review 11). Plain
-    // words with no operator in them (`set name Alice`) are still text.
-    const result = engine.evaluate(`${varName} = ${valueStr}`);
-    if (result.success) return successResult(`Set ${result.result}`);
-    if (/^[^-+*/()<>=!&|,"']+$/.test(valueStr)) {
-      try {
-        engine.setVariable(varName, valueStr, "string");
-      } catch (e) {
-        return errorResult((e as Error).message);
+    // A value is stored as typed: a number, true/false, or text. Only `=`
+    // evaluates (`set y = x * 2`). Review 11 made every value an expression,
+    // and `set date 2026-12-26` stored 1988, `set host my-server` failed
+    // (review 12) — no automatic guess gets dates and phone numbers right.
+    try {
+      if (valueStr.startsWith("=")) {
+        const r = engine.assign(varName, valueStr.slice(1));
+        return r.success ? successResult(`Set ${r.result}`) : errorResult(r.error ?? "Could not set the variable");
       }
-      return successResult(`Set ${varName} = "${valueStr}"`);
+      if (/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(valueStr)) {
+        engine.setVariable(varName, Number(valueStr), "number");
+        return successResult(`Set ${varName} = ${Number(valueStr)}`);
+      }
+      if (valueStr === "true" || valueStr === "false") {
+        engine.setVariable(varName, valueStr === "true", "boolean");
+        return successResult(`Set ${varName} = ${valueStr}`);
+      }
+      // Text; matching outer quotes are the player's, not part of it
+      // (set is a raw-text command, so `set x "hi there"` arrives quoted).
+      const quoted = /^(["'])([^]*)\1$/.exec(valueStr);
+      const text = quoted ? quoted[2]! : valueStr;
+      engine.setVariable(varName, text, "string");
+      return successResult(`Set ${varName} = "${text}"`);
+    } catch (e) {
+      return errorResult((e as Error).message);
     }
-    return errorResult(result.error ?? "Could not set the variable");
   }
 
   private async handleUnsetVariable(

@@ -124,19 +124,8 @@ export class AliasCommandsModule implements CommandModule {
       return errorResult("Usage: alias reveal <alias>");
     }
 
-    // By the name you SEE — the alias. It took the real username, so you had
-    // to know who someone was before you could find out who they were.
-    const targetUser = await aliases().resolveName(targetName);
-
-    if (!targetUser) {
-      return errorResult(`Player "${targetName}" not found.`);
-    }
-
-    const aliasService = aliases();
-    const result = await aliasService.attemptReveal(
-      context.userId,
-      targetUser.id,
-    );
+    // By the name you SEE — the alias, and only that (attemptReveal says why).
+    const result = await aliases().attemptReveal(context.userId, targetName);
 
     return result.success
       ? successResult(result.message)

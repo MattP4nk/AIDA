@@ -555,8 +555,18 @@ export function setupSocketHandlers(io: GameIO): void {
       const me = await aliasService.publicIdentity(userId, recipientId);
       io.to(`user:${recipientId}`).emit(event, { userId: me.id });
     };
-    socket.on("typing:start", (data) => { relayTyping("typing:start", data).catch((err) => logger.warn({ err }, "typing relay failed")); });
-    socket.on("typing:stop", (data) => { relayTyping("typing:stop", data).catch((err) => logger.warn({ err }, "typing relay failed")); });
+    // One at a time, in arrival order: each relay awaits DB lookups, so a
+    // `stop` sent right after a `start` could finish first and leave the
+    // recipient seeing "typing" with nothing to clear it — the client keeps no
+    // timeout (code review 2026-12-26, review 12).
+    let typingChain: Promise<void> = Promise.resolve();
+    const queueTyping = (event: "typing:start" | "typing:stop", data: { recipientId?: unknown }) => {
+      typingChain = typingChain
+        .then(() => relayTyping(event, data))
+        .catch((err) => logger.warn({ err }, "typing relay failed"));
+    };
+    socket.on("typing:start", (data) => queueTyping("typing:start", data));
+    socket.on("typing:stop", (data) => queueTyping("typing:stop", data));
 
     // ── Disconnection ────────────────────────────────────────────
     socket.on("disconnect", () => {

@@ -13,6 +13,13 @@ import type PlayerProgressRepository from "../repositories/playerProgressReposit
 const BASE_ALIAS_COST = 10000;
 const REPLACEMENT_MULTIPLIER = 3;
 
+/**
+ * After a FAILED reveal roll, the same observer waits this long before trying
+ * the same alias again. With no wait the 60-95% roll was just repeated until
+ * it landed (code review 2026-12-26, review 12).
+ */
+export const REVEAL_COOLDOWN_MS = 10 * 60 * 1000;
+
 /** An alias name: the username rule (middleware/validation.ts validateUsername). */
 const ALIAS_NAME = /^[A-Za-z0-9_-]{3,20}$/;
 
@@ -38,6 +45,11 @@ export interface PublicIdentity {
 @injectable()
 export default class AliasService {
   private missionIntegration: MissionIntegrationService | null = null;
+  /** `${observerId}:${PlayerAlias.id}` → when that observer may try again. In
+   *  memory (a singleton): a restart forgives a wait, which is acceptable. */
+  private revealCooldowns = new Map<string, number>();
+  /** The reveal's random draw — a field so a harness can fix the outcome. */
+  roll: () => number = Math.random;
 
   constructor(
     @inject("PrismaClient") private prisma: PrismaClient,
@@ -69,15 +81,18 @@ export default class AliasService {
 
     // An alias is addressed like a player (`msg <alias>`), so it follows the
     // username rule and is unique against usernames and other aliases,
-    // ignoring case — or `msg` could reach the wrong person.
+    // ignoring case — or `msg` could reach the wrong person. Nor may it be the
+    // handle somebody else posts under (registerForumAccount refuses the
+    // reverse; review 12).
     if (!ALIAS_NAME.test(aliasName)) {
       return { success: false, message: "An alias is 3-20 letters, numbers, _ or -." };
     }
-    const [aliasTaken, userTaken] = await Promise.all([
+    const [aliasTaken, userTaken, handleTaken] = await Promise.all([
       this.prisma.playerAlias.findFirst({ where: { aliasName: { equals: aliasName, mode: "insensitive" }, NOT: { userId } } }),
       this.prisma.user.findFirst({ where: { username: { equals: aliasName, mode: "insensitive" } }, select: { id: true } }),
+      this.prisma.forumMember.findFirst({ where: { handle: { equals: aliasName, mode: "insensitive" }, NOT: { userId } }, select: { id: true } }),
     ]);
-    if (aliasTaken || userTaken) {
+    if (aliasTaken || userTaken || handleTaken) {
       return { success: false, message: "That alias name is already in use." };
     }
 
@@ -207,7 +222,9 @@ export default class AliasService {
   /**
    * The player a typed name means: a username, or an active alias name —
    * so `msg <alias>` and a mail reply to an alias reach them. Both ignore
-   * case and cannot collide (createAlias and registration check each other).
+   * case and cannot collide: createAlias and registration check each other,
+   * and a synthetic NPC account takes its id as its name when a player or an
+   * alias already holds the one it wanted (aiUserIdentity).
    */
   async resolveName(name: string): Promise<{ id: string; username: string } | null> {
     const user = await this.prisma.user.findFirst({ where: { username: { equals: name, mode: "insensitive" } }, select: { id: true, username: true } });
@@ -227,23 +244,28 @@ export default class AliasService {
   }
 
   /**
-   * Attempt to reveal another player's alias. Requires forensics + socialEng skills.
-   * Returns true if successful.
+   * Attempt to reveal who is behind an alias, BY THE ALIAS NAME. Requires
+   * forensics + socialEng; a failed roll starts REVEAL_COOLDOWN_MS.
+   *
+   * It took a User.id, which the command found with resolveName — so a real
+   * username was accepted too, and "doesn't appear to have an alias" versus
+   * "skills insufficient" told anyone, free, which players were hiding.
+   * Only alias names now, and any other name gets one answer.
    */
   async attemptReveal(
     observerId: string,
-    targetUserId: string,
+    aliasName: string,
   ): Promise<{ success: boolean; message: string; realName?: string }> {
-    const alias = await this.prisma.playerAlias.findUnique({
-      where: { userId: targetUserId },
+    const alias = await this.prisma.playerAlias.findFirst({
+      where: { aliasName: { equals: aliasName, mode: "insensitive" }, isActive: true },
       include: { user: { select: { username: true } } },
     });
 
-    if (!alias || !alias.isActive) {
-      return {
-        success: false,
-        message: "That player doesn't appear to have an alias.",
-      };
+    if (!alias) {
+      return { success: false, message: `No one is going by the alias "${aliasName}".` };
+    }
+    if (alias.userId === observerId) {
+      return { success: false, message: "That alias is yours." };
     }
 
     if (alias.revealedBy.includes(observerId)) {
@@ -251,6 +273,13 @@ export default class AliasService {
         success: false,
         message: `You already know this is ${alias.user.username}.`,
       };
+    }
+
+    const cooldownKey = `${observerId}:${alias.id}`;
+    const waitUntil = this.revealCooldowns.get(cooldownKey) ?? 0;
+    if (waitUntil > Date.now()) {
+      const minutes = Math.ceil((waitUntil - Date.now()) / 60000);
+      return { success: false, message: `Your last lead on "${alias.aliasName}" went cold. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}.` };
     }
 
     // Skill check: forensics + socialEng vs threshold. They are COLUMNS: this
@@ -279,22 +308,24 @@ export default class AliasService {
 
     // Random element: 60% base chance + skill bonus
     const chance = Math.min(0.95, 0.6 + (combinedSkill - threshold) * 0.01);
-    if (Math.random() > chance) {
+    if (this.roll() > chance) {
+      const now = Date.now();
+      for (const [k, until] of this.revealCooldowns) if (until <= now) this.revealCooldowns.delete(k);
+      this.revealCooldowns.set(cooldownKey, now + REVEAL_COOLDOWN_MS);
       return {
         success: false,
-        message:
-          "Your investigation didn't uncover anything this time. Try again later.",
+        message: `Your investigation didn't uncover anything this time. Try again in ${REVEAL_COOLDOWN_MS / 60000} minutes.`,
       };
     }
 
     // Reveal successful
     await this.prisma.playerAlias.update({
-      where: { userId: targetUserId },
+      where: { id: alias.id },
       data: { revealedBy: { push: observerId } },
     });
 
     this.logger.info(
-      { observerId, targetUserId, aliasName: alias.aliasName },
+      { observerId, targetUserId: alias.userId, aliasName: alias.aliasName },
       "Alias revealed",
     );
     return {

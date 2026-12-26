@@ -23,6 +23,7 @@
  */
 import crypto from "crypto";
 import { db } from "../database/client";
+import logger from "../logger";
 
 /**
  * Reserved prefix for synthetic identities. `0.0.0.0/16` is "this network" —
@@ -77,18 +78,35 @@ function unusablePassword(): string {
  * `ipService.generateUniqueIP()`, which allocated from the PLAYER range and left
  * the default role — so an AI persona had a player-looking home IP and was
  * counted as a player by `adminApi/stats.ts`. Idempotent, and only ever narrows
- * a role to "npc", so it cannot demote a real account: the only callers are the
- * AI/NPC resolvers, reached solely via persona ids and NPC handles.
+ * a role to "npc". Reached ONLY through the synthetic id or email, which no
+ * real account can hold. It was also reached by USERNAME, and an AI-invented
+ * NPC handle is lowercased, so the handle `ghost` matched a real player named
+ * `ghost`: the NPC's posts were filed under that player and the player was
+ * demoted to npc (code review 2026-12-26, review 12).
  */
 async function normalizeRole(user: { id: string; role: string }): Promise<string> {
   if (user.role !== "npc") {
+    // Not fatal to the caller (the account still works), but not silent.
     await db.client.user
       .update({ where: { id: user.id }, data: { role: "npc" } })
-      .catch(() => {
-        /* non-critical — the account is still usable */
-      });
+      .catch((err) => logger.warn({ err, userId: user.id }, "aiUserIdentity: could not mark a synthetic account as npc"));
   }
   return user.id;
+}
+
+/**
+ * The username a new synthetic account takes: the name it wants, unless a
+ * real account or a player's alias already holds it, ignoring case — then its
+ * synthetic id, which no player name can be. Players address each other by
+ * name (`msg`, alias resolution), so an NPC sharing a player's name or alias
+ * would intercept them.
+ */
+async function freeSyntheticUsername(desired: string, fallback: string): Promise<string> {
+  const [user, alias] = await Promise.all([
+    db.client.user.findFirst({ where: { username: { equals: desired, mode: "insensitive" }, role: { not: "npc" } }, select: { id: true } }),
+    db.client.playerAlias.findFirst({ where: { aliasName: { equals: desired, mode: "insensitive" } }, select: { id: true } }),
+  ]);
+  return user || alias ? fallback : desired;
 }
 
 /**
@@ -125,16 +143,17 @@ export async function resolveAiPersonaUserId(
   const username = displayName ?? persona?.name ?? `AI_${personaId.slice(0, 8)}`;
 
   // A row may exist under the display name from an earlier code path that keyed
-  // on username rather than email.
-  const byUsername = await db.client.user.findUnique({
-    where: { username },
+  // on username rather than email — an NPC row only: a player of that name is
+  // somebody else (see normalizeRole).
+  const byUsername = await db.client.user.findFirst({
+    where: { username, role: "npc" },
     select: { id: true, role: true },
   });
-  if (byUsername) return normalizeRole(byUsername);
+  if (byUsername) return byUsername.id;
 
   return createSyntheticUser({
     id: legacyId,
-    username,
+    username: await freeSyntheticUsername(username, legacyId),
     email,
     ipKey: personaId,
     role: "npc",
@@ -163,15 +182,16 @@ export async function resolveNpcHandleUserId(handle: string): Promise<string> {
   });
   if (byEmail) return normalizeRole(byEmail);
 
-  const byUsername = await db.client.user.findUnique({
-    where: { username: handle },
+  // An NPC row only — a player named like the handle is somebody else.
+  const byUsername = await db.client.user.findFirst({
+    where: { username: handle, role: "npc" },
     select: { id: true, role: true },
   });
-  if (byUsername) return normalizeRole(byUsername);
+  if (byUsername) return byUsername.id;
 
   return createSyntheticUser({
     id: legacyId,
-    username: handle,
+    username: await freeSyntheticUsername(handle, legacyId),
     email,
     ipKey: `handle:${handle}`,
     role: "npc",
@@ -212,7 +232,8 @@ async function createSyntheticUser(input: {
         OR: [
           ...(input.id ? [{ id: input.id }] : []),
           { email: input.email },
-          { username: input.username },
+          // A race on the name: only another synthetic row is "already ours".
+          { username: input.username, role: "npc" },
         ],
       },
       select: { id: true },
