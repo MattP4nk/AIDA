@@ -252,9 +252,11 @@ class CommandProcessor {
       return { command: "", args: [], rawInput, isValid: false, error: planned.message };
     }
     const stages =
-      planned.kind === "pipeline" ? planned.plan.stages : [{ command: planned.command, args: planned.args }];
+      planned.kind === "pipeline"
+        ? planned.plan.stages
+        : [{ command: planned.command, args: planned.args, ...(planned.flags ? { flags: planned.flags } : {}) }];
 
-    for (const { command, args } of stages) {
+    for (const { command, args, flags } of stages) {
       if (!command) {
         return { command: "", args: [], rawInput, isValid: false, error: "Invalid command format" };
       }
@@ -269,7 +271,9 @@ class CommandProcessor {
       if (args.length > 100) {
         return { command, args, rawInput, isValid: false, error: "Too many arguments" };
       }
-      const argsValidation = validateArgs(args);
+      // A value flag's value (`--tags x`) is an argument too.
+      const flagValues = Object.values(flags ?? {}).filter((v): v is string => typeof v === "string");
+      const argsValidation = validateArgs([...args, ...flagValues]);
       if (!argsValidation.isValid) {
         return { command, args, rawInput, isValid: false, error: argsValidation.error || "Invalid arguments" };
       }
@@ -282,17 +286,20 @@ class CommandProcessor {
       if (!pathsValidation.isValid) {
         return { command: first.command, args: first.args, rawInput, isValid: false, error: pathsValidation.error || "Invalid file name" };
       }
-      return { command: first.command, args: first.args, rawInput, isValid: true, pipeline: planned.plan };
+      return { command: first.command, args: first.args, ...(first.flags ? { flags: first.flags } : {}), rawInput, isValid: true, pipeline: planned.plan };
     }
-    return { command: first.command, args: first.args, rawInput, isValid: true };
+    return { command: first.command, args: first.args, ...(first.flags ? { flags: first.flags } : {}), rawInput, isValid: true };
   }
 
   // ==================== COMMAND VALIDATION ====================
 
   /**
-   * Validate command against user permissions, rate limits, and game state
+   * Validate command against user permissions, rate limits, and game state.
+   * Private: it takes rate-limit slots and returns them in `slot` even on a
+   * refusal — executeCommand's settleLine gives them back. Another caller
+   * would leak them (sixth review 2026-12-26).
    */
-  public async validateCommand(
+  private async validateCommand(
     userId: string,
     parsedCommand: ParsedCommand,
     serverId?: string,
@@ -546,12 +553,15 @@ class CommandProcessor {
       // a pipeline ran, as if typed one by one. History keeps the LINE (one
       // entry, shown as typed — `history` printed `cat log | grep x > f` as
       // two unrelated commands and lost the file; code review 2026-12-25).
-      const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
+      const stages = parsedCommand.pipeline?.stages ?? [
+        { command: parsedCommand.command, args: parsedCommand.args, ...(parsedCommand.flags ? { flags: parsedCommand.flags } : {}) },
+      ];
       const records: Command[] = stages.map((stage) => ({
         id: this.generateCommandId(),
         userId,
         command: stage.command,
         args: stage.args,
+        ...(stage.flags ? { flags: stage.flags } : {}),
         timestamp: new Date(),
         rawInput: parsedCommand.rawInput,
         ...(serverId ? { serverId } : {}),
@@ -587,6 +597,8 @@ class CommandProcessor {
             result = await this.executePipeline(parsedCommand.pipeline, records, context, prepared.line, (n) => {
               if (n === 1) addLine();
               ledger.ran = n;
+              // Kept current as the line runs: `echo a | stats` counts itself.
+              this.syncStages(ledger);
             });
           }
         } else {
@@ -625,6 +637,20 @@ class CommandProcessor {
     }
   }
 
+  /** The commands a line is charged for — see settleLine. */
+  private chargedOf(ledger: LineLedger): Command[] {
+    return ledger.unknown ? [ledger.unknown] : ledger.records.slice(0, ledger.ran);
+  }
+
+  /**
+   * A pipeline's history entry lists the commands charged so far: as each
+   * starts (a `stats` inside the line counts what ran before it, and itself —
+   * sixth review 2026-12-26), and once more when the line settles.
+   */
+  private syncStages(ledger: LineLedger): void {
+    if (ledger.entry && ledger.records.length > 1) ledger.entry.stages = this.chargedOf(ledger).map((r) => r.command);
+  }
+
   /**
    * What a line costs, in ONE place (fifth review 2026-12-26 — five review
    * rounds each found a cost charged at one site and not another). A command
@@ -638,11 +664,11 @@ class CommandProcessor {
    * throw does not skip this: it runs in executeCommand's `finally`.
    */
   private settleLine(userId: string, ledger: LineLedger, clientIp: string | undefined): void {
-    const charged = ledger.unknown ? [ledger.unknown] : ledger.records.slice(0, ledger.ran);
+    const charged = this.chargedOf(ledger);
     if (ledger.slot && charged.length < ledger.slot.cost) {
       this.refundRateLimit(userId, { takenAt: ledger.slot.takenAt, cost: ledger.slot.cost - charged.length });
     }
-    if (ledger.entry && ledger.records.length > 1) ledger.entry.stages = charged.map((r) => r.command);
+    this.syncStages(ledger);
     for (const record of charged) {
       // Increment command counter (fire-and-forget)
       Promise.resolve()

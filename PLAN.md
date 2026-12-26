@@ -6640,6 +6640,41 @@ reported; 7 for B — msg values 2, msg without flags, forum search 3, admin bro
 ignoring flags, forum handler reading flags by position, msg's handler drifting to `slice(2)`), 0
 restore failures. Suite 122 ok / 0 fail (2728 checks, check-fixture-leaks clean); golden 23/0.
 
+### Phase 9 step 5 — sixth code review (2026-12-26)
+
+1 important finding, from the fifth review's B, plus one older bug of the same cause and 4 nits. A
+(settleLine) held on every path. Root cause: B gave value words one owner but left FLAGS with two
+— the splitter honoured a flag only before the text, and handlers searched all their arguments.
+Maintainer: "do all of it". Fix: flags get the same single owner.
+
+- **Flags are the splitter's.** `walkRawText` (one rule, over a `RawSource`: a typed line, or a
+  later pipeline stage's lexed words via `rawTextStage`) takes declared flags out into
+  `flags: Record<string, string | true>` on `ParsedCommand`, each `PipelinePlan` stage and each
+  `Command` record. A flag counts before the free text or in a run of flags ending the line (the
+  ChatDialog/MailDialog form `… --encrypt`); in the middle of the text it is a word. Flags may be
+  per subcommand (`FlagList` record, `"*"` default): forum `--proxy` only for scan/access, `--tags`
+  only for post; mail's `-e` only for send (report/read/delete/sent: none). A value flag's value
+  groups by quotes (finding 3) and goes through `validateArgs` with the arguments.
+- **Handlers read `command.flags` only:** handleMsg, handleMail (finding 2: `msg bob use -e to
+  encrypt` went encrypted as "use to encrypt" — pre-existing), handleForum (finding 1: `--tags x`
+  and `--proxy` vanished from replies/edits/reports/searches; a quoted `"--proxy"` title broke a
+  post — from the fifth review's normalization).
+- Finding 4: the syntax hint now says the as-is rule is for a line that STARTS with msg/mail/write.
+- Finding 5: `validateCommand` is private, documented as returning its slot to settleLine.
+- Finding 6: `syncStages` keeps a pipeline's history stages current as each stage starts (from
+  the same `chargedOf` rule settleLine uses), so `echo a | stats` counts itself.
+
+Harnesses: `verify-phase9-pipes` P1 (flags before / trailing / mid-text, forum per sub, quoted
+value, mail report, a later pipeline stage), P7 in-flight stats (`[2,3,1]`), flag-value validation;
+P8 now fails on any flag literal outside a `….flags[…]` read (10 reads, floor 6).
+`verify-command-data`: `msg … use -e to encrypt` in clear and whole; `… -e` at the end encrypts
+(control); a mail body mentioning `--encrypt` in clear.
+**11 controls RED** (msg handler searching args again — P8 names it; no trailing flags; flags
+anywhere in the text; forum flags for every sub; value not quote-grouped; no `"*"` default; later
+stages not walked; stages not synced; parseCommand / records dropping flags; flag values
+unvalidated), 0 restore failures. Suite 122 ok / 0 fail (2737 checks, check-fixture-leaks clean);
+golden 23/0; svelte-check 0 errors / 25 warnings (baseline).
+
 ---
 
 ## Effort summary

@@ -23,6 +23,7 @@
  * file written here) is deleted by deleteRegisteredUsers.
  */
 import "reflect-metadata";
+import type { RawTextLayout } from "../src/services/shell/lineSyntax";
 import { readdirSync, readFileSync } from "node:fs";
 import ts from "typescript";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
@@ -84,7 +85,7 @@ async function main() {
       && eq(args(`set x "hi there"`), ["x", `"hi`, `there"`]),
     show([args(`write notes.txt it's "quoted" here`), args(`calc "a" + 'b'`)]));
   check("raw text: value words follow the subcommand — forum post's title groups, its body does not; admin broadcast is all text after it",
-    eq(args(`forum post general "My title" body 'text' --tags a,b`), ["post", "general", "My title", "body", "'text'", "--tags", "a,b"])
+    eq(plan(`forum post general "My title" body 'text' --tags a,b`), { kind: "command", command: "forum", args: ["post", "general", "My title", "body", "'text'"], flags: { "--tags": "a,b" } })
       && eq(args(`forum reply general p1 hi "yes" 'no'`), ["reply", "general", "p1", "hi", `"yes"`, "'no'"])
       && eq(args(`admin broadcast 'cause it's down`), ["broadcast", "'cause", "it's", "down"])
       && eq(args(`admin kick "Bad Guy" 'cause spam'`), ["kick", "Bad Guy", "'cause", "spam'"])
@@ -92,21 +93,44 @@ async function main() {
     show([args(`forum post general "My title" body 'text' --tags a,b`), args(`admin kick "Bad Guy" 'cause spam'`)]));
   check("raw text: free text that STARTS with a double-quoted span — the dialogs' and the forum rules' form — has it unquoted, escapes read; words after it stay (was: kept its quotes and doubled backslashes)",
     // MailDialog's form: `\` → `\\`, `"` → `\"` inside the quotes.
-    eq(args(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), ["bob", `bs "x"`, String.raw`path C:\temp "q" y`, "--encrypt"])
+    eq(plan(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), { kind: "command", command: "mail", args: ["bob", `bs "x"`, String.raw`path C:\temp "q" y`], flags: { "--encrypt": true } })
       && eq(args(`forum post junction "meet at the gateway" "tonight, 10.10.10.1"`), ["post", "junction", "meet at the gateway", "tonight, 10.10.10.1"])
       && eq(args(`forum reply general p1 "yes" 'no'`), ["reply", "general", "p1", "yes", "'no'"])
-      && eq(args(`msg bob "hello there" --encrypt`), ["bob", "hello there", "--encrypt"]),
+      && eq(plan(`msg bob "hello there" --encrypt`), { kind: "command", command: "msg", args: ["bob", "hello there"], flags: { "--encrypt": true } }),
     show([args(String.raw`mail bob "bs \"x\"" "path C:\\temp \"q\" y" --encrypt`), args(`forum reply general p1 "yes" 'no'`)]));
-  check("raw text: a declared flag before the values counts as neither — the recipient, subject and title stay where the handler reads them (was: `msg -e bob \"hi\"` sent the quotes)",
-    eq(args(`msg -e bob "hello there"`), ["-e", "bob", "hello there"]) && eq(args(`mail -e bob "my subject" "the body"`), ["-e", "bob", "my subject", "the body"])
-      && eq(args(`forum post general --tags a,b "title" "body"`), ["post", "general", "--tags", "a,b", "title", "body"])
-      && eq(args(`msg bob "hi" -e`), ["bob", "hi", "-e"]) && eq(args(`msg bob I said -e is "fine"`), ["bob", "I", "said", "-e", "is", `"fine"`]),
-    show([args(`msg -e bob "hello there"`), args(`forum post general --tags a,b "title" "body"`)]));
+  const cut = (l: string) => { const p = plan(l); return p.kind === "command" ? { args: p.args, flags: p.flags ?? {} } : `<${p.kind}>`; };
+  check("raw text: a declared flag before the values is taken out into flags — the recipient, subject and title stay where the handler reads them (was: `msg -e bob \"hi\"` sent the quotes)",
+    eq(cut(`msg -e bob "hello there"`), { args: ["bob", "hello there"], flags: { "-e": true } })
+      && eq(cut(`mail -e bob "my subject" "the body"`), { args: ["bob", "my subject", "the body"], flags: { "-e": true } })
+      && eq(cut(`forum post general --tags a,b "title" "body"`), { args: ["post", "general", "title", "body"], flags: { "--tags": "a,b" } }),
+    show([cut(`msg -e bob "hello there"`), cut(`forum post general --tags a,b "title" "body"`)]));
+  check("…and in a run of flags that ENDS the line (the dialogs append --encrypt); in the middle of the text a flag is a word of it (sixth review: `msg bob use -e to encrypt` went encrypted as \"use to encrypt\")",
+    eq(cut(`msg bob "hi" -e`), { args: ["bob", "hi"], flags: { "-e": true } }) && eq(cut(`msg bob hi there --encrypt`), { args: ["bob", "hi", "there"], flags: { "--encrypt": true } })
+      && eq(cut(`msg bob use -e to encrypt`), { args: ["bob", "use", "-e", "to", "encrypt"], flags: {} })
+      && eq(cut(`msg bob I said -e is "fine"`), { args: ["bob", "I", "said", "-e", "is", `"fine"`], flags: {} }),
+    show([cut(`msg bob use -e to encrypt`), cut(`msg bob "hi" -e`)]));
+  check("forum flags are per subcommand: a reply, an edit, a search keep `--tags x` and `--proxy` as text; only post takes --tags, only scan/access take --proxy (sixth review)",
+    eq(cut(`forum reply junction p1 use --tags rdv to label posts`), { args: ["reply", "junction", "p1", "use", "--tags", "rdv", "to", "label", "posts"], flags: {} })
+      && eq(cut(`forum edit junction p1 now behind --proxy`), { args: ["edit", "junction", "p1", "now", "behind", "--proxy"], flags: {} })
+      && eq(cut(`forum --proxy access junction`), { args: ["access", "junction"], flags: { "--proxy": true } })
+      && eq(cut(`forum scan --proxy`), { args: ["scan"], flags: { "--proxy": true } })
+      && eq(cut(`forum post junction "--proxy" body`), { args: ["post", "junction", "--proxy", "body"], flags: {} }),
+    show([cut(`forum reply junction p1 use --tags rdv to label posts`), cut(`forum post junction "--proxy" body`)]));
+  check("a value flag's value is grouped by quotes like a value (sixth review: `--tags \"a b\"` split the post apart); mail's report keeps -e in its reason",
+    eq(cut(`forum post f --tags "a b" title body`), { args: ["post", "f", "title", "body"], flags: { "--tags": "a b" } })
+      && eq(cut(`mail report 5 spam -e`), { args: ["report", "5", "spam", "-e"], flags: {} }) && eq(cut(`mail bob s body -e`), { args: ["bob", "s", "body"], flags: { "-e": true } }),
+    show([cut(`forum post f --tags "a b" title body`), cut(`mail report 5 spam -e`)]));
+  {
+    const p = plan(`echo hi | msg bob there -e`);
+    const stage = p.kind === "pipeline" ? p.plan.stages[1] : undefined;
+    check("a raw-text command LATER in a pipeline gets the same flags (the lexer split it; the same walk takes them out)",
+      eq(stage, { command: "msg", args: ["bob", "there"], flags: { "-e": true } }), show(stage));
+  }
   check("…but not for an expression: `calc \"a\"` keeps its quotes, the engine's string; a single-quoted opening is free text as typed",
     eq(args(`calc "a"`), [`"a"`]) && eq(args(`set x "hi"`), ["x", `"hi"`]) && eq(args(`msg bob 'cause it's late`), ["bob", "'cause", "it's", "late"]),
     show([args(`calc "a"`), args(`set x "hi"`)]));
   check("raw text: a quote that does not close where a word ends is a character, even in a value word",
-    eq(L.splitRawText(`a "b c"d e"`), ["a", `"b`, `c"d`, `e"`]) && eq(args(`msg 'bob hi`), ["'bob", "hi"]), show(L.splitRawText(`a "b c"d e"`)));
+    eq(L.splitRawText(`a "b c"d e"`).argv, ["a", `"b`, `c"d`, `e"`]) && eq(args(`msg 'bob hi`), ["'bob", "hi"]), show(L.splitRawText(`a "b c"d e"`)));
   check("every raw-text command named in the decision is raw",
     ["msg", "dm", "message", "mail", "forum", "chat", "contact", "calc", "expr", "math", "set"].every((c) => L.RAW_TEXT_COMMANDS.has(c)));
   const syn = plan("grep it's notes.txt");
@@ -386,7 +410,13 @@ async function main() {
     };
     const p7ctx: any = { ...pctx, userId: uid, fileService: p7Fs,
       gameStateManager: { getSession: () => ({ userId: uid, currentServerId: "srv-p7", currentDirectory: "/" }) } };
-    const p7mods = ["p7ok", "p7refuse", "p7throw", "p7gate"];
+    const p7mods = ["p7ok", "p7refuse", "p7throw", "p7gate", "p7peek"];
+    // What `stats` would count at the moment this command runs.
+    let peeked = -1;
+    proc.commandMap.set("p7peek", { ...fakeModule, commands: new Set(["p7peek"]), execute: async () => {
+      peeked = ((proc.commandHistory.get(uid) ?? []) as any[]).reduce((n, c) => n + (c.stages ?? [c.command]).length, 0);
+      return { success: true, output: "peek", timestamp: new Date() };
+    } });
     proc.commandMap.set("p7ok", { ...fakeModule, commands: new Set(["p7ok"]), execute: async () => ({ success: true, output: "ok", timestamp: new Date() }) });
     proc.commandMap.set("p7refuse", { ...fakeModule, commands: new Set(["p7refuse"]),
       execute: async (cmd: any) => minigameRefusal(cmd) ?? { success: true, output: "played", timestamp: new Date() } });
@@ -443,6 +473,16 @@ async function main() {
       for (const r of rows) console.log(`    ${r}`);
       check("for every line above, slots spent, audit rows, commandsExecuted and stats stages all equal the commands that ran, and history holds the line exactly when one did",
         allOk, rows.filter((r) => r.startsWith("BAD")).join(" | "));
+      const seen: number[] = [];
+      for (const line of ["echo a | p7peek | wc -l", "echo a | echo b | p7peek", "p7peek"]) {
+        proc.rateLimitMap.delete(uid);
+        proc.commandHistory.delete(uid);
+        peeked = -1;
+        await proc.executeCommand(uid, proc.parseCommand(uid, line), {});
+        seen.push(peeked);
+      }
+      check("while a pipeline runs, its history entry lists the commands started so far — a `stats` in the line counts them and itself (sixth review: it counted the line as its first command)",
+        eq(seen, [2, 3, 1]), show(seen));
     } finally {
       proc.validateAfterRateLimit = saved.validate;
       proc.buildCommandContext = saved.build;
@@ -452,6 +492,14 @@ async function main() {
       proc.rateLimitMap.delete(uid);
       proc.commandHistory.delete(uid);
     }
+  }
+
+  {
+    const long = "a".repeat(501);
+    const asValue = proc.parseCommand("u-flagv", `forum post f --tags ${long} t b`);
+    const asArg = proc.parseCommand("u-flagv", `forum post f t ${long}`);
+    check("a flag's value is validated like an argument: a 501-character --tags is refused, as a 501-character word is (the splitter takes it out of args)",
+      asValue.isValid === false && /too long/.test(asValue.error ?? "") && asArg.isValid === false, show([asValue.error, asArg.error]));
   }
 
   console.log("\nP3c — rate limit: when a multi-command line can retry");
@@ -580,7 +628,26 @@ async function main() {
       return out;
     };
     const subsOf = (f: string, m: ts.MethodDeclaration) => [...m.getText(fileOf(f).sf).matchAll(/subCommand === "([\w.]+)"/g)].map((x) => x[1]!);
-    const flagsOf = (f: string, m: ts.MethodDeclaration) => [...m.getText(fileOf(f).sf).matchAll(/"(-{1,2}[a-z][a-z-]*)"/g)].map((x) => x[1]!);
+    /**
+     * Every flag literal in the method: read through `….flags[…]` (the
+     * splitter's), or anywhere else — a handler searching its own arguments
+     * for a flag (sixth review 2026-12-26: `-e` taken out of a message).
+     */
+    const flagsOf = (f: string, m: ts.MethodDeclaration) => {
+      const viaFlags: string[] = [];
+      const elsewhere: string[] = [];
+      m.forEachChild(function visit(n) {
+        if (ts.isStringLiteral(n) && /^-{1,2}[a-z][a-z-]*$/.test(n.text)) {
+          const p = n.parent;
+          const ok = ts.isElementAccessExpression(p) && p.argumentExpression === n && /\bflags$/.test(p.expression.getText(fileOf(f).sf).replace(/\?$/, ""));
+          (ok ? viaFlags : elsewhere).push(n.text);
+        }
+        n.forEachChild(visit);
+      });
+      return { viaFlags, elsewhere };
+    };
+    const declaredOf = (list: RawTextLayout["flags"]): string[] =>
+      !list ? [] : Array.isArray(list) ? [...(list as readonly string[])] : Object.values(list as Record<string, readonly string[]>).flat();
     const dispatched = (f: string, cmd: string) => {
       const after = fileOf(f).text.split(`case "${cmd}":`)[1];
       return after ? /this\.(\w+)\(/.exec(after)?.[1] : undefined;
@@ -608,6 +675,7 @@ async function main() {
     ];
     const problems: string[] = [];
     let siteCount = 0;
+    let flagLiterals = 0;
     const flagsSeen = new Map<string, Set<string>>();
     for (const e of entries) {
       const where = `${e.cmd}${e.sub ? ` ${e.sub}` : ""} (${e.method})`;
@@ -628,20 +696,23 @@ async function main() {
         if (Number.isFinite(declared) && here.length === 0 && !e.bySub) problems.push(`${label}: declares free text from ${declared}, the handler joins none`);
         for (const s of here) if (s.index !== declared) problems.push(`${label}: declares free text from ${declared}, the handler joins from ${s.index}`);
       }
-      const declaredFlags = new Set([...(L.RAW_TEXT_COMMANDS.get(e.cmd)!.flags ?? []), ...(L.RAW_TEXT_COMMANDS.get(e.cmd)!.valueFlags ?? [])]);
-      for (const f of flagsOf(e.file, m)) {
+      const declaredFlags = new Set([...declaredOf(L.RAW_TEXT_COMMANDS.get(e.cmd)!.flags), ...declaredOf(L.RAW_TEXT_COMMANDS.get(e.cmd)!.valueFlags)]);
+      const { viaFlags, elsewhere } = flagsOf(e.file, m);
+      for (const f of elsewhere) problems.push(`${where}: "${f}" appears outside a \`.flags[…]\` read — flags are the splitter's; read command.flags`);
+      flagLiterals += viaFlags.length;
+      for (const f of viaFlags) {
         if (!declaredFlags.has(f)) problems.push(`${where}: the handler reads the flag ${f}, the layout does not declare it`);
         (flagsSeen.get(e.cmd) ?? flagsSeen.set(e.cmd, new Set()).get(e.cmd)!).add(f);
       }
     }
     for (const [cmd, l] of L.RAW_TEXT_COMMANDS) {
       if (!entries.some((e) => e.cmd === cmd)) problems.push(`${cmd}: in RAW_TEXT_COMMANDS, not checked here — add its handler`);
-      for (const f of [...(l.flags ?? []), ...(l.valueFlags ?? [])]) if (!flagsSeen.get(cmd)?.has(f)) problems.push(`${cmd}: declares the flag ${f}, no handler reads it`);
+      for (const f of [...declaredOf(l.flags), ...declaredOf(l.valueFlags)]) if (!flagsSeen.get(cmd)?.has(f)) problems.push(`${cmd}: declares the flag ${f}, no handler reads it`);
     }
     const adminSubs = entries.filter((e) => e.cmd === "admin").length;
     check(`each raw-text handler slices its free text where its layout says, and reads only declared flags (${entries.length} handlers, ${adminSubs} of them admin subcommands)`,
       // Floors, so a parse that finds nothing cannot pass: 20 free-text sites as of 2026-12-26.
-      problems.length === 0 && adminSubs >= 10 && siteCount >= 20, problems.join(" | ") || `admin subcommands ${adminSubs}, free-text sites ${siteCount}`);
+      problems.length === 0 && adminSubs >= 10 && siteCount >= 20 && flagLiterals >= 6, problems.join(" | ") || `admin subcommands ${adminSubs}, free-text sites ${siteCount}, flag reads ${flagLiterals}`);
   }
 
   // ── P5 / P6 ──

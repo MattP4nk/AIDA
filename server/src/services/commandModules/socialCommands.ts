@@ -156,11 +156,11 @@ export class SocialCommandsModule implements CommandModule {
     context: CommandContext,
   ): Promise<CommandResult> {
     const { userId } = context;
-    const args = command.args || [];
-    const encrypt = args.includes("--encrypt") || args.includes("-e");
-    const filteredArgs = args.filter(
-      (a: string) => a !== "--encrypt" && a !== "-e",
-    );
+    // Flags come from the line splitter (lineSyntax RAW_TEXT_COMMANDS), never
+    // from args: searching args took `-e` out of the middle of a message and
+    // sent it encrypted (sixth review 2026-12-26).
+    const encrypt = Boolean(command.flags?.["-e"] || command.flags?.["--encrypt"]);
+    const filteredArgs = command.args || [];
     const recipientUsername = filteredArgs[0];
     const content = filteredArgs.slice(1).join(" ");
 
@@ -339,14 +339,12 @@ export class SocialCommandsModule implements CommandModule {
     // Default: Send mail
     // Usage: mail <username> <subject> <message> [--encrypt|-e]
     // A quoted username (`mail "The Architect" …`) arrives as one argument,
-    // quotes removed: lineSyntax splitRawText follows mail's declared layout.
-    // (This re-parsed the joined arguments for quotes itself — a second
-    // parser that disagreed with the first; fifth review 2026-12-26.)
-    const args = command.args || [];
-    const encrypt = args.includes("--encrypt") || args.includes("-e");
-    const filteredArgs = args.filter(
-      (a: string) => a !== "--encrypt" && a !== "-e",
-    );
+    // quotes removed, and the flags apart in command.flags: lineSyntax
+    // splitRawText follows mail's declared layout. (This re-parsed the joined
+    // arguments for quotes itself, and searched them for `-e` — second
+    // parsers that disagreed with the first; fifth and sixth reviews.)
+    const encrypt = Boolean(command.flags?.["-e"] || command.flags?.["--encrypt"]);
+    const filteredArgs = command.args || [];
     const recipientUsername = filteredArgs[0];
     const subject = filteredArgs[1];
     const content = filteredArgs.slice(2).join(" ");
@@ -521,18 +519,14 @@ export class SocialCommandsModule implements CommandModule {
     context: CommandContext,
   ): Promise<CommandResult> {
     const { userId } = context;
-    // Flags may stand anywhere (lineSyntax RAW_TEXT_COMMANDS' forum layout):
-    // take them out first, so every position below is a real one. Read by
-    // position, `forum post f --tags a,b "title" text` was titled "--tags"
-    // and `forum --proxy access f` ran the subcommand "--proxy" (fifth
-    // review 2026-12-26).
-    const useProxy = command.args.includes("--proxy");
-    const tagsIndex = command.args.indexOf("--tags");
-    const tagsValue = tagsIndex !== -1 ? command.args[tagsIndex + 1] : undefined;
-    command = {
-      ...command,
-      args: command.args.filter((a, i) => a !== "--proxy" && (tagsIndex === -1 || (i !== tagsIndex && i !== tagsIndex + 1))),
-    };
+    // Flags come from the line splitter, apart from args (lineSyntax
+    // RAW_TEXT_COMMANDS' forum layout: --proxy for scan/access, --tags for
+    // post), so every position below is a real one and a reply's text keeps
+    // its words. Searched for here, `--tags x` vanished from any subcommand's
+    // text (sixth review 2026-12-26).
+    const useProxy = command.flags?.["--proxy"] === true;
+    const tagsFlag = command.flags?.["--tags"];
+    const tagsValue = typeof tagsFlag === "string" && tagsFlag !== "" ? tagsFlag : undefined;
     const subCommand = command.args[0]?.toLowerCase();
 
     const forumService = forumsSvc();

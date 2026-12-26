@@ -240,6 +240,23 @@ async function main() {
     const mailed = await run(a, "mail", b.name, `subj-${tag}`, secret, "--encrypt");
     check("an encrypted `mail` succeeds", mailed.success === true, replyText(mailed).slice(0, 80));
 
+    // Flags are the line splitter's (lineSyntax RAW_TEXT_COMMANDS): one before
+    // the text or ending the line counts; in the middle it is a word. The
+    // handlers searched their arguments, so `msg bob use -e to encrypt` went
+    // encrypted as "use to encrypt" (sixth review 2026-12-26).
+    const lastFromA = () => prisma.message.findFirst({ where: { senderId: a.id, recipientId: b.id }, orderBy: { timestamp: "desc" }, select: { content: true, isEncrypted: true, subject: true } });
+    await run(a, `msg ${b.name} use -e to encrypt ${tag}`);
+    const midFlag = await lastFromA();
+    check("`msg <user> use -e to encrypt` sends all of it, in clear (was: encrypted, \"use to encrypt\")",
+      midFlag?.content === `use -e to encrypt ${tag}` && midFlag.isEncrypted === false, JSON.stringify(midFlag));
+    await run(a, `msg ${b.name} hush ${tag} -e`);
+    const endFlag = await lastFromA();
+    check("CONTROL: `msg <user> <text> -e` — the flag ending the line — still encrypts", endFlag?.isEncrypted === true && endFlag.content !== `hush ${tag}`, JSON.stringify(endFlag));
+    await run(a, `mail ${b.name} "midsubj-${tag}" "a body" that says --encrypt is off`);
+    const midMail = await lastFromA();
+    check("a mail body that mentions --encrypt is sent in clear, word kept",
+      midMail?.subject === `midsubj-${tag}` && midMail.isEncrypted === false && midMail.content === "a body that says --encrypt is off", JSON.stringify(midMail));
+
     const inbox = await run(b, "inbox");
     const inMail = inbox.data?.messages?.find((x) => x.subject === `subj-${tag}`);
     check("the recipient's `inbox` lists it", !!inMail, `${inbox.data?.messages?.length ?? 0} messages`);

@@ -101,9 +101,16 @@ naive shell implementation wrong.
 `RAW_TEXT_COMMANDS`, maintainer's "keep literal" decision). `splitRawText` splits on whitespace;
 quotes of either kind group only the command's first VALUE words (recipient, file name, subject),
 and the FREE TEXT after them keeps every character. Each command's `RawTextLayout` declares its
-value-word count (by subcommand where it varies), the flags its handler drops (`-e`/`--encrypt`,
-forum's `--proxy` and `--tags <value>` — they stand anywhere and count as neither), and whether its
-text is an expression; `verify-phase9-pipes` P8 reads every handler and fails on drift. So:
+value-word count (by subcommand where it varies), its flags (by subcommand where they vary:
+`-e`/`--encrypt` for msg and mail's send, forum's `--proxy` for scan/access and `--tags <value>` for
+post), and whether its text is an expression. Flags are the SPLITTER's: it takes them out of the
+arguments into `Command.flags`, and handlers read only that (sixth review 2026-12-26 — handlers
+that searched their arguments took `-e` out of the middle of a message and sent it encrypted). A
+flag counts before the free text, or in a run of flags that ends the line (the dialogs append
+`--encrypt`); in the middle of the text it is a word (`msg bob use -e to encrypt`). A value flag's
+value groups by quotes. A raw-text command later in a pipeline gets the same walk over its lexed
+words. `verify-phase9-pipes` P8 reads every handler and fails on drift, or on a flag literal
+anywhere but a `….flags[…]` read. So:
 `msg bob I can't, won't do it` sends exactly that. The lexer paired those apostrophes and removed
 them (fourth review 2026-12-25). Inside `"…"` a backslash escapes `"` and `\`. Free text that
 STARTS with a `"…"` span has it unquoted — the form `MailDialog` / `ForumDialog` send and the forum

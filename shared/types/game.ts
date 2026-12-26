@@ -32,11 +32,19 @@ export interface Command {
    * for a single command, which is just `command`.
    */
   stages?: string[];
+  /**
+   * A raw-text command's flags (`msg -e bob hi`), taken out of `args` by the
+   * line splitter (server shell/lineSyntax.ts splitRawText): `true`, or a
+   * value flag's value. A handler reads its flags here, never in `args`.
+   */
+  flags?: Record<string, string | true>;
 }
 
 export interface ParsedCommand {
   command: string;
   args: string[];
+  /** See Command.flags. */
+  flags?: Record<string, string | true>;
   rawInput: string;
   isValid: boolean;
   error?: string;
@@ -50,7 +58,8 @@ export interface ParsedCommand {
 
 /** One line's pipeline: its stages in order, and where its input and output go. */
 export interface PipelinePlan {
-  stages: { command: string; args: string[] }[];
+  /** A raw-text stage's `flags`: see Command.flags. */
+  stages: { command: string; args: string[]; flags?: Record<string, string | true> }[];
   /** `< path`, as typed — the first stage's stdin. */
   stdinPath?: string;
   /** `> path` (append false) or `>> path` (append true), as typed — the last stage's stdout. */

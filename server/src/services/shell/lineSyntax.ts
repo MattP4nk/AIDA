@@ -17,12 +17,20 @@
 import { parse, tokenize, wordText, ShellParseError, type CommandNode } from "../../../../shared/shell";
 import type { PipelinePlan } from "../../../../shared/types";
 
+/** Flags by subcommand (`{ post: ["--tags"] }`, `"*"` for any other), or the same for all. */
+type FlagList = readonly string[] | Readonly<Record<string, readonly string[]>>;
+
 /**
  * How one raw-text command's handler reads its arguments — declared here, in
  * one place, so the splitter follows the handler instead of guessing (fifth
  * review 2026-12-26: each guess missed a case — the last, a flag before the
  * recipient). verify-phase9-pipes reads every handler's source and fails if
  * one drifts from its layout.
+ *
+ * Flags are the splitter's alone (sixth review 2026-12-26): it takes them out
+ * of the arguments and hands them over as `Command.flags`, and a handler
+ * reads only that — handlers that searched their arguments removed `-e` and
+ * `--tags x` from the middle of a message.
  */
 export interface RawTextLayout {
   /**
@@ -33,10 +41,15 @@ export interface RawTextLayout {
    * free text.
    */
   values: number | ((sub: string) => number);
-  /** Flags the handler drops wherever they stand (`msg -e bob hi`). Never a value, never text. */
-  flags?: readonly string[];
-  /** Flags whose next word is their value (`forum post f --tags a,b "title" text`). */
-  valueFlags?: readonly string[];
+  /**
+   * Flags with no value. One counts before the free text (`msg -e bob hi`) or
+   * in a run of flags that ENDS the line (`msg bob hi -e` — the chat and mail
+   * dialogs append `--encrypt`); in the middle of the text it is a word of it
+   * (`msg bob use -e to encrypt`).
+   */
+  flags?: FlagList;
+  /** Flags whose next word is their value, quotes grouping it (`forum post f --tags "a b" title text`). */
+  valueFlags?: FlagList;
   /** The free text is an expression: its quotes are the expression engine's (`"a"` is a string). */
   expression?: true;
 }
@@ -62,8 +75,9 @@ export const RAW_TEXT_COMMANDS: ReadonlyMap<string, RawTextLayout> = new Map<str
   ["msg", { values: 1, flags: ENCRYPT_FLAGS }], // <user> <text> [-e]
   ["dm", { values: 1, flags: ENCRYPT_FLAGS }],
   ["message", { values: 1, flags: ENCRYPT_FLAGS }],
-  ["mail", { values: 2, flags: ENCRYPT_FLAGS }], // <user> <subject> <text> [-e]; report <id> <reason>
-  ["forum", { values: (sub) => FORUM_VALUE_WORDS[sub] ?? ALL, flags: ["--proxy"], valueFlags: ["--tags"] }],
+  // <user> <subject> <text> [-e]; report <id> <reason> takes no flag
+  ["mail", { values: 2, flags: { "*": ENCRYPT_FLAGS, report: [], read: [], delete: [], sent: [] } }],
+  ["forum", { values: (sub) => FORUM_VALUE_WORDS[sub] ?? ALL, flags: { scan: ["--proxy"], access: ["--proxy"] }, valueFlags: { post: ["--tags"] } }],
   ["chat", { values: ALL }], ["contact", { values: ALL }], // subcommands and ids only
   ["key.contact", { values: 0 }], // all of it is the message
   ["admin", { values: (sub) => (sub === "broadcast" ? 1 : sub === "kick" || sub === "ban" ? 2 : ALL) }],
@@ -76,8 +90,11 @@ export const RAW_TEXT_COMMANDS: ReadonlyMap<string, RawTextLayout> = new Map<str
 export const CHAINING_NOT_YET =
   "Chaining commands with ;, &&, || or & isn't available yet. Run them one at a time.";
 
+/** A raw-text command's flags: `true`, or a value flag's value. */
+export type CommandFlags = Record<string, string | true>;
+
 export type LinePlan =
-  | { kind: "command"; command: string; args: string[] }
+  | { kind: "command"; command: string; args: string[]; flags?: CommandFlags }
   | { kind: "pipeline"; plan: PipelinePlan }
   | { kind: "error"; message: string };
 
@@ -114,9 +131,10 @@ function quotedSpan(line: string, i: number): { text: string; end: number } | nu
  * command name and its VALUE words a quoted span — ' or " — that starts a
  * word and closes where a word ends is one word, quotes removed: `write 'my
  * notes.txt' don't forget` names `my notes.txt`. Any other quote is a
- * character. The layout's flags (and a value flag's value) stand as typed
- * wherever they come before the text, and count as neither: `msg -e bob
- * "hi there"` has bob as the recipient and "hi there" as the text.
+ * character. The layout's flags (a value flag with its value) are taken out
+ * into `flags` — before the text, or in a run that ends the line — and count
+ * as neither: `msg -e bob "hi there"` has bob as the recipient, "hi there" as
+ * the text and `-e` set; `msg bob use -e to encrypt` sends all five words.
  *
  * FREE TEXT after the value words keeps every character — quotes,
  * apostrophes, backslashes: `msg bob 'cause the admins' logs` sends exactly
@@ -124,71 +142,154 @@ function quotedSpan(line: string, i: number): { text: string; end: number } | nu
  * quotes. One exception, the form the client's dialogs send and the forum
  * rules teach (`mail bob "subject" "body"`, `forum post junction "title"
  * "text"`): free text that STARTS with a double-quoted span has that span
- * unquoted, its escapes read; the words after it stay as typed (`--encrypt`).
+ * unquoted, its escapes read; the words after it stay as typed.
  * Not for an `expression` layout, whose engine reads the quotes as a string.
  */
-export function splitRawText(line: string): string[] {
+export function splitRawText(line: string): { argv: string[]; flags: CommandFlags } {
+  return walkRawText(lineSource(line));
+}
+
+/**
+ * A raw-text command that is a LATER pipeline stage (`echo hi | msg bob -e`):
+ * the shell lexer already split and unquoted its words. The same walk takes
+ * its flags out, so a handler sees the same shape wherever the command stood.
+ */
+export function rawTextStage(command: string, args: string[]): { args: string[]; flags?: CommandFlags } {
+  const { argv, flags } = walkRawText(wordsSource([command, ...args]));
+  return { args: argv.slice(1), ...(Object.keys(flags).length > 0 ? { flags } : {}) };
+}
+
+/**
+ * Where walkRawText reads words from. Positions are opaque to the walk: a
+ * character index in a typed line, a word index in lexed words.
+ */
+interface RawSource {
+  length: number;
+  /** The next word's start at or after `pos`. */
+  skip(pos: number): number;
+  /** The end of the bare (whitespace-delimited) word at `pos`. */
+  end(pos: number): number;
+  text(from: number, to: number): string;
+  /** A quoted span opening at `pos` (only `"` when doubleOnly), or null. */
+  quoted(pos: number, doubleOnly: boolean): { text: string; end: number } | null;
+}
+
+function lineSource(line: string): RawSource {
+  return {
+    length: line.length,
+    skip: (pos) => {
+      while (pos < line.length && /\s/.test(line[pos]!)) pos++;
+      return pos;
+    },
+    end: (pos) => {
+      while (pos < line.length && !/\s/.test(line[pos]!)) pos++;
+      return pos;
+    },
+    text: (from, to) => line.slice(from, to),
+    quoted: (pos, doubleOnly) => (line[pos] === '"' || (!doubleOnly && line[pos] === "'") ? quotedSpan(line, pos) : null),
+  };
+}
+
+/** Lexed words: each one a word, already unquoted. */
+function wordsSource(words: string[]): RawSource {
+  return { length: words.length, skip: (pos) => pos, end: (pos) => pos + 1, text: (from) => words[from]!, quoted: () => null };
+}
+
+/** The rule itself, once — see splitRawText. */
+function walkRawText(src: RawSource): { argv: string[]; flags: CommandFlags } {
   const words: string[] = [];
-  const firstWord = line.trimStart().split(/\s+/, 1)[0]!.toLowerCase();
-  const layout = RAW_TEXT_COMMANDS.get(firstWord);
+  const flags: CommandFlags = {};
+  const start0 = src.skip(0);
+  const layout = start0 < src.length ? RAW_TEXT_COMMANDS.get(src.text(start0, src.end(start0)).toLowerCase()) : undefined;
   /** Arguments that are values (flags and their values not counted), so far. */
   let valuesSeen = 0;
   let firstValue: string | undefined;
   let freeTextStarted = false;
-  let flagValueNext = false;
   const valueWords = (): number => {
     if (!layout) return ALL;
     return typeof layout.values === "number" ? layout.values : layout.values((firstValue ?? "").toLowerCase());
   };
-  let i = 0;
-  while (i < line.length) {
-    while (i < line.length && /\s/.test(line[i]!)) i++;
-    if (i >= line.length) break;
-    let j = i;
-    while (j < line.length && !/\s/.test(line[j]!)) j++;
-    const bare = line.slice(i, j);
-    const isCommand = words.length === 0;
-
-    // A flag, or a flag's value: as typed, and not a value or the text's start.
-    if (!isCommand && !freeTextStarted && (flagValueNext || layout?.flags?.includes(bare) || layout?.valueFlags?.includes(bare))) {
-      flagValueNext = !flagValueNext && (layout?.valueFlags?.includes(bare) ?? false);
-      words.push(bare);
-      i = j;
-      continue;
+  /** The flags of `list` for the subcommand — or, before it is known, of any subcommand. */
+  const flagsIn = (list: FlagList | undefined): readonly string[] => {
+    if (!list) return [];
+    if (Array.isArray(list)) return list as readonly string[];
+    const bySub = list as Readonly<Record<string, readonly string[]>>;
+    return firstValue === undefined ? Object.values(bySub).flat() : bySub[firstValue.toLowerCase()] ?? bySub["*"] ?? [];
+  };
+  /** One flag at `pos`, with its value if it takes one (quotes group it); null when the word is not a flag. */
+  const flagAt = (pos: number): { name: string; value: string | true; end: number } | null => {
+    const name = src.text(pos, src.end(pos));
+    if (flagsIn(layout?.flags).includes(name)) return { name, value: true, end: src.end(pos) };
+    if (!flagsIn(layout?.valueFlags).includes(name)) return null;
+    const at = src.skip(src.end(pos));
+    if (at >= src.length) return { name, value: "", end: at };
+    const v = src.quoted(at, false) ?? { text: src.text(at, src.end(at)), end: src.end(at) };
+    return { name, value: v.text, end: v.end };
+  };
+  /** The flags from `pos` to the end, if that is all there is. */
+  const trailingFlags = (pos: number): CommandFlags | null => {
+    const found: CommandFlags = {};
+    while (pos < src.length) {
+      const f = flagAt(pos);
+      if (!f) return null;
+      found[f.name] = f.value;
+      pos = src.skip(f.end);
     }
-    const q = line[i];
-    const isValue = isCommand || valuesSeen < valueWords();
-    const opensFreeText = !isValue && !freeTextStarted && q === '"' && !layout?.expression;
-    if (!isValue) freeTextStarted = true;
-    let word = bare;
-    let end = j;
-    if ((isValue && (q === '"' || q === "'")) || opensFreeText) {
-      const span = quotedSpan(line, i);
-      if (span) {
-        word = span.text;
-        end = span.end;
+    return found;
+  };
+
+  let i = 0;
+  while (i < src.length) {
+    i = src.skip(i);
+    if (i >= src.length) break;
+    const isCommand = words.length === 0;
+    if (!isCommand) {
+      // A flag before the text; or, in the text, a run of flags ending the line.
+      if (!freeTextStarted) {
+        const f = flagAt(i);
+        if (f) {
+          flags[f.name] = f.value;
+          i = f.end;
+          continue;
+        }
+      } else {
+        const tail = trailingFlags(i);
+        if (tail) {
+          Object.assign(flags, tail);
+          break;
+        }
       }
     }
+    const isValue = isCommand || valuesSeen < valueWords();
+    const opensFreeText = !isValue && !freeTextStarted && !layout?.expression;
+    const span = isValue ? src.quoted(i, false) : opensFreeText ? src.quoted(i, true) : null;
+    const word = span ? span.text : src.text(i, src.end(i));
+    i = span ? span.end : src.end(i);
+    if (!isValue) freeTextStarted = true;
     words.push(word);
     if (!isCommand && isValue) {
       if (valuesSeen === 0) firstValue = word;
       valuesSeen++;
     }
-    i = end;
   }
-  return words;
+  return { argv: words, flags };
 }
 
-/** A raw-text line as a command: splitRawText's words. */
+/** A raw-text line as a command: splitRawText's words, and its flags apart. */
 function rawText(trimmed: string): LinePlan {
-  const parts = splitRawText(trimmed);
-  return { kind: "command", command: (parts[0] ?? "").toLowerCase(), args: parts.slice(1) };
+  const { argv, flags } = splitRawText(trimmed);
+  return {
+    kind: "command",
+    command: (argv[0] ?? "").toLowerCase(),
+    args: argv.slice(1),
+    ...(Object.keys(flags).length > 0 ? { flags } : {}),
+  };
 }
 
 function syntaxMessage(err: ShellParseError): string {
   const what = err.message.charAt(0).toLowerCase() + err.message.slice(1);
   const hint = /quote/.test(err.message)
-    ? " A ' or \" starts a quoted text that must be closed. To type an apostrophe here, write it\\'s or wrap the words in double quotes. (In a message — msg, mail, write and the like — type it as is.)"
+    ? " A ' or \" starts a quoted text that must be closed. To type an apostrophe here, write it\\'s or wrap the words in double quotes. (A line that STARTS with msg, mail, write and the like takes it as is.)"
     : "";
   return `syntax error: ${what} (column ${err.column + 1}).${hint}`;
 }
@@ -214,7 +315,12 @@ export function planLine(trimmed: string): LinePlan {
   }
 
   const plan: PipelinePlan = {
-    stages: stages.map((s, i) => ({ command: names[i]!.toLowerCase(), args: s.words.slice(1).map(wordText) })),
+    stages: stages.map((s, i) => {
+      const command = names[i]!.toLowerCase();
+      const args = s.words.slice(1).map(wordText);
+      // A raw-text command later in the line: its flags as if it began one.
+      return RAW_TEXT_COMMANDS.has(command) ? { command, ...rawTextStage(command, args) } : { command, args };
+    }),
   };
   for (let i = 0; i < stages.length; i++) {
     for (const r of stages[i]!.redirects) {
