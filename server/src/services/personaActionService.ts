@@ -188,13 +188,14 @@ Respond ONLY with JSON:
 
       // Use agent loop so AI can query DB and create entities
       const expectedFormat = '{ "action": "issue_mission|create_story_arc|send_message|forum_post|trigger_event|none", "reason": "string", "details": {}, "target": "string" }';
-      const { runAgentLoop } = await import("./aiAgentTools");
+      const { runAgentLoop, WORLD_BUILDER_TOOLS } = await import("./aiAgentTools");
       const agentPrompt = prompt + `\n\nYour final response MUST be JSON:\n${expectedFormat}`;
 
       // Try agent loop first, then fall back to safeAI
       let responseText: string | null = null;
       try {
-        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6);
+        // The director is the Architect (the game_master persona): it may build servers.
+        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6, WORLD_BUILDER_TOOLS);
       } catch { /* fall through to safeAI */ }
 
       // If agent loop produced a response, validate it directly
@@ -333,13 +334,15 @@ Respond ONLY with JSON:
 
       // Use agent loop so AI can query DB and create entities
       const expectedFormat = '{ "action": "issue_mission|create_story_arc|send_message|forum_post|trigger_event|none", "reason": "string", "details": {}, "target": "string" }';
-      const { runAgentLoop } = await import("./aiAgentTools");
+      const { runAgentLoop, WORLD_BUILDER_TOOLS } = await import("./aiAgentTools");
       const agentPrompt = prompt + `\n\nYour final response MUST be JSON:\n${expectedFormat}`;
 
       // Try agent loop first, then fall back to safeAI
       let responseText: string | null = null;
       try {
-        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6);
+        // AIDA and the faction leaders may build servers; a persona of any other type may not.
+        const builds = persona.type === "aida" || persona.type === "faction_leader";
+        responseText = await runAgentLoop("persona", this.aiService, this.prisma, persona.systemPrompt, agentPrompt, this.logger, 6, builds ? WORLD_BUILDER_TOOLS : []);
       } catch { /* fall through to safeAI */ }
 
       const knowledgeIds = knowledge.map(k => k.id);

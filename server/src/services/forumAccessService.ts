@@ -12,6 +12,7 @@ import type { GameIO } from "../sockets/types";
 import type { Logger } from "pino";
 import { safeExecute } from "../utils/safeExecute";
 import { forumHandle } from "../utils/forumHandle";
+import { GameError, NotFoundError, AuthorizationError, ValidationError } from "../../../shared/types";
 import { KEY_FRAGMENT_SERVICE, LOGGER, REPUTATION_ENGINE, SOCKET_IO } from "../di/tokens";
 import type { ReputationEngine } from "./reputationEngine";
 
@@ -185,10 +186,10 @@ export class ForumAccessService extends EventEmitter {
    */
   public async assertCanEnter(userId: string, forumId: string, method = "direct_access"): Promise<Forum> {
     const forum = await prisma.forum.findUnique({ where: { id: forumId } });
-    if (!forum) throw new Error("Forum not found");
+    if (!forum) throw new NotFoundError("Forum not found");
     const proxied = (await this.getProxyStatus(userId)).connected;
     const verdict = await this.checkEntry(userId, forum, proxied);
-    if (!verdict.ok) throw new Error(verdict.reason);
+    if (!verdict.ok) throw new AuthorizationError(verdict.reason);
     if (!verdict.discovered) await this.discoverForum(userId, forumId, method);
     return forum;
   }
@@ -199,7 +200,7 @@ export class ForumAccessService extends EventEmitter {
    */
   private async proxyFor(userId: string, requested: boolean): Promise<boolean> {
     const connected = (await this.getProxyStatus(userId)).connected;
-    if (requested && !connected) throw new Error("No proxy connected. Use 'proxy connect <id>' first.");
+    if (requested && !connected) throw new ValidationError("No proxy connected. Use 'proxy connect <id>' first.");
     return connected;
   }
 
@@ -222,9 +223,9 @@ export class ForumAccessService extends EventEmitter {
       .filter((f) => forumHandle(f) === wanted || f.url.toLowerCase() === wanted || f.name.toLowerCase() === wanted);
     if (matches.length === 1) return matches[0]!.id;
     if (matches.length > 1) {
-      throw new Error(`'${ref}' matches ${matches.length} forums: ${matches.map((f) => f.id).join(", ")} — use the id.`);
+      throw new ValidationError(`'${ref}' matches ${matches.length} forums: ${matches.map((f) => f.id).join(", ")} — use the id.`);
     }
-    throw new Error(`No forum called '${ref}'. 'forum' lists the ones you have found; 'forum scan' finds more.`);
+    throw new NotFoundError(`No forum called '${ref}'. 'forum' lists the ones you have found; 'forum scan' finds more.`);
   }
 
   /**
@@ -339,7 +340,7 @@ export class ForumAccessService extends EventEmitter {
         membersOnly: otherBoards.map((f) => `${f.name} (${f.faction?.name ?? "faction"})`),
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error scanning forums");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error scanning forums");
       throw error;
     }
   }
@@ -376,7 +377,7 @@ export class ForumAccessService extends EventEmitter {
         .map((d: any) => d.forum)
         .filter((f: any) => !isFactionBoard(f) || myFactions.has(f.factionId));
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting discovered forums");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting discovered forums");
       throw error;
     }
   }
@@ -405,7 +406,7 @@ export class ForumAccessService extends EventEmitter {
         update: {},
       });
     } catch (error) {
-      this.logger.error({ err: error }, "Error discovering forum");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error discovering forum");
       throw error;
     }
   }
@@ -435,7 +436,7 @@ export class ForumAccessService extends EventEmitter {
       });
 
       if (!forum) {
-        throw new Error("Forum not found");
+        throw new NotFoundError("Forum not found");
       }
 
       // FA: the entry rule (faction, live proxy, found-or-in-reach). This
@@ -443,7 +444,7 @@ export class ForumAccessService extends EventEmitter {
       // check accepted the bare `--proxy` flag.
       const proxied = await this.proxyFor(userId, useProxy);
       const verdict = await this.checkEntry(userId, forum, proxied);
-      if (!verdict.ok) throw new Error(verdict.reason);
+      if (!verdict.ok) throw new AuthorizationError(verdict.reason);
       if (!verdict.discovered) await this.discoverForum(userId, forumId, "direct_access");
 
       // Check membership
@@ -475,7 +476,7 @@ export class ForumAccessService extends EventEmitter {
         canPost: isMember && !forum.isHoneypot,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error accessing forum");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error accessing forum");
       throw error;
     }
   }
@@ -571,7 +572,7 @@ export class ForumAccessService extends EventEmitter {
       // username rule, which every seeded handle meets. Any text was stored —
       // "The Real Admin", or 500 characters (code review 2026-12-26).
       if (!FORUM_HANDLE.test(handle)) {
-        throw new Error("A handle is 3-20 characters: letters, numbers, _ and -.");
+        throw new ValidationError("A handle is 3-20 characters: letters, numbers, _ and -.");
       }
 
       // Check if forum exists
@@ -580,7 +581,7 @@ export class ForumAccessService extends EventEmitter {
       });
 
       if (!forum) {
-        throw new Error("Forum not found");
+        throw new NotFoundError("Forum not found");
       }
 
       // FA: the entry rule. Registration used to check only that the forum
@@ -605,19 +606,21 @@ export class ForumAccessService extends EventEmitter {
       });
 
       if (existing) {
-        throw new Error("Already registered on this forum");
+        throw new GameError("Already registered on this forum", "CONFLICT", 409);
       }
 
       // Check if handle is taken on this forum
+      // Taken ignoring case, as usernames are: `GH0ST` beside the NPC
+      // `gh0st` was a second, near-identical name on the same board.
       const handleTaken = await prisma.forumMember.findFirst({
         where: {
           forumId,
-          handle,
+          handle: { equals: handle, mode: "insensitive" },
         },
       });
 
       if (handleTaken) {
-        throw new Error("Handle already taken on this forum");
+        throw new GameError("Handle already taken on this forum", "CONFLICT", 409);
       }
 
       // Create membership
@@ -642,7 +645,7 @@ export class ForumAccessService extends EventEmitter {
       await this.syncLiveFeedRoom(userId, forumId);
       return member;
     } catch (error) {
-      this.logger.error({ err: error }, "Error registering forum account");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error registering forum account");
       throw error;
     }
   }
@@ -668,11 +671,11 @@ export class ForumAccessService extends EventEmitter {
       const proxy = this.PROXY_SERVERS.find((p) => p.id === proxyId);
 
       if (!proxy) {
-        throw new Error("Proxy server not found");
+        throw new NotFoundError("Proxy server not found");
       }
 
       if (proxy.status === "offline") {
-        throw new Error("Proxy server is offline");
+        throw new ValidationError("Proxy server is offline");
       }
 
       // Check if already connected
@@ -705,7 +708,7 @@ export class ForumAccessService extends EventEmitter {
 
       return connection;
     } catch (error) {
-      this.logger.error({ err: error }, "Error connecting to proxy");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error connecting to proxy");
       throw error;
     }
   }
@@ -723,7 +726,7 @@ export class ForumAccessService extends EventEmitter {
       // carried an EMPTY payload, and `disconnectProxy`'s one caller
       // (socialCommands:1447) returns "Disconnected from proxy server".
     } catch (error) {
-      this.logger.error({ err: error }, "Error disconnecting proxy");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error disconnecting proxy");
       throw error;
     }
   }
@@ -759,7 +762,7 @@ export class ForumAccessService extends EventEmitter {
         expiresAt: connection.expiresAt,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting proxy status");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting proxy status");
       throw error;
     }
   }

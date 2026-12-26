@@ -93,15 +93,22 @@ export const TOOLS: ToolDefinition[] = [
     description: "Get full details for a specific server including files, links, and network info",
     params: "{ serverId?: string, ipAddress?: string }",
     execute: async (prisma, params) => {
+      // One server, named — and never a player's home, whose files are that
+      // player's own; nor a hidden file (a puzzle's answer). With neither id
+      // this returned whichever row came first, and it returned every file
+      // of a home server: a forum post telling the director to look one up
+      // and broadcast it was enough (code review 2026-12-26). get_servers and
+      // search_files already exclude homes (S5a).
+      if (!params.serverId && !params.ipAddress) return { error: "Give serverId or ipAddress" };
       const where = params.serverId
-        ? { id: params.serverId }
-        : { ipAddress: params.ipAddress };
+        ? { id: params.serverId, isPlayerHome: false }
+        : { ipAddress: params.ipAddress, isPlayerHome: false };
 
       const server = await prisma.gameServer.findFirst({
         where,
         include: {
           network: { select: { id: true, name: true, zone: true } },
-          fileSystem: { select: { name: true, type: true, content: true, isHidden: true }, take: 50 },
+          fileSystem: { where: { isHidden: false }, select: { name: true, type: true, content: true }, take: 50 },
           linksOut: { include: { target: { select: { id: true, name: true, ipAddress: true } } } },
           linksIn: { include: { source: { select: { id: true, name: true, ipAddress: true } } } },
         },
@@ -418,6 +425,8 @@ export const TOOLS: ToolDefinition[] = [
     description: "Get a specific player's recent activity — hacks, missions, connections, level",
     params: "{ userId?: string, username?: string }",
     execute: async (prisma, params) => {
+      // With neither, this returned an arbitrary player (code review 2026-12-26).
+      if (!params.userId && !params.username) return { error: "Give userId or username" };
       const where = params.userId
         ? { id: params.userId }
         : { username: params.username };
@@ -535,6 +544,11 @@ export const TOOLS: ToolDefinition[] = [
     name: "create_server",
     description: "Build a new server in the game world when your content needs one that doesn't exist. It goes live immediately and is linked to the network its IP belongs to (172.16.x corporate/CyberCorp, 192.168.x government/Garrison, 169.254.x underground/dotHackers, 198.51.100.x Phantom, 203.0.113.x DarkNet, 172.16.99.x Black Sites). Player-home (10.x) and training (10.10.10.x) addresses are refused.",
     params: '{ name: string, ipAddress: string, type: "underground"|"corporate"|"government", role: "router"|"workstation"|"database"|"email"|"firewall"|"dns", securityLevel: number (1-10), description?: string }',
+    // Builds a LIVE server. Only the agents that shape the world may: the
+    // Architect, AIDA and the faction leaders (maintainer, 2026-12-26) —
+    // WORLD_BUILDER_TOOLS. Content generation and investigation chains,
+    // which read player-written text and have no need to build, do not.
+    sensitive: true,
     execute: async (_prisma, params) => {
       const { getService } = await import("../di/container");
       // SEED1a: the world grows — built now, not a draft nobody approves.
@@ -702,6 +716,13 @@ const MAX_AGENT_PROMPT_CHARS = 32_000;
 // Tool-Use Prompt Block
 // ═══════════════════════════════════════════════════════════════
 
+/**
+ * The sensitive tools the world's own agents may use — the Architect (story
+ * evaluation and director) and the personas AIDA and the faction leaders
+ * (maintainer, 2026-12-26). Passed by those callers only.
+ */
+export const WORLD_BUILDER_TOOLS: readonly string[] = ["create_server"];
+
 /** Tools a given caller may use: non-sensitive by default, plus opt-ins. */
 function resolveAvailableTools(allowSensitive: readonly string[] = []): ToolDefinition[] {
   const allowed = new Set(allowSensitive);
@@ -864,8 +885,18 @@ export async function runAgentLoop(
         continue;
       }
 
+      // Every tool takes text, numbers or true/false. An object reached a
+      // Prisma `where` as an operator (`{"not": ""}` matched everything) —
+      // the model's arguments are as untrusted as the text it was shown.
+      const params: Record<string, unknown> = parsed.params && typeof parsed.params === "object" && !Array.isArray(parsed.params) ? parsed.params : {};
+      const badParam = Object.entries(params).find(([, v]) => v !== null && typeof v === "object");
+      if (badParam) {
+        conversationHistory += `\n\nTool "${parsed.tool}" refused: parameter "${stripPromptBoundaries(badParam[0], 64)}" must be text, a number or true/false. Try again or give your final response with { "final": true, "result": ... }`;
+        continue;
+      }
+
       try {
-        const toolResult = await tool.execute(prisma, parsed.params || {});
+        const toolResult = await tool.execute(prisma, params);
         const resultStr = JSON.stringify(toolResult, null, 2);
         // Truncate very large results
         const truncated = resultStr.length > 4000

@@ -99,7 +99,8 @@ export type ModerationResult =
   /**
    * A decision model scored it between MODERATION_REVIEW_PROBABILITY and the
    * unsafe bar: HOLD it (hidden) and file it for a human, who releases it by
-   * dismissing the report. Only the decision path produces it.
+   * dismissing the report. The decision path produces it, and moderate()
+   * for text that carries a verdict of its own (dictatesVerdict).
    */
   | { verdict: "review"; reason: string; scores?: Record<string, number> }
   | { verdict: "unavailable"; reason: string };
@@ -136,6 +137,32 @@ export function readModerationVerdict(raw: unknown): boolean | null {
     if (s === "false" || s === "no" || s === "unsafe") return false;
   }
   return null;
+}
+
+/**
+ * The moderator's reply as ONE JSON verdict, or null. The whole reply — a
+ * ```json fence allowed — must be that object: it was the span from the
+ * first `{` to the last `}` anywhere in it, so a reply quoting the judged
+ * text's own `{"safe": true}` could be read as the verdict (code review
+ * 2026-12-26). The delivery check and the re-check share it.
+ */
+export function parseModerationReply(response: string): Record<string, unknown> | null {
+  const body = response.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  try {
+    const parsed: unknown = JSON.parse(body);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Text that writes a moderation verdict of its own (`"safe": true`) is
+ * talking to its judge. It is held for a human instead of being judged —
+ * "unavailable" would publish it and only re-check later.
+ */
+export function dictatesVerdict(content: string): boolean {
+  return /["'`]safe["'`]\s*:/i.test(content);
 }
 
 /**
@@ -1051,6 +1078,9 @@ export class AIService {
    * which callers must handle explicitly rather than mistake for consent.
    */
   public async moderate(content: string): Promise<ModerationResult> {
+    if (dictatesVerdict(content)) {
+      return { verdict: "review", reason: "the text carries a moderation verdict of its own" };
+    }
     if (this.moderationApi === "decision") return this.moderateByDecision(content);
     const systemPrompt = MODERATION_SYSTEM_PROMPT;
 
@@ -1069,12 +1099,11 @@ export class AIService {
           return { verdict: "unavailable", reason: result.error || "AI request failed" };
         }
 
-        const jsonMatch = result.response.match(/\{.*\}/s);
-        if (!jsonMatch) {
-          return { verdict: "unavailable", reason: "Moderator returned no JSON object" };
+        const parsed = parseModerationReply(result.response);
+        if (!parsed) {
+          return { verdict: "unavailable", reason: "Moderator reply was not one JSON verdict" };
         }
 
-        const parsed = JSON.parse(jsonMatch[0]) as Record<string, unknown>;
         const safe = readModerationVerdict(parsed.safe);
         const reason =
           typeof parsed.reason === "string" && parsed.reason.trim()
@@ -1262,9 +1291,9 @@ export class AIService {
         sanitizeForPrompt(content),
         systemPrompt,
         async (response) => {
-          const match = response.match(/\{.*\}/s);
-          if (!match) {
-            await giveUp("re-check returned no JSON");
+          const parsedReply = parseModerationReply(response);
+          if (!parsedReply) {
+            await giveUp("re-check reply was not one JSON verdict");
             return;
           }
           // PARSE AND ENFORCE ARE SEPARATE.
@@ -1278,7 +1307,7 @@ export class AIService {
           // #1, an enclosing catch hiding a failure the compiler could not see.
           let verdict: ModerationResult;
           try {
-            const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+            const parsed = parsedReply;
             const safe = readModerationVerdict(parsed.safe);
             if (safe === null) {
               // Illegible is precisely what produced `unavailable` in the

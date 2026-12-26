@@ -17,6 +17,7 @@ import type { ForumAccessService } from "./forumAccessService";
 import type { ForumModerationService } from "./forumModerationService";
 import type { ForumContentService } from "./forumContentService";
 import type { EscalationOpts } from "./aiService";
+import { GameError, NotFoundError, AuthorizationError, ValidationError } from "../../../shared/types";
 /**
  * ForumService - Underground forum networks and darkweb system
  *
@@ -101,7 +102,7 @@ export class ForumService extends EventEmitter {
         hasMore: skip + posts.length < total,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting posts");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting posts");
       throw error;
     }
   }
@@ -121,11 +122,11 @@ export class ForumService extends EventEmitter {
       });
 
       if (!post) {
-        throw new Error("Post not found");
+        throw new NotFoundError("Post not found");
       }
 
       if (post.forumId !== forumId) {
-        throw new Error("Post does not belong to this forum");
+        throw new ValidationError("Post does not belong to this forum");
       }
 
       // Increment view count
@@ -162,7 +163,7 @@ export class ForumService extends EventEmitter {
 
       return post;
     } catch (error) {
-      this.logger.error({ err: error }, "Error reading post");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error reading post");
       throw error;
     }
   }
@@ -190,17 +191,17 @@ export class ForumService extends EventEmitter {
       });
 
       if (!member) {
-        throw new Error("Must be a forum member to post");
+        throw new AuthorizationError("Must be a forum member to post");
       }
 
       if (member.isBanned) {
-        throw new Error("You are banned from this forum");
+        throw new AuthorizationError("You are banned from this forum");
       }
 
       // `admin mute` — see utils/mute.ts.
       const author = await prisma.user.findUnique({ where: { id: userId }, select: { mutedUntil: true } });
       const muted = activeMuteMessage(author?.mutedUntil);
-      if (muted) throw new Error(muted);
+      if (muted) throw new AuthorizationError(muted);
 
       // Apply censorship filtering
       let filteredTitle = title;
@@ -279,7 +280,7 @@ export class ForumService extends EventEmitter {
 
       return post;
     } catch (error) {
-      this.logger.error({ err: error }, "Error creating post");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error creating post");
       throw error;
     }
   }
@@ -447,7 +448,7 @@ export class ForumService extends EventEmitter {
 
       return posts;
     } catch (error) {
-      this.logger.error({ err: error }, "Error searching posts");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error searching posts");
       throw error;
     }
   }
@@ -476,17 +477,17 @@ export class ForumService extends EventEmitter {
       });
 
       if (!member) {
-        throw new Error("Must be a forum member to reply");
+        throw new AuthorizationError("Must be a forum member to reply");
       }
 
       if (member.isBanned) {
-        throw new Error("You are banned from this forum");
+        throw new AuthorizationError("You are banned from this forum");
       }
 
       // `admin mute` — see utils/mute.ts.
       const author = await prisma.user.findUnique({ where: { id: userId }, select: { mutedUntil: true } });
       const muted = activeMuteMessage(author?.mutedUntil);
-      if (muted) throw new Error(muted);
+      if (muted) throw new AuthorizationError(muted);
 
       // Check post exists and is not locked
       const post = await prisma.post.findUnique({
@@ -494,15 +495,15 @@ export class ForumService extends EventEmitter {
       });
 
       if (!post) {
-        throw new Error("Post not found");
+        throw new NotFoundError("Post not found");
       }
 
       if (post.forumId !== forumId) {
-        throw new Error("Post does not belong to this forum");
+        throw new ValidationError("Post does not belong to this forum");
       }
 
       if (post.isLocked) {
-        throw new Error("This post is locked and cannot receive new replies");
+        throw new ValidationError("This post is locked and cannot receive new replies");
       }
 
       // Apply censorship filtering
@@ -564,7 +565,7 @@ export class ForumService extends EventEmitter {
 
       return reply;
     } catch (error) {
-      this.logger.error({ err: error }, "Error creating reply");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error creating reply");
       throw error;
     }
   }
@@ -583,7 +584,7 @@ export class ForumService extends EventEmitter {
     try {
       await this.access.assertCanEnter(userId, forumId); // FA: the entry rule
       const post = await prisma.post.findUnique({ where: { id: postId }, select: { forumId: true } });
-      if (!post || post.forumId !== forumId) throw new Error("Post not found");
+      if (!post || post.forumId !== forumId) throw new NotFoundError("Post not found");
       const skip = (page - 1) * limit;
       const where = { postId, isHidden: false };
 
@@ -603,7 +604,7 @@ export class ForumService extends EventEmitter {
         hasMore: skip + replies.length < total,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting replies");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting replies");
       throw error;
     }
   }
@@ -634,7 +635,7 @@ export class ForumService extends EventEmitter {
       });
 
       if (!member) {
-        throw new Error("Must be a forum member to vote");
+        throw new AuthorizationError("Must be a forum member to vote");
       }
 
       // Get the post
@@ -643,11 +644,11 @@ export class ForumService extends EventEmitter {
       });
 
       if (!post) {
-        throw new Error("Post not found");
+        throw new NotFoundError("Post not found");
       }
 
       if (post.forumId !== forumId) {
-        throw new Error("Post does not belong to this forum");
+        throw new ValidationError("Post does not belong to this forum");
       }
 
       // Check for existing vote
@@ -724,7 +725,7 @@ export class ForumService extends EventEmitter {
         userVote,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error voting on post");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error voting on post");
       throw error;
     }
   }
@@ -755,7 +756,7 @@ export class ForumService extends EventEmitter {
       });
 
       if (!member) {
-        throw new Error("Must be a forum member to vote");
+        throw new AuthorizationError("Must be a forum member to vote");
       }
 
       // Get the reply
@@ -765,11 +766,11 @@ export class ForumService extends EventEmitter {
       });
 
       if (!reply) {
-        throw new Error("Reply not found");
+        throw new NotFoundError("Reply not found");
       }
 
       if (reply.post.forumId !== forumId) {
-        throw new Error("Reply does not belong to this forum");
+        throw new ValidationError("Reply does not belong to this forum");
       }
 
       // Check for existing vote
@@ -846,7 +847,7 @@ export class ForumService extends EventEmitter {
         userVote,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error voting on reply");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error voting on reply");
       throw error;
     }
   }
@@ -894,7 +895,7 @@ export class ForumService extends EventEmitter {
         hasMore: skip + posts.length < total,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting posts by tag");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting posts by tag");
       throw error;
     }
   }
@@ -959,7 +960,7 @@ export class ForumService extends EventEmitter {
         hasMore: skip + members.length < total,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting forum members");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting forum members");
       throw error;
     }
   }
@@ -982,12 +983,12 @@ export class ForumService extends EventEmitter {
       });
 
       if (!member) {
-        throw new Error("Member not found");
+        throw new NotFoundError("Member not found");
       }
 
       return member;
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting member profile");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting member profile");
       throw error;
     }
   }

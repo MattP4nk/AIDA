@@ -6788,6 +6788,61 @@ short `fp<pid>` handle prefix (cleanup had run: 0 leaked accounts, 0 leftover pr
 Re-run: suite 123 ok / 0 fail (2790 checks, check-fixture-leaks clean); golden 23/0; svelte-check
 0 errors / 25 warnings (baseline).
 
+### Phase 9 step 5 — tenth code review + "can players run code anywhere else" sweep (2026-12-26)
+
+Maintainer: "fix all", and: create_server belongs to the Architect, AIDA and the faction leaders.
+The sweep found **no other path from player input to code**: no shell, eval, SQL built from text,
+real filesystem or unescaped HTML (Terminal's one `{@html}` is escaped by
+`parseClickableCommands`). What it did find:
+
+- **calc, second pass** (my last fix): variables were substituted as TEXT, so `x = -2` then
+  `x**2` gave -4; a name inside a string was replaced; a quoted value broke; `t = "a=b"` was not an
+  assignment. `utils/expressionEngine.ts` is now ONE parser, `evaluateExpression(text, lookup)`:
+  variables are looked up as values, strings with escapes, `+` joins text, loose `==`, hex/bin/oct
+  and `1_000`; `true`/`false`/`Infinity`/`NaN` cannot be assigned. A 49-expression diff against the
+  old engine changed only the unknown-name message.
+- **AI agent tools a prompt-injected agent could misuse** (pre-existing): `get_server_details`
+  returned a player's home server with every file, hidden ones too, and the first row when given no
+  id — now refuses homes, leaves out hidden files, and needs an id or IP; `get_player_activity` with
+  no id returned an arbitrary player — now refuses. Tool parameters reached Prisma `where`s as
+  given, so `{"not": ""}` matched everything — the dispatcher now refuses any object-valued
+  parameter before the tool runs. `create_server` was open to all five agent loops (content
+  generation reads player text) — now `sensitive`, opted into via `WORLD_BUILDER_TOOLS` by the
+  Architect's story loop, the director, and `decideAction` for `aida`/`faction_leader` only.
+- **Moderation verdict could be forged** (pre-existing): the reply was parsed as the span from the
+  first `{` to the last `}`, so a model echoing the player's `{"safe": true}` could be read as the
+  verdict. `parseModerationReply`: the whole reply (a ```json fence allowed) is one object or it is
+  `unavailable`. And `dictatesVerdict`: text that writes `"safe":` itself is held for a human
+  (`review`) without asking the model.
+- **`skills allocate constructor`** (pre-existing): an inherited key passed the lookup and
+  surfaced as an internal error — `Object.hasOwn`.
+- **Typing indicator sent the typist's username** — not a leak (the chat already names the
+  contact; the client never read the field), but dead identity data: removed; the store is a Set.
+- **Admin panel**: an objective's `target` went into `value="…"` unescaped; `escHtml` did not
+  escape `'`. Both fixed.
+- **Forum**: `forumNavigation` unquotes `'…'` too; a handle differing only in case is taken; the
+  three forum services' 29 catch-and-log sites skip a `GameError` (refusals were logged as server
+  errors with stacks) — their refusals are now `NotFoundError`/`AuthorizationError`/
+  `ValidationError`/`GameError(CONFLICT)`.
+- **Found, not fixed — needs a decision**: **aliases hide nothing.** `alias create` charges 10000
+  credits and says "You are now hidden behind this identity", but `getApparentIdentity` has zero
+  callers and nothing outside the alias module reads `playerAlias`. Question for the maintainer:
+  where should an alias apply — chat sender, forum author, `who`/scan listings, hack logs, mail?
+
+Harnesses: `verify-phase6-s5ab-agentloop` +12 (S5c: create_server per caller, the two tools'
+no-id and home/hidden refusals with a fixture home, the object-parameter refusal through
+`runAgentLoop`); its S5a check had been SKIPPING since the reset (it read the DB's first home
+server; a reset world has none) — it now builds a fixture home, and its 2 checks run again (15 → 29). `verify-calc-safety` C5 (19 cases).
+`verify-phase6-s7-moderation` +7. `verify-md8-skill-economy` +1. `verify-fa-forum-access` +4
+(case-insensitive handle, refusals not logged with a control, the rule at all 29 sites).
+`verify-command-data` +2 nav rows. New `verify-admin-escaping` (3) and `verify-typing-indicator`
+(2, dev server). **18 controls RED** (no-id ×2, empty WORLD_BUILDER_TOOLS, `sensitive: false`,
+decideAction ungated, home by id, hidden files, object params, greedy parse, dictatesVerdict off,
+escHtml without `'`, target unescaped, nav without `'`, reserved names assignable, handle
+case-sensitive, register's log unguarded, allocate by `in`, typing with username), 0 restore failures.
+Suite 125 ok / 0 fail (2822 checks, check-fixture-leaks clean); golden green; svelte-check 0 errors /
+25 warnings (baseline); tsc, eslint, typecheck:scripts, verify-doc-attachment clean.
+
 ---
 
 ## Effort summary

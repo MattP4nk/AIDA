@@ -1,6 +1,15 @@
 /**
  * Expression Engine - Server-side mathematical and logical expression evaluator
  * Handles arithmetic, variables, comparisons, and mathematical functions
+ *
+ * One parser for the whole language (code review 2026-12-26). It used to
+ * paste each variable's value into the text and evaluate the result piece by
+ * piece: arithmetic through `Function()` — `calc process.exit()` stopped the
+ * server — and strings, comparisons and `&&`/`||` by splitting the text on
+ * `+`, `==`, `&&`. So `x = -2; x ** 2` gave -4, a variable replaced the same
+ * letter inside a string (`"x" + 1` → `"-21"`), a string holding `"` could
+ * not be read back, and `t = "a=b"` was refused. Now variables are looked up
+ * by name, strings are tokens, and nothing a player types is run as code.
  */
 
 export interface Variable {
@@ -17,6 +26,8 @@ export interface ExpressionResult {
   type: string;
 }
 
+type Value = number | string | boolean;
+
 export class ExpressionEngine {
   private variables: Map<string, Variable> = new Map();
   private readonly constants: Map<string, number> = new Map([
@@ -29,39 +40,34 @@ export class ExpressionEngine {
    * Evaluate an expression and return the result
    */
   evaluate(expression: string): ExpressionResult {
+    const cleanExpr = expression.trim();
     try {
-      const cleanExpr = expression.trim();
+      if (cleanExpr === "vars") return this.listVariables();
+      if (cleanExpr === "clear vars") return this.clearVariables();
+      if (cleanExpr.startsWith("delete ")) return this.deleteVariable(cleanExpr.substring(7).trim());
 
-      // Handle variable assignment
-      if (cleanExpr.includes("=") && !this.isComparison(cleanExpr)) {
-        return this.handleAssignment(cleanExpr);
+      // `name = expression` — one `=` that is not part of ==, !=, <=, >=.
+      const assign = /^([^=<>!"']+?)\s*=(?!=)([^]*)$/.exec(cleanExpr);
+      if (assign) {
+        const varName = assign[1]!.trim();
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
+          throw new Error("Invalid variable name. Use letters, numbers, and underscores only.");
+        }
+        if (["true", "false", "Infinity", "NaN"].includes(varName)) {
+          throw new Error(`"${varName}" is a value, not a variable name.`);
+        }
+        const value = this.evaluateExpression(assign[2]!);
+        this.variables.set(varName, { name: varName, value, type: typeOf(value) });
+        return { success: true, result: `${varName} = ${this.formatValue(value, typeOf(value))}`, type: "assignment" };
       }
 
-      // Handle special commands
-      if (cleanExpr === "vars" || cleanExpr.startsWith("vars")) {
-        return this.listVariables();
-      }
-
-      if (cleanExpr.startsWith("delete ")) {
-        return this.deleteVariable(cleanExpr.substring(7).trim());
-      }
-
-      if (cleanExpr === "clear vars") {
-        return this.clearVariables();
-      }
-
-      // Evaluate expression
       // Formatted for display, like every other branch. The raw value went
       // out as-is: `calc 2+2` returned the NUMBER 4 as command output, and
       // formatCommandOutput's `.split` threw, so calc/expr/math answered
       // "Command execution failed" for every expression (the golden master
       // had recorded that as expected; found 2026-12-24).
-      const result = this.evaluateExpression(cleanExpr);
-      return {
-        success: true,
-        result: this.formatValue(result.value, result.type),
-        type: result.type,
-      };
+      const value = this.evaluateExpression(cleanExpr);
+      return { success: true, result: this.formatValue(value, typeOf(value)), type: typeOf(value) };
     } catch (error) {
       return {
         success: false,
@@ -72,241 +78,13 @@ export class ExpressionEngine {
     }
   }
 
-  /**
-   * Check if expression contains comparison operators
-   */
-  private isComparison(expr: string): boolean {
-    const comparisonOps = ["==", "!=", "<=", ">=", "<", ">", "&&", "||"];
-    return comparisonOps.some((op) => expr.includes(op));
-  }
-
-  /**
-   * Handle variable assignment
-   */
-  private handleAssignment(expression: string): ExpressionResult {
-    const parts = expression.split("=");
-    if (parts.length !== 2) {
-      throw new Error("Invalid assignment syntax. Use: variable = value");
-    }
-
-    const varName = (parts[0] || "").trim();
-    const valueExpr = (parts[1] || "").trim();
-
-    // Validate variable name
-    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(varName)) {
-      throw new Error(
-        "Invalid variable name. Use letters, numbers, and underscores only.",
-      );
-    }
-
-    // Evaluate the value expression
-    const result = this.evaluateExpression(valueExpr);
-
-    // Store the variable
-    this.variables.set(varName, {
-      name: varName,
-      value: result.value,
-      type: result.type as "number" | "string" | "boolean",
+  /** The value of an expression: a variable first, then a constant, by name. */
+  private evaluateExpression(expression: string): Value {
+    return evaluateExpression(expression, (name) => {
+      const v = this.variables.get(name);
+      if (v !== undefined) return v.value as Value;
+      return this.constants.get(name);
     });
-
-    return {
-      success: true,
-      result: `${varName} = ${this.formatValue(result.value, result.type)}`,
-      type: "assignment",
-    };
-  }
-
-  /**
-   * Evaluate a mathematical or logical expression
-   */
-  private evaluateExpression(expression: string): {
-    value: any;
-    type: string;
-  } {
-    const cleanExpr = this.preprocessExpression(expression);
-
-    // ONE string literal — no quote of its kind inside. Any line that started
-    // and ended with a quote was taken whole: `"Hello " + "Alice"` answered
-    // itself, and `"hello" == "world"` (the help's own example) was a string
-    // (code review 2026-12-26).
-    const literal = /^"([^"]*)"$/.exec(cleanExpr) ?? /^'([^']*)'$/.exec(cleanExpr);
-    if (literal) {
-      return { value: literal[1], type: "string" };
-    }
-
-    // Handle boolean literals
-    if (cleanExpr === "true") return { value: true, type: "boolean" };
-    if (cleanExpr === "false") return { value: false, type: "boolean" };
-
-    // Handle comparison operations
-    if (this.isComparison(cleanExpr)) {
-      return this.evaluateComparison(cleanExpr);
-    }
-
-    // Handle mathematical expressions
-    return this.evaluateMath(cleanExpr);
-  }
-
-  /**
-   * Preprocess expression by substituting variables and constants
-   */
-  private preprocessExpression(expression: string): string {
-    let result = expression;
-
-    // Substitute variables
-    for (const [name, variable] of this.variables) {
-      const regex = new RegExp(`\\b${name}\\b`, "g");
-      const value =
-        typeof variable.value === "string"
-          ? `"${variable.value}"`
-          : String(variable.value);
-      result = result.replace(regex, value);
-    }
-
-    // Substitute constants
-    for (const [name, value] of this.constants) {
-      const regex = new RegExp(`\\b${name}\\b`, "g");
-      result = result.replace(regex, String(value));
-    }
-
-    return result;
-  }
-
-  /**
-   * Evaluate comparison expressions
-   */
-  private evaluateComparison(expression: string): {
-    value: any;
-    type: string;
-  } {
-    // Handle logical operators (&&, ||)
-    if (expression.includes("&&")) {
-      const parts = expression.split("&&").map((p) => p.trim());
-      const results = parts.map((p) => this.evaluateExpression(p));
-      const value = results.every((r) => this.isTruthy(r.value));
-      return { value, type: "boolean" };
-    }
-
-    if (expression.includes("||")) {
-      const parts = expression.split("||").map((p) => p.trim());
-      const results = parts.map((p) => this.evaluateExpression(p));
-      const value = results.some((r) => this.isTruthy(r.value));
-      return { value, type: "boolean" };
-    }
-
-    // Handle comparison operators (check longer operators first to avoid partial matches)
-    const operators = ["==", "!=", "<=", ">=", "<", ">"];
-    for (const op of operators) {
-      if (expression.includes(op)) {
-        // Split only on the first occurrence to handle strings properly
-        const index = expression.indexOf(op);
-        const left = expression.substring(0, index).trim();
-        const right = expression.substring(index + op.length).trim();
-
-        if (left && right) {
-          const leftResult = this.evaluateExpression(left);
-          const rightResult = this.evaluateExpression(right);
-          const value = this.compare(leftResult.value, op, rightResult.value);
-          return { value, type: "boolean" };
-        }
-      }
-    }
-
-    throw new Error("Invalid comparison expression");
-  }
-
-  /**
-   * Compare two values with an operator
-   */
-  private compare(left: any, operator: string, right: any): boolean {
-    switch (operator) {
-      case "==":
-        return left == right;
-      case "!=":
-        return left != right;
-      case "<":
-        return left < right;
-      case ">":
-        return left > right;
-      case "<=":
-        return left <= right;
-      case ">=":
-        return left >= right;
-      default:
-        throw new Error(`Unknown operator: ${operator}`);
-    }
-  }
-
-  /**
-   * Check if value is truthy
-   */
-  private isTruthy(value: any): boolean {
-    if (typeof value === "boolean") return value;
-    if (typeof value === "number") return value !== 0;
-    if (typeof value === "string") return value.length > 0;
-    return !!value;
-  }
-
-  /**
-   * Evaluate mathematical expressions
-   */
-  private evaluateMath(expression: string): {
-    value: any;
-    type: string;
-  } {
-    // Handle string concatenation
-    if (expression.includes("+") && this.hasStringOperands(expression)) {
-      return this.evaluateStringConcatenation(expression);
-    }
-
-    try {
-      // For mathematical expressions, use a safe evaluation
-      const result = this.safeMathEval(expression);
-      return {
-        value: typeof result === "number" ? result : parseFloat(result),
-        type: "number",
-      };
-    } catch (error) {
-      // If math evaluation fails, try as a single value
-      const trimmed = expression.trim();
-
-      // Check if it's a number
-      if (/^-?\d+\.?\d*$/.test(trimmed)) {
-        return { value: parseFloat(trimmed), type: "number" };
-      }
-
-      throw new Error(`Cannot evaluate expression: ${expression}`);
-    }
-  }
-
-  /**
-   * Check if expression has string operands
-   */
-  private hasStringOperands(expression: string): boolean {
-    return /["']/.test(expression);
-  }
-
-  /**
-   * Evaluate string concatenation
-   */
-  private evaluateStringConcatenation(expression: string): {
-    value: any;
-    type: string;
-  } {
-    const parts = expression.split("+").map((p) => p.trim());
-    let result = "";
-
-    for (const part of parts) {
-      const evaluated = this.evaluateExpression(part);
-      result += String(evaluated.value);
-    }
-
-    return { value: result, type: "string" };
-  }
-
-  /** Arithmetic on numbers only — see evaluateArithmetic. */
-  private safeMathEval(expression: string): number {
-    return evaluateArithmetic(expression);
   }
 
   /**
@@ -480,6 +258,10 @@ Examples:
   }
 }
 
+function typeOf(value: Value): "number" | "string" | "boolean" {
+  return typeof value === "string" ? "string" : typeof value === "boolean" ? "boolean" : "number";
+}
+
 /**
  * The functions calc knows, by name — looked up as own keys only, so
  * `constructor` or `__proto__` is an unknown name, not Object's member.
@@ -491,82 +273,165 @@ const MATH_FUNCTIONS: Readonly<Record<string, (...xs: number[]) => number>> = {
   min: Math.min, max: Math.max, random: Math.random,
 };
 
-/**
- * Evaluate arithmetic — numbers, `+ - * / **`, parentheses, unary signs,
- * `true`/`false` (1/0, as before), Infinity/NaN and MATH_FUNCTIONS calls — by parsing it.
- *
- * It replaced `Function("return (" + expr + ")")()` guarded by a character
- * allowlist that admitted every letter, dot and parenthesis (code review
- * 2026-12-26): `calc process.exit()` stopped the game server, and
- * `process.mainModule.require(String.fromCharCode(…))` loaded any module.
- * Nothing a player types is ever run as code here; any other word is an error.
- */
-export function evaluateArithmetic(expression: string): number {
-  const tokens: string[] = [];
-  const re = /\s*(?:(\d+\.?\d*(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)|([A-Za-z_]\w*)|(\*\*|[-+*/(),]))/y;
+type Token =
+  | { k: "num"; v: number }
+  | { k: "str"; v: string }
+  | { k: "name"; v: string }
+  | { k: "op"; v: string };
+
+const TOKEN = new RegExp(
+  [
+    /\s*/.source,
+    "(?:",
+    // numbers: hex, binary, octal, decimal with _ separators and an exponent
+    /(0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?)/.source,
+    // "…" (\" and \\ escape, any other backslash is a character) or '…' (literal)
+    /|("(?:[^"\\]|\\.)*"|'[^']*')/.source,
+    /|([A-Za-z_]\w*)/.source,
+    /|(\*\*|==|!=|<=|>=|&&|\|\||[-+*/(),<>])/.source,
+    ")",
+  ].join(""),
+  "y",
+);
+
+function tokenize(text: string): Token[] {
+  const tokens: Token[] = [];
   let at = 0;
-  while (at < expression.length) {
-    if (/^\s*$/.test(expression.slice(at))) break;
-    re.lastIndex = at;
-    const m = re.exec(expression);
-    if (!m) throw new Error("Invalid mathematical expression");
-    tokens.push(m[1] ?? m[2] ?? m[3]!);
-    at = re.lastIndex;
+  while (!/^\s*$/.test(text.slice(at))) {
+    TOKEN.lastIndex = at;
+    const m = TOKEN.exec(text);
+    if (!m) throw new Error(`Cannot read the expression at "${text.slice(at).trim().slice(0, 20)}"`);
+    at = TOKEN.lastIndex;
+    if (m[1] !== undefined) tokens.push({ k: "num", v: Number(m[1].replace(/_/g, "")) });
+    else if (m[2] !== undefined) {
+      const body = m[2].slice(1, -1);
+      tokens.push({ k: "str", v: m[2][0] === '"' ? body.replace(/\\(["\\])/g, "$1") : body });
+    } else if (m[3] !== undefined) tokens.push({ k: "name", v: m[3] });
+    else tokens.push({ k: "op", v: m[4]! });
   }
+  return tokens;
+}
+
+function toNumber(v: Value, op: string): number {
+  if (typeof v === "string") throw new Error(`Text can't be used with ${op} (only + joins text)`);
+  return Number(v); // true/false are 1/0, as they always were
+}
+
+function truthy(v: Value): boolean {
+  return typeof v === "string" ? v.length > 0 : typeof v === "number" ? v !== 0 : v;
+}
+
+/**
+ * Parse and evaluate one expression. `lookup` gives a variable's or a
+ * constant's value; any other name is an error.
+ *
+ *   or      := and ("||" and)*
+ *   and     := compare ("&&" compare)*
+ *   compare := sum (("==" | "!=" | "<" | ">" | "<=" | ">=") sum)?
+ *   sum     := product (("+" | "-") product)*      + joins if either side is text
+ *   product := unary (("*" | "/") unary)*
+ *   unary   := ("-" | "+") unary | power             so -2**2 is -(2**2)
+ *   power   := primary ("**" unary)?                 right-associative
+ *   primary := number | string | true | false | Infinity | NaN
+ *            | function "(" [or ("," or)*] ")" | name | "(" or ")"
+ */
+export function evaluateExpression(text: string, lookup: (name: string) => Value | undefined = () => undefined): Value {
+  const tokens = tokenize(text);
   let i = 0;
-  const peek = () => tokens[i];
-  const take = (t: string) => {
-    if (tokens[i] !== t) throw new Error("Invalid mathematical expression");
+  const isOp = (v: string) => tokens[i]?.k === "op" && tokens[i]!.v === v;
+  const expect = (v: string) => {
+    if (!isOp(v)) throw new Error(`Expected "${v}" in the expression`);
     i++;
   };
-  // sum := product (("+" | "-") product)*
-  const sum = (): number => {
+  const or = (): Value => {
+    let v = and();
+    while (isOp("||")) { i++; const r = and(); v = truthy(v) || truthy(r); }
+    return v;
+  };
+  const and = (): Value => {
+    let v = compare();
+    while (isOp("&&")) { i++; const r = compare(); v = truthy(v) && truthy(r); }
+    return v;
+  };
+  const compare = (): Value => {
+    const left = sum();
+    const t = tokens[i];
+    if (t?.k !== "op" || !["==", "!=", "<", ">", "<=", ">="].includes(t.v)) return left;
+    i++;
+    const right = sum();
+    // Loose, as before: "5" == 5 is true.
+    switch (t.v) {
+      // eslint-disable-next-line eqeqeq
+      case "==": return left == right;
+      // eslint-disable-next-line eqeqeq
+      case "!=": return left != right;
+      case "<": return left < right;
+      case ">": return left > right;
+      case "<=": return left <= right;
+      default: return left >= right;
+    }
+  };
+  const sum = (): Value => {
     let v = product();
-    while (peek() === "+" || peek() === "-") v = tokens[i++] === "+" ? v + product() : v - product();
+    while (isOp("+") || isOp("-")) {
+      const op = tokens[i++]!.v;
+      const r = product();
+      v = op === "+" && (typeof v === "string" || typeof r === "string")
+        ? String(v) + String(r)
+        : op === "+" ? toNumber(v, "+") + toNumber(r, "+") : toNumber(v, "-") - toNumber(r, "-");
+    }
     return v;
   };
-  // product := unary (("*" | "/") unary)*
-  const product = (): number => {
+  const product = (): Value => {
     let v = unary();
-    while (peek() === "*" || peek() === "/") v = tokens[i++] === "*" ? v * unary() : v / unary();
+    while (isOp("*") || isOp("/")) {
+      const op = tokens[i++]!.v;
+      const r = unary();
+      v = op === "*" ? toNumber(v, "*") * toNumber(r, "*") : toNumber(v, "/") / toNumber(r, "/");
+    }
     return v;
   };
-  // unary := ("-" | "+") unary | power   (so -2**2 is -(2**2))
-  const unary = (): number => {
-    if (peek() === "-") { i++; return -unary(); }
-    if (peek() === "+") { i++; return +unary(); }
+  const unary = (): Value => {
+    if (isOp("-")) { i++; return -toNumber(unary(), "-"); }
+    if (isOp("+")) { i++; return toNumber(unary(), "+"); }
     return power();
   };
-  // power := primary ("**" unary)?   (right-associative)
-  const power = (): number => {
+  const power = (): Value => {
     const base = primary();
-    if (peek() !== "**") return base;
+    if (!isOp("**")) return base;
     i++;
-    return base ** unary();
+    return toNumber(base, "**") ** toNumber(unary(), "**");
   };
-  const primary = (): number => {
+  const primary = (): Value => {
     const t = tokens[i++];
-    if (t === undefined) throw new Error("Invalid mathematical expression");
-    if (t === "(") { const v = sum(); take(")"); return v; }
-    if (/^[\d.]/.test(t)) return Number(t);
-    if (t === "true") return 1;
-    if (t === "false") return 0;
-    // A stored result (`x = 1/0`) is substituted back as its text.
-    if (t === "Infinity") return Infinity;
-    if (t === "NaN") return NaN;
-    if (/^[A-Za-z_]/.test(t) && Object.hasOwn(MATH_FUNCTIONS, t)) {
-      take("(");
-      const args: number[] = [];
-      if (peek() !== ")") {
-        args.push(sum());
-        while (peek() === ",") { i++; args.push(sum()); }
-      }
-      take(")");
-      return MATH_FUNCTIONS[t]!(...args);
+    if (t === undefined) throw new Error("The expression ends too soon");
+    if (t.k === "num" || t.k === "str") return t.v;
+    if (t.k === "op") {
+      if (t.v !== "(") throw new Error(`Unexpected "${t.v}" in the expression`);
+      const v = or();
+      expect(")");
+      return v;
     }
-    throw new Error(`Unknown name in expression: ${t}`);
+    if (isOp("(")) {
+      if (!Object.hasOwn(MATH_FUNCTIONS, t.v)) throw new Error(`Unknown function: ${t.v}`);
+      i++;
+      const args: number[] = [];
+      if (!isOp(")")) {
+        args.push(toNumber(or(), t.v));
+        while (isOp(",")) { i++; args.push(toNumber(or(), t.v)); }
+      }
+      expect(")");
+      return MATH_FUNCTIONS[t.v]!(...args);
+    }
+    const known = lookup(t.v);
+    if (known !== undefined) return known;
+    if (t.v === "true") return true;
+    if (t.v === "false") return false;
+    if (t.v === "Infinity") return Infinity;
+    if (t.v === "NaN") return NaN;
+    throw new Error(`Unknown name: ${t.v}`);
   };
-  const v = sum();
-  if (i !== tokens.length) throw new Error("Invalid mathematical expression");
+  const v = or();
+  if (i !== tokens.length) throw new Error("Unexpected text after the expression");
   return v;
 }

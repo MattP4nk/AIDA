@@ -6,7 +6,8 @@
  * `Function("return (" + expr + ")")()` behind a character allowlist that
  * admitted every letter, dot and parenthesis: `calc process.exit()` stopped
  * the game server for everyone, and `process.mainModule.require(...)` loaded
- * any module. It is now a parser (utils/expressionEngine.ts evaluateArithmetic).
+ * any module. It is now one parser (utils/expressionEngine.ts evaluateExpression),
+ * which also looks variables up by name instead of pasting their text in.
  *
  *   C1  calc's documented behaviour still holds — the help's own examples
  *   C2  identifiers that are not calc's names are errors, never JavaScript:
@@ -16,13 +17,17 @@
  *       vm.run* in server/src, client/src or shared (comments stripped)
  *   C4  the help's string examples work (they answered themselves: any line
  *       that started and ended with a quote was taken as one string)
+ *   C5  variables are values, not text (tenth review 2026-12-26): a negative
+ *       one keeps its sign under **, a string holding " reads back, a name
+ *       inside a string is not replaced, `t = "a=b"` assigns; number forms
+ *       the old evaluation accepted (0xff, 0b101, 0o17, 1_000) still parse
  *
  * In-process, no DB, no dev server.
  * Run: npx tsx scripts/verify-calc-safety.ts
  */
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { ExpressionEngine, evaluateArithmetic } from "../src/utils/expressionEngine";
+import { ExpressionEngine, evaluateExpression } from "../src/utils/expressionEngine";
 import { stripComments } from "./lib/strip-comments";
 
 let pass = 0, fail = 0;
@@ -69,8 +74,8 @@ console.log("\nC2 — any other name is an error, never JavaScript");
   const pid = run(["process.pid"])[0];
   check("`calc process.pid` is not the server's pid", pid !== String(process.pid), String(pid));
   let threw = "";
-  try { evaluateArithmetic("process + 1"); } catch (e) { threw = (e as Error).message; }
-  check("evaluateArithmetic names the unknown word", /Unknown name in expression: process/.test(threw), threw);
+  try { evaluateExpression("process + 1"); } catch (e) { threw = (e as Error).message; }
+  check("the parser names the unknown word", /Unknown name: process/.test(threw), threw);
   delete (globalThis as Record<string, unknown>).calcSentinel;
   const malformed = run(["1 +", "(1", "2 3", "1 2 +", ")", "sqrt(", "pow(2,)", ""]);
   check("malformed arithmetic is an error, not a guess", malformed.slice(0, 7).every((x) => x === null), JSON.stringify(malformed));
@@ -101,6 +106,36 @@ console.log("\nC4 — the help's string examples");
   const got = run(['name = "Alice"', 'greeting = "Hello " + name', '"hello" == "world"', '"a" == "a"', "'single'", '"x"']);
   check("concatenation joins, string comparison compares, a lone literal is a string",
     JSON.stringify(got) === JSON.stringify(['name = "Alice"', 'greeting = "Hello Alice"', "false", "true", '"single"', '"x"']), JSON.stringify(got));
+}
+
+console.log("\nC5 — variables are values, not text");
+{
+  const cases: Array<[string[], string | null]> = [
+    [["x = -2", "x ** 2"], "4"],
+    [["x = -2", "2 * x ** 2"], "8"],
+    [["x = -2", "-x"], "2"],
+    [[`s = 'say "hi"'`, "s"], `"say "hi""`],
+    [[`s = 'say "hi"'`, `"<" + s + ">"`], `"<say "hi">"`],
+    [["x = -2", `"x" + 1 + 2`], `"x12"`],
+    [[`t = "a=b"`, "t"], `"a=b"`],
+    [[`"a+b"`], `"a+b"`],
+    [[`"a == b" == "a == b"`], "true"],
+    [[`"he said \\"no\\""`], `"he said "no""`],
+    [["0xff + 0b101 + 0o17 + 1_000"], String(255 + 5 + 15 + 1000)],
+    [["y = x == 3"], null],
+    [["x = 3", "y = x == 3", "y"], "true"],
+    [["PI = 3", "PI"], "3"],
+    [["sin = 2", "sin(0) + sin"], "2"],
+    [["true = 1"], null],
+    [[`"a" * 2`], null],
+    [[`"a" - 1`], null],
+    [["varsity = 4", "varsity"], "4"],
+  ];
+  const bad = cases.flatMap(([lines, want]) => {
+    const got = run(lines).at(-1);
+    return got === want ? [] : [`${lines.join(" ; ")} → ${got} (want ${want})`];
+  });
+  check(`${cases.length} variable, string and number-form cases`, bad.length === 0, bad.join(" | "));
 }
 
 console.log(`\n=== ${pass} PASS / ${fail} FAIL ===`);

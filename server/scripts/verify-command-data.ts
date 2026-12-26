@@ -166,6 +166,8 @@ async function main() {
       ["forum --proxy access general", { forumId: "general", postId: "" }],
       [`forum read "general" "p1"`, { forumId: "general", postId: "p1" }],
       ["forum READ general p1", { forumId: "general", postId: "p1" }],
+      ["forum access 'general'", { forumId: "general", postId: "" }],
+      [`forum read 'general' "p1"`, { forumId: "general", postId: "p1" }],
       ["forum scan --proxy", { forumId: "", postId: "" }],
       ["forum", { forumId: "", postId: "" }],
       ["forum search general x", null],
@@ -314,7 +316,7 @@ async function main() {
       const probe = await run(a, "calc process.version.length");
       const text = JSON.stringify(probe.output);
       check("`calc process.version.length` over the socket is an error, not the server's answer (was: 8)",
-        probe.success === false && /Cannot evaluate/.test(text), text);
+        probe.success === false && /Cannot read the expression/.test(text), text);
       const sum = await run(a, "calc sqrt(16) + pow(2,3)");
       check("CONTROL: calc still calculates over the socket", JSON.stringify(sum.output).includes("12") && sum.success === true, JSON.stringify(sum.output));
     }

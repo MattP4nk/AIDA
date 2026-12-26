@@ -127,7 +127,7 @@ anywhere but a `….flags[…]` read. So:
 them (fourth review 2026-12-25). Inside `"…"` a backslash escapes `"` and `\`. Free text that
 STARTS with a `"…"` span has it unquoted — the form `MailDialog` / `ForumDialog` send and the forum
 rules teach (`mail bob "subject" "body" --encrypt`) — except for `calc`/`expr`/`math`/`set`, whose
-expression engine reads `"…"` as a string.
+expression engine reads `"…"` and `'…'` as strings (one parser, `evaluateExpression`, since the tenth review).
 
 ### Error handling
 

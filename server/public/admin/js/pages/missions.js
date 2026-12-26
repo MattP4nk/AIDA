@@ -206,7 +206,7 @@ function buildObjectiveRow(idx, obj) {
         </div>
         <div class="form-group" style="flex:1;min-width:80px;">
           <label class="form-label">Target</label>
-          <input type="${isCount ? 'number' : 'text'}" name="obj_target_${idx}" value="${obj ? obj.target : (isCount ? '1' : 'true')}" placeholder="${isCount ? 'count' : 'true'}">
+          <input type="${isCount ? 'number' : 'text'}" name="obj_target_${idx}" value="${escHtml(obj ? obj.target : (isCount ? '1' : 'true'))}" placeholder="${isCount ? 'count' : 'true'}">
         </div>
         <button type="button" class="btn btn-small btn-danger remove-obj" data-idx="${idx}" style="margin-bottom:14px;">X</button>
       </div>

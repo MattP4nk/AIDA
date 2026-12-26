@@ -544,10 +544,9 @@ export function setupSocketHandlers(io: GameIO): void {
       if (!generalRateLimit()) return;
       const userId = getUserId(socket);
       if (!userId || typeof data?.recipientId !== "string" || data.recipientId.length > 128) return;
-      io.to(`user:${data.recipientId}`).emit("typing:start", {
-        userId,
-        username: socket.data?.user?.username || "Unknown",
-      });
+      // The id only: the chat already shows who this contact is, and nothing
+      // read the username this used to carry (code review 2026-12-26).
+      io.to(`user:${data.recipientId}`).emit("typing:start", { userId });
     });
 
     socket.on("typing:stop", (data) => {

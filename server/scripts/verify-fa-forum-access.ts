@@ -26,6 +26,8 @@
 import "reflect-metadata";
 import { io as ioClient } from "../../client/node_modules/socket.io-client/build/esm/index.js";
 import { PrismaClient } from "@prisma/client";
+import { readFileSync } from "node:fs";
+import { stripComments } from "./lib/strip-comments";
 import { deleteFixtureUsers } from "./lib/delete-fixture-user";
 import { deleteRegisteredUsers } from "./lib/fixture-users";
 import { freeIp } from "./lib/free-ip";
@@ -167,11 +169,38 @@ async function main() {
     // A handle is the username rule (code review 2026-12-26): the forum
     // dialog sends the whole HANDLE input, and any text was stored.
     const badHandles = ["The Real Admin", "x".repeat(21), "ab", `q"uote`, "dot.ted", ""];
+    // A player's refusal is not a server error (code review 2026-12-26):
+    // every typo'd handle wrote an ERROR line with a stack.
+    const logged: string[] = [];
+    const savedError = (access as any).logger.error;
+    (access as any).logger.error = (_o: unknown, msg: string) => { logged.push(msg); };
     const refusedHandles = await Promise.all(badHandles.map((h) => err(access.registerForumAccount(b.id, board.id, h))));
+    const refusedLogs = logged.length;
+    const broken = await err(access.registerForumAccount(b.id, {} as any, `${tag}ok2`));
+    (access as any).logger.error = savedError;
+    check("refusals write no error log; an unexpected failure still does (CONTROL: a malformed query)",
+      refusedLogs === 0 && logged.length === 1 && broken.startsWith("ERR"), `refusals logged ${refusedLogs}; after the control ${logged.length} (${broken.slice(0, 60)})`);
+    // The rule at every site, not only the one exercised above: a catch that
+    // logs the error it caught skips a GameError (a refusal the player sees).
+    const catchLogs = ["forumAccessService", "forumService", "forumModerationService"].flatMap((f) => {
+      const src = stripComments(readFileSync(`src/services/${f}.ts`, "utf8"), `${f}.ts`);
+      return [...src.matchAll(/^.*this\.logger\.error\(\{ err: error \}.*$/gm)].map((m) => ({ f, line: m[0].trim(), guarded: /^if \(!\(error instanceof GameError\)\) this\.logger\.error/.test(m[0].trim()) }));
+    });
+    const unguarded = catchLogs.filter((c) => !c.guarded);
+    check(`all ${catchLogs.length} catch-and-log sites in the three forum services skip a GameError`, catchLogs.length >= 25 && unguarded.length === 0,
+      unguarded.map((c) => `${c.f}: ${c.line.slice(0, 70)}`).join(" | "));
     check("a handle that is not 3-20 letters, digits, _ or - is refused, saying so", refusedHandles.every((r) => /handle is 3-20 characters/.test(r)),
       JSON.stringify(refusedHandles));
     const good = await err(access.registerForumAccount(b.id, board.id, `${tag}_ok-1`));
     check("CONTROL: a valid handle passes the rule (refused only as already registered)", /Already registered/.test(good), good);
+    // Taken ignoring case (code review 2026-12-26): `GH0ST` beside `gh0st`.
+    const twin = await mkUser("tw");
+    await prisma.factionMember.create({ data: { userId: twin.id, factionId: fx.id } });
+    await prisma.factionStanding.create({ data: { userId: twin.id, factionId: fx.id, isAllied: true, isNeutral: false } });
+    const lookalike = await err(access.registerForumAccount(twin.id, board.id, `${tag}BH`));
+    check("a handle differing only in case from a member's is taken", /Handle already taken/.test(lookalike), lookalike);
+    const own = await err(access.registerForumAccount(twin.id, board.id, `${tag}tw`));
+    check("CONTROL: the same player registers under a handle of their own", own === "OK", own);
     check("the board is in the member's live feed", (await access.getLiveFeedForums(b.id)).includes(board.id));
 
     const left = await factions.leaveFaction(b.id);

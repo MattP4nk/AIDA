@@ -47,7 +47,8 @@ export function tag(text) {
 // ═══ Escape HTML ═══
 export function escHtml(str) {
   if (str == null) return '';
-  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  // ' too: safe in a single-quoted attribute as well, not only a double-quoted one.
+  return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 // ═══ Table builder ═══

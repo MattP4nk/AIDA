@@ -437,7 +437,10 @@ export class PlayerInfoCommandsModule implements CommandModule {
   private async handleSkillsAllocate(args: string[], context: CommandContext): Promise<CommandResult> {
     const usage = "Usage: skills allocate <skill> <points>\n" +
       "Skills: hacking, networking, cryptography, stealth, socialeng, forensics";
-    const skill = ALLOCATE_SKILL[(args[0] ?? "").toLowerCase()];
+    // Own keys only: `constructor` read Object's member and passed `!skill`,
+    // reaching the repository as an unknown skill — an internal error.
+    const key = (args[0] ?? "").toLowerCase();
+    const skill = Object.hasOwn(ALLOCATE_SKILL, key) ? ALLOCATE_SKILL[key] : undefined;
     const raw = args[1] ?? "";
     const amount = /^\d+$/.test(raw) ? Number(raw) : NaN;
     if (!skill || !Number.isInteger(amount) || amount <= 0) return errorResult(usage);

@@ -24,6 +24,7 @@ import "reflect-metadata";
 import { PrismaClient } from "@prisma/client";
 import { readFileSync } from "node:fs";
 import { stripComments } from "./lib/strip-comments";
+import { freeIp } from "./lib/free-ip";
 
 const prisma = new PrismaClient();
 
@@ -133,6 +134,94 @@ async function main() {
     );
   }
 
+  // ── S5c (code review 2026-12-26): what a prompt-injected agent can reach ──
+  console.log("\nS5c-1 — create_server: only the world's own agents (the Architect, AIDA, faction leaders)");
+  {
+    check("the default tool prompt does NOT advertise create_server", !buildToolUsePrompt().includes("create_server"));
+    const builders: readonly string[] = (tools as any).WORLD_BUILDER_TOOLS ?? [];
+    check("WORLD_BUILDER_TOOLS is exactly create_server, and opting in advertises it",
+      builders.length === 1 && builders[0] === "create_server" && buildToolUsePrompt(builders).includes("create_server"), JSON.stringify(builders));
+    const calls = (rel: string) => [...read(rel).matchAll(/runAgentLoop\(([^;]*?)\);/g)].map((m) => m[1]!);
+    const story = calls("../src/services/storyProgressionService.ts");
+    const persona = calls("../src/services/personaActionService.ts");
+    const content = calls("../src/services/serverContentService.ts");
+    const refs = calls("../src/services/referenceValidationService.ts");
+    check("the Architect's story loop passes WORLD_BUILDER_TOOLS", story.length === 1 && /WORLD_BUILDER_TOOLS\s*,?\s*$/.test(story[0]!.trim()), JSON.stringify(story));
+    check("the persona loops: the director (game_master) always, decideAction only for aida / faction_leader",
+      persona.length === 2 && /WORLD_BUILDER_TOOLS\s*$/.test(persona[0]!.trim()) && /builds \? WORLD_BUILDER_TOOLS : \[\]\s*$/.test(persona[1]!.trim())
+        && /const builds = persona\.type === "aida" \|\| persona\.type === "faction_leader";/.test(read("../src/services/personaActionService.ts")),
+      JSON.stringify(persona.map((c) => c.slice(-60))));
+    check("content generation and investigation chains do not opt in", content.length === 1 && refs.length === 1
+      && ![...content, ...refs].some((c) => /WORLD_BUILDER_TOOLS|create_server/.test(c)), JSON.stringify([...content, ...refs].map((c) => c.slice(-60))));
+  }
+
+  console.log("\nS5c-2 — get_server_details / get_player_activity need a name, and never open a home");
+  {
+    const details = TOOLS.find((t) => t.name === "get_server_details");
+    const activity = TOOLS.find((t) => t.name === "get_player_activity");
+    const noArgs = await details.execute(prisma, {});
+    check("get_server_details with no id is refused (was: the first server row)", noArgs?.error !== undefined, JSON.stringify(noArgs).slice(0, 120));
+    const noUser = await activity.execute(prisma, {});
+    check("get_player_activity with no id is refused (was: an arbitrary player)", noUser?.error !== undefined, JSON.stringify(noUser).slice(0, 120));
+    // CONTROL without the DI container (a found player reads missions
+    // through it): a name gets past the guard to the lookup itself.
+    const nobody = await activity.execute(prisma, { username: `__s5c_nobody_${process.pid}` });
+    check("CONTROL: with a username it gets past the guard to the lookup (\"Player not found\")", nobody?.error === "Player not found", JSON.stringify(nobody));
+    // A private home server — the dev DB may hold none (a reset world has
+    // no players) — deleted by id below.
+    const home = await prisma.gameServer.create({
+      data: { name: `s5c-home-${process.pid}`, ipAddress: await freeIp(prisma), type: "player_home", isPlayerHome: true },
+    });
+    const homeFile = await prisma.fileSystemNode.create({ data: { serverId: home.id, name: `s5c-diary-${process.pid}.txt`, type: "file", content: "private" } });
+    const world = await prisma.gameServer.findFirst({ where: { isPlayerHome: false } });
+    try {
+      const byId = await details.execute(prisma, { serverId: home.id });
+      const byIp = await details.execute(prisma, { ipAddress: home.ipAddress });
+      check("a player's home server is refused, by id and by IP (was: every file of it)", byId?.error !== undefined && byIp?.error !== undefined,
+        JSON.stringify([byId?.error ?? byId?.name, byIp?.error ?? byIp?.name]));
+    } finally {
+      await prisma.fileSystemNode.deleteMany({ where: { id: homeFile.id } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${(e as Error).message}`); });
+      await prisma.gameServer.deleteMany({ where: { id: home.id } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${(e as Error).message}`); });
+    }
+    if (!world) console.log("  [SKIP] no world server — the hidden-file check cannot run");
+    else {
+      const hidden = await prisma.fileSystemNode.create({ data: { serverId: world.id, name: `s5c-hidden-${process.pid}.txt`, type: "file", content: "answer", isHidden: true } });
+      const shown = await prisma.fileSystemNode.create({ data: { serverId: world.id, name: `s5c-shown-${process.pid}.txt`, type: "file", content: "notes" } });
+      try {
+        const r = await details.execute(prisma, { serverId: world.id });
+        const names: string[] = (r?.fileSystem ?? []).map((f: any) => f.name);
+        // take: 50 — the planted visible file may fall outside it on a full
+        // server, so the positive control is the server itself coming back.
+        check("CONTROL: a world server is returned", r?.id === world.id, JSON.stringify(r?.error ?? r?.name));
+        check("its hidden files are left out (a puzzle's answer)", !names.includes(`s5c-hidden-${process.pid}.txt`) && !(r?.fileSystem ?? []).some((f: any) => f.isHidden), `${names.length} files`);
+      } finally {
+        await prisma.fileSystemNode.deleteMany({ where: { id: { in: [hidden.id, shown.id] } } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${(e as Error).message}`); });
+      }
+    }
+  }
+
+  console.log("\nS5c-3 — a tool parameter that is an object is refused before the tool runs");
+  {
+    const activity = TOOLS.find((t) => t.name === "get_player_activity");
+    const saved = activity.execute;
+    let ran = 0;
+    activity.execute = async (...a: unknown[]) => { ran++; return saved(...a); };
+    const prompts: string[] = [];
+    const replies = [
+      JSON.stringify({ tool: "get_player_activity", params: { username: { not: "" } } }),
+      JSON.stringify({ final: true, result: "done" }),
+    ];
+    const ai = { generateOrThrow: async (prompt: string) => { prompts.push(prompt); return { response: replies.shift() ?? replies[0] } as any; } };
+    const silent = { warn: () => {}, info: () => {}, debug: () => {}, error: () => {}, child: () => silent } as any;
+    try {
+      const out = await (tools as any).runAgentLoop("persona", ai, prisma, "system", "task", silent, 3);
+      check("the object parameter was refused, and the tool never ran", ran === 0 && prompts.some((p) => /parameter "username" must be text/.test(p)),
+        `ran ${ran}×; out ${JSON.stringify(out)}; last prompt tail ${JSON.stringify(prompts.at(-1)?.slice(-160))}`);
+    } finally {
+      activity.execute = saved;
+    }
+  }
+
   // ── S5a: the ingest scoping, executed against the real DB ────────────
   console.log("\nS5a-1 — search_files cannot read player-authored files");
   {
@@ -147,10 +236,13 @@ async function main() {
       );
     } else {
       const marker = `__s5a_probe_${process.pid}__`;
-      const home = await prisma.gameServer.findFirst({ where: { isPlayerHome: true } });
-      if (!home) {
-        console.log("  [SKIP] no player home server in this database");
-      } else {
+      // A private home server. This read the DB's first home and SKIPPED when
+      // there was none — every reset world has none, so the check had not
+      // run since (found 2026-12-26). Deleted by id below.
+      const home = await prisma.gameServer.create({
+        data: { name: `s5a-home-${process.pid}`, ipAddress: await freeIp(prisma), type: "player_home", isPlayerHome: true },
+      });
+      {
         const node = await prisma.fileSystemNode.create({
           // Fields per schema.prisma FileSystemNode — there is no `path` or
           // `owner` column; the tree is parentId-keyed.
@@ -193,6 +285,7 @@ async function main() {
           );
         } finally {
           await prisma.fileSystemNode.deleteMany({ where: { id: node.id } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${(e as Error).message}`); });
+          await prisma.gameServer.deleteMany({ where: { id: home.id } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${(e as Error).message}`); });
           if (worldNode) {
             await prisma.fileSystemNode.deleteMany({ where: { id: worldNode.id } }).catch((e) => { fail++; console.log(`  [FAIL] cleanup — ${(e as Error).message}`); });
           }

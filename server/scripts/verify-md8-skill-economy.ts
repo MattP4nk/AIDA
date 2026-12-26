@@ -234,6 +234,11 @@ async function main() {
       check("and an empty pool refuses with the reason", again.success === false && /0 free points/.test(text(again)), text(again));
       const bad = await runSocketCommand(s, "skills", { args: ["allocate", "magic", "1"] });
       check("an unknown skill gets the usage", bad.success === false && /Usage: skills allocate/.test(text(bad)));
+      // Code review 2026-12-26: a prototype name read Object's member and
+      // reached the repository as an unknown skill — an internal error.
+      const proto = [];
+      for (const name of ["constructor", "__proto__", "toString"]) proto.push(text(await runSocketCommand(s, "skills", { args: ["allocate", name, "1"] })));
+      check("`constructor`, `__proto__`, `toString` get the usage, like any unknown skill", proto.every((t) => /Usage: skills allocate/.test(t)), JSON.stringify(proto));
     } finally {
       s.close();
     }

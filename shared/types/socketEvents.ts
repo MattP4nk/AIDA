@@ -174,7 +174,7 @@ export interface ServerToClientEvents {
   }) => void;
   /** The recipient opened a message you sent. */
   "message:read_receipt": (data: { messageId: string; readBy: string; readAt: string }) => void;
-  "typing:start": (data: { userId: string; username: string }) => void;
+  "typing:start": (data: { userId: string }) => void;
   "typing:stop": (data: { userId: string }) => void;
   "moderation:flagged": (data: { type: "post" | "reply" | "message"; id: string; reason: string }) => void;
   "security:warning": (data: {

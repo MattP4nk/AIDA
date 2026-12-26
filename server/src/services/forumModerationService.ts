@@ -10,6 +10,7 @@ import { injectable, inject } from "tsyringe";
 import type { Logger } from "pino";
 import { FORUM_ACCESS_SERVICE, LOGGER } from "../di/tokens";
 import type { ForumAccessService } from "./forumAccessService";
+import { GameError, NotFoundError, AuthorizationError, ValidationError } from "../../../shared/types";
 
 @injectable()
 export class ForumModerationService {
@@ -64,11 +65,11 @@ export class ForumModerationService {
     });
 
     if (!member) {
-      throw new Error("Must be a forum member");
+      throw new AuthorizationError("Must be a forum member");
     }
 
     if (!member.isAdmin) {
-      throw new Error("Admin privileges required");
+      throw new AuthorizationError("Admin privileges required");
     }
 
     return member;
@@ -86,7 +87,7 @@ export class ForumModerationService {
   ): Promise<{ reports: PostReport[]; total: number; hasMore: boolean }> {
     try {
       if (!(await this.isSystemAdmin(userId))) {
-        throw new Error("System admin or moderator privileges required");
+        throw new AuthorizationError("System admin or moderator privileges required");
       }
 
       const skip = (page - 1) * limit;
@@ -137,7 +138,7 @@ export class ForumModerationService {
         hasMore: skip + reports.length < total,
       };
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting system reports");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting system reports");
       throw error;
     }
   }
@@ -167,12 +168,12 @@ export class ForumModerationService {
       });
 
       if (!member) {
-        throw new Error("Must be a forum member to report content");
+        throw new AuthorizationError("Must be a forum member to report content");
       }
 
       // Ensure either postId or replyId is provided
       if (!postId && !replyId) {
-        throw new Error("Must specify either a post or reply to report");
+        throw new ValidationError("Must specify either a post or reply to report");
       }
 
       // Create report
@@ -209,7 +210,7 @@ export class ForumModerationService {
 
       return report;
     } catch (error) {
-      this.logger.error({ err: error }, "Error reporting content");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error reporting content");
       throw error;
     }
   }
@@ -261,7 +262,7 @@ export class ForumModerationService {
 
       return reports;
     } catch (error) {
-      this.logger.error({ err: error }, "Error getting reports");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error getting reports");
       throw error;
     }
   }
@@ -281,7 +282,7 @@ export class ForumModerationService {
         reply: { select: { content: true, authorHandle: true, isHidden: true } },
       },
     });
-    if (!report || report.forumId !== forumId) throw new Error("Report not found in this forum");
+    if (!report || report.forumId !== forumId) throw new NotFoundError("Report not found in this forum");
     return report;
   }
 
@@ -304,11 +305,11 @@ export class ForumModerationService {
       });
 
       if (!report) {
-        throw new Error("Report not found");
+        throw new NotFoundError("Report not found");
       }
 
       if (report.forumId !== forumId) {
-        throw new Error("Report does not belong to this forum");
+        throw new ValidationError("Report does not belong to this forum");
       }
 
       if (action === "action") {
@@ -336,7 +337,7 @@ export class ForumModerationService {
       const resolution = { status: action === "dismiss" ? "dismissed" : "actioned", resolvedAt: new Date(), resolvedBy: userId };
       if (releasing) {
         const claimed = await prisma.postReport.updateMany({ where: { id: reportId, status: "pending" }, data: resolution });
-        if (claimed.count === 0) throw new Error("This hold was already resolved");
+        if (claimed.count === 0) throw new ValidationError("This hold was already resolved");
       }
       let released: { postId: string } | { replyId: string } | null = null;
       if (releasing) {
@@ -364,7 +365,7 @@ export class ForumModerationService {
 
       return { report: updatedReport, released, heldAfterPublish: report.heldAfterPublish };
     } catch (error) {
-      this.logger.error({ err: error }, "Error resolving report");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error resolving report");
       throw error;
     }
   }
@@ -387,11 +388,11 @@ export class ForumModerationService {
       });
 
       if (!post) {
-        throw new Error("Post not found");
+        throw new NotFoundError("Post not found");
       }
 
       if (post.forumId !== forumId) {
-        throw new Error("Post does not belong to this forum");
+        throw new ValidationError("Post does not belong to this forum");
       }
 
       const updatedPost = await prisma.post.update({
@@ -406,7 +407,7 @@ export class ForumModerationService {
 
       return updatedPost;
     } catch (error) {
-      this.logger.error({ err: error }, "Error pinning post");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error pinning post");
       throw error;
     }
   }
@@ -427,11 +428,11 @@ export class ForumModerationService {
       });
 
       if (!post) {
-        throw new Error("Post not found");
+        throw new NotFoundError("Post not found");
       }
 
       if (post.forumId !== forumId) {
-        throw new Error("Post does not belong to this forum");
+        throw new ValidationError("Post does not belong to this forum");
       }
 
       const updatedPost = await prisma.post.update({
@@ -446,7 +447,7 @@ export class ForumModerationService {
 
       return updatedPost;
     } catch (error) {
-      this.logger.error({ err: error }, "Error locking post");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error locking post");
       throw error;
     }
   }
@@ -470,11 +471,11 @@ export class ForumModerationService {
       });
 
       if (!target) {
-        throw new Error("Member not found");
+        throw new NotFoundError("Member not found");
       }
 
       if (target.isAdmin) {
-        throw new Error("Cannot ban an admin");
+        throw new AuthorizationError("Cannot ban an admin");
       }
 
       await prisma.forumMember.update({
@@ -488,7 +489,7 @@ export class ForumModerationService {
 
       return { message: `Member '${targetHandle}' has been banned` };
     } catch (error) {
-      this.logger.error({ err: error }, "Error banning member");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error banning member");
       throw error;
     }
   }
@@ -512,7 +513,7 @@ export class ForumModerationService {
       });
 
       if (!target) {
-        throw new Error("Member not found");
+        throw new NotFoundError("Member not found");
       }
 
       await prisma.forumMember.update({
@@ -529,7 +530,7 @@ export class ForumModerationService {
 
       return { message: `Member '${targetHandle}' has been unbanned` };
     } catch (error) {
-      this.logger.error({ err: error }, "Error unbanning member");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error unbanning member");
       throw error;
     }
   }
@@ -548,11 +549,11 @@ export class ForumModerationService {
       });
 
       if (!post) {
-        throw new Error("Post not found");
+        throw new NotFoundError("Post not found");
       }
 
       if (post.forumId !== forumId) {
-        throw new Error("Post does not belong to this forum");
+        throw new ValidationError("Post does not belong to this forum");
       }
 
       // Check if user is author or admin
@@ -605,7 +606,7 @@ export class ForumModerationService {
 
       this.logger.info({ userId, forumId, postId }, "Post deleted");
     } catch (error) {
-      this.logger.error({ err: error }, "Error deleting post");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error deleting post");
       throw error;
     }
   }
@@ -625,15 +626,15 @@ export class ForumModerationService {
       });
 
       if (!post) {
-        throw new Error("Post not found");
+        throw new NotFoundError("Post not found");
       }
 
       if (post.forumId !== forumId) {
-        throw new Error("Post does not belong to this forum");
+        throw new ValidationError("Post does not belong to this forum");
       }
 
       if (post.authorId !== userId) {
-        throw new Error("Only the author can edit this post");
+        throw new AuthorizationError("Only the author can edit this post");
       }
 
       // Apply censorship filtering
@@ -661,7 +662,7 @@ export class ForumModerationService {
 
       return updatedPost;
     } catch (error) {
-      this.logger.error({ err: error }, "Error editing post");
+      if (!(error instanceof GameError)) this.logger.error({ err: error }, "Error editing post");
       throw error;
     }
   }

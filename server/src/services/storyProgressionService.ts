@@ -473,10 +473,11 @@ Routine hacks or mission completions usually don't.`;
     // Try agent loop first so Architect can query DB and create entities
     let responseText: string | null = null;
     try {
-      const { runAgentLoop } = await import("./aiAgentTools");
+      const { runAgentLoop, WORLD_BUILDER_TOOLS } = await import("./aiAgentTools");
       const agentPrompt = prompt + `\n\nYour final response MUST be JSON in this format:\n${expectedFormat}`;
+      // The Architect shapes the world: it may build servers.
       responseText = await runAgentLoop(
-        "story", this.aiService, db.client as any, systemPrompt, agentPrompt, this.logger, 6,
+        "story", this.aiService, db.client as any, systemPrompt, agentPrompt, this.logger, 6, WORLD_BUILDER_TOOLS,
       );
     } catch { /* fall through to direct call */ }
 

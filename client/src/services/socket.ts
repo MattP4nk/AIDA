@@ -38,7 +38,8 @@ export const socketError = writable<string | null>(null);
 export const onlineUsers = writable<string[]>([]);
 export const liveMessages = writable<any[]>([]);
 const gameEvents = writable<any[]>([]);
-export const typingUsers = writable<Map<string, string>>(new Map());
+/** Who is typing to this player now, by user id. */
+export const typingUsers = writable<Set<string>>(new Set());
 export const newMailNotifications: Writable<any[]> = writable([]);
 /**
  * Ids of your SENT messages that the recipient has just read.
@@ -1202,18 +1203,16 @@ class SocketService {
 
     this.on(
       "typing:start",
-      (data: { userId: string; username: string }) => {
-        typingUsers.update((map) => {
-          map.set(data.userId, data.username);
-          return new Map(map);
-        });
+      (data: { userId: string }) => {
+        typingUsers.update((set) => new Set(set).add(data.userId));
       },
     );
 
     this.on("typing:stop", (data: { userId: string }) => {
-      typingUsers.update((map) => {
-        map.delete(data.userId);
-        return new Map(map);
+      typingUsers.update((set) => {
+        const next = new Set(set);
+        next.delete(data.userId);
+        return next;
       });
     });
 
