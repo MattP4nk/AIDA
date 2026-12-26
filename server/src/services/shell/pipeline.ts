@@ -77,6 +77,16 @@ export interface PipelineOutcome {
    * they were dropped (code review 2026-12-25).
    */
   extras: Pick<CommandResult, "suggestedCommand" | "soundEvent" | "renderMode">;
+  /**
+   * The last stage ran to its end, so `stdout` is its whole output: false
+   * when the line stopped before it (a refusal, the time limit), when it
+   * threw, or when the time limit cut a stream stage off mid-output. A legacy
+   * stage cannot be cut off — it returns everything even past the limit — so
+   * one that returned has completed (second review 2026-12-25: a time-out
+   * threw away a finished `missions > m.txt`, and a crash overwrote a file
+   * with the lines written before it).
+   */
+  lastCompleted: boolean;
 }
 
 /** A file's text as a pipe carries it: display lines (no `\r`), plus the exact text. */
@@ -178,6 +188,7 @@ export async function runPipeline(
   let stdout: PipeText = { lines: [] };
   let stdoutCut = false;
   let extras: PipelineOutcome["extras"] = {};
+  let lastCompleted = false;
 
   try {
     for (let i = 0; i < stages.length; i++) {
@@ -196,6 +207,7 @@ export async function runPipeline(
             fs: opts.fs,
             signal: timer.signal,
           });
+          lastCompleted = last && !timer.signal.aborted;
         } else {
           const result = await stage.run();
           const text = Array.isArray(result.output) ? result.output.join("\n") : String(result.output ?? "");
@@ -208,6 +220,7 @@ export async function runPipeline(
           }
           if (result.notices) notices.push(result.notices);
           if (result.data) data = { ...data, ...result.data };
+          lastCompleted = last;
           if (last) {
             const { suggestedCommand, soundEvent, renderMode } = result;
             extras = {
@@ -248,5 +261,5 @@ export async function runPipeline(
     timeoutNotice = `pipeline: stopped after ${limitMs / 1000}s (time limit)`;
     exitCode = EXIT_TIMED_OUT;
   }
-  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras };
+  return { stdout, screen, exitCode, notices, data, timeoutNotice, stdoutCut, extras, lastCompleted };
 }

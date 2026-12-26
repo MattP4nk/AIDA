@@ -939,6 +939,24 @@ export class NetworkCommandsModule implements CommandModule {
       }
     }
 
+    // Whether `connect` will start a handshake: first visit, or a revisit
+    // to a secure server without a backdoor. Reads only, and independent of
+    // access (a key redeemed below changes none of it), so it is worked out
+    // once — the keyed path needs it before redeeming.
+    const challengeService = connectionChallenges();
+    type HandshakeCheck = ReturnType<typeof challengeService.shouldChallenge> & { isFirstVisit: boolean };
+    let challengeCheck: HandshakeCheck | null = null;
+    const handshakeCheck = async (): Promise<HandshakeCheck> => {
+      if (challengeCheck) return challengeCheck;
+      const isFirstVisit = !(await serversSvc().hasVisited(context.userId, targetServer.id));
+      // An active backdoor bypasses the challenge on a revisit.
+      const hasBackdoorOnServer = topoService && !isFirstVisit
+        ? await topoService.resolveBackdoorBypass(context.userId, targetServer.id)
+        : false;
+      challengeCheck = { ...challengeService.shouldChallenge(context.userId, targetServer, isFirstVisit, hasBackdoorOnServer), isFirstVisit };
+      return challengeCheck;
+    };
+
     // ── Access method enforcement ──
     let access = await topoService.checkServerAccess(
       context.userId,
@@ -948,11 +966,14 @@ export class NetworkCommandsModule implements CommandModule {
     // file) is typed after the target: `connect <ip> <key>`.
     const offeredKey = args[1];
     if (!access.allowed && access.requiresKey && offeredKey) {
-      // A redeemed key cannot be given back, and the first visit it opens
-      // starts a handshake, which a pipe refuses: refuse before redeeming
-      // (code review 2026-12-25).
-      const inPipe = minigameRefusal(command);
-      if (inPipe) return inPipe;
+      // A redeemed key cannot be given back: when a handshake will follow
+      // (which a pipe refuses), refuse BEFORE redeeming (code review
+      // 2026-12-25). Only then — a revisit with no handshake connects inside
+      // a pipe, and a wrong key is told so (second review 2026-12-25).
+      if ((await handshakeCheck()).needed) {
+        const inPipe = minigameRefusal(command);
+        if (inPipe) return inPipe;
+      }
       if (!(await topoService.redeemAccessKey(context.userId, targetServer.id, offeredKey))) {
         return errorResult(`Access key rejected by ${targetServer.name}.`);
       }
@@ -985,7 +1006,6 @@ export class NetworkCommandsModule implements CommandModule {
     }
 
     // ── Connection challenge check ──
-    const challengeService = connectionChallenges();
     // Check if player already has an active challenge
     const existing = challengeService.getActiveSession(context.userId);
     if (existing && existing.status === "active") {
@@ -993,19 +1013,8 @@ export class NetworkCommandsModule implements CommandModule {
       return errorResult(`Active connection challenge in progress.\nSubmit: ${cmd} <answer>\nOr: connect.abort to cancel.`);
     }
 
-    // Check if this is a first visit
-    const isFirstVisit = !(await serversSvc().hasVisited(context.userId, targetServer.id));
-
-    // Check for active backdoor on this server (bypasses challenge on revisit)
-    let hasBackdoorOnServer = false;
-    if (topoService && !isFirstVisit) {
-      hasBackdoorOnServer = await topoService.resolveBackdoorBypass(
-        context.userId,
-        targetServer.id,
-      );
-    }
-
-    const check = challengeService.shouldChallenge(context.userId, targetServer, isFirstVisit, hasBackdoorOnServer);
+    const check = await handshakeCheck();
+    const { isFirstVisit } = check;
 
     if (check.needed) {
       // A handshake is a minigame: refuse it inside a pipe before it starts.

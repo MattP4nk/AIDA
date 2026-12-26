@@ -41,7 +41,39 @@ export type LinePlan =
   | { kind: "pipeline"; plan: PipelinePlan }
   | { kind: "error"; message: string };
 
-/** Today's argv for a raw-text line: the lexer when it reads the line as one plain command, else the whitespace split. */
+/**
+ * Split a line the lexer could not read (a lone apostrophe in a message),
+ * never failing: words split on whitespace; a quote that STARTS a word and is
+ * closed later groups the text up to its closing quote, quotes removed; any
+ * other quote is an ordinary character. So `write "my notes.txt" don't
+ * forget` names `my notes.txt` (the old whitespace split named `"my`; second
+ * review 2026-12-25) and `don't` stays as typed.
+ */
+export function lenientSplit(line: string): string[] {
+  const words: string[] = [];
+  let i = 0;
+  while (i < line.length) {
+    while (i < line.length && /\s/.test(line[i]!)) i++;
+    if (i >= line.length) break;
+    const q = line[i];
+    if (q === '"' || q === "'") {
+      const close = line.indexOf(q, i + 1);
+      // The group must end a word, as quoting does: `"a b"c` stays literal.
+      if (close > i && (close + 1 === line.length || /\s/.test(line[close + 1]!))) {
+        words.push(line.slice(i + 1, close));
+        i = close + 1;
+        continue;
+      }
+    }
+    let j = i;
+    while (j < line.length && !/\s/.test(line[j]!)) j++;
+    words.push(line.slice(i, j));
+    i = j;
+  }
+  return words;
+}
+
+/** Today's argv for a raw-text line: the lexer when it reads the line as one plain command, else lenientSplit. */
 function rawText(trimmed: string): LinePlan {
   try {
     const ast = parse(tokenize(trimmed));
@@ -52,8 +84,8 @@ function rawText(trimmed: string): LinePlan {
   } catch (err) {
     if (!(err instanceof ShellParseError)) throw err;
   }
-  const parts = trimmed.split(/\s+/);
-  return { kind: "command", command: parts[0]!.toLowerCase(), args: parts.slice(1) };
+  const parts = lenientSplit(trimmed);
+  return { kind: "command", command: (parts[0] ?? "").toLowerCase(), args: parts.slice(1) };
 }
 
 function syntaxMessage(err: ShellParseError): string {

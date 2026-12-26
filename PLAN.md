@@ -6492,6 +6492,40 @@ fake command, P4 the two early refusals, P5 per-stage rate limit, no create on r
 itself). **23 controls RED** (one per fix and decision, the two halves of 1, 6, 8 and 9 separately,
 plus the seed1a check). Suite 122 ok / 0 fail (2692 checks, check-fixture-leaks clean); golden 23/0.
 
+### Phase 9 step 5 — second code review (2026-12-25)
+
+7 findings, all fixed (maintainer: "fix all seven with your recommendations"). Two were regressions
+from the first review's fixes.
+
+1. **REGRESSION: a time-out threw away a finished command's output.** A legacy command cannot be
+   cancelled: past the limit it still runs to its end and returns everything, so `missions > m.txt`
+   changed state and lost its output. `PipelineOutcome.lastCompleted` — a legacy last stage that
+   returned has completed; a stream stage the limit cut off, a throw, or a stop before it has not —
+   and the processor writes only when it is true.
+2. **REGRESSION: a crashing last stage overwrote the file** with what came before the crash (the
+   first review made a crash keep the line going). Same gate: "not written — the last command
+   failed".
+3. **Keyed `connect` refused too broadly in a pipe** (a wrong key, a revisit without a handshake).
+   The handshake decision (first visit, backdoor, security) is worked out once by `handshakeCheck`,
+   reads only; the keyed path refuses before redeeming only when a handshake would start.
+4. **`stats` counted a pipeline as its first command.** History entries for a pipeline carry
+   `Command.stages`; `stats` counts each. The processor's `getCommandStats` and `getCommandHistory`
+   (and the `getCategoryFromModule` helper they shared) had ZERO callers in server, scripts, client and
+   shared — deleted rather than fixed.
+5. **The rate-limit `remainingTime` assumed one slot.** It now waits for the
+   `(length + cost − MAX)`-th oldest slot to expire.
+6. **A line refused after the rate check kept its slots.** Slots are still taken first (two lines
+   validating at once must not both see room), and `refundRateLimit` gives them back when a later
+   check refuses — nothing ran. Unknown commands are NOT refunded: they still write history, an
+   audit row and the counter.
+7. **`write` with an apostrophe split a quoted filename.** The raw-text fallback is `lenientSplit`: a
+   closed quote that starts and ends a word groups, any other quote is a character; `write`'s comment
+   now says so.
+
+Harnesses: `verify-phase9-pipes` 92 (P1 lenientSplit, P2 lastCompleted, P3b finished-past-limit
+written / stopped-before-last and crashed not written, P3c retry time, P4 conditional keyed refusal,
+P5 refund and stats). **9 controls RED** (fix 2 shares fix 1b's gate). Suite 122 ok / 0 fail (2701 checks, check-fixture-leaks clean); golden 23/0.
+
 ---
 
 ## Effort summary

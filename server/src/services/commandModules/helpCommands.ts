@@ -365,8 +365,6 @@ export class HelpCommandsModule implements CommandModule {
       commandCategories.set(cmd.command, cmd.category);
     });
 
-    // Count total commands
-    const totalCommands = history.length;
 
     // Count by category (dynamically built from available commands)
     const commandsByCategory: Record<string, number> = {};
@@ -382,13 +380,16 @@ export class HelpCommandsModule implements CommandModule {
     // Track daily activity (last 7 days)
     const dailyActivity: Record<string, number> = {};
 
-    history.forEach((cmd) => {
+    // Every command a line ran: a pipeline's history entry lists its stages.
+    const ran = history.flatMap((cmd) => (cmd.stages ?? [cmd.command]).map((name) => ({ name, timestamp: cmd.timestamp })));
+    const totalCommands = ran.length;
+    ran.forEach((cmd) => {
       // Count by category
-      const category = commandCategories.get(cmd.command) || "other";
+      const category = commandCategories.get(cmd.name) || "other";
       commandsByCategory[category] = (commandsByCategory[category] || 0) + 1;
 
       // Count command frequency
-      commandCounts[cmd.command] = (commandCounts[cmd.command] || 0) + 1;
+      commandCounts[cmd.name] = (commandCounts[cmd.name] || 0) + 1;
 
       // Count daily activity
       const dateKey = new Date(cmd.timestamp).toISOString().split("T")[0];

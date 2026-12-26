@@ -264,21 +264,37 @@ class CommandProcessor {
     parsedCommand: ParsedCommand,
     serverId?: string,
   ): Promise<ValidationResult> {
+    // Validate userId format
+    if (!validateUserId(userId)) {
+      return { valid: false, error: "Invalid user ID format" };
+    }
+
+    // Check rate limiting: one slot per command the line runs, so a pipeline
+    // cannot run more commands per second than typing them one by one would
+    // (code review 2026-12-25 — one slot per line let a 16-stage line run 160
+    // commands a second, each with its audit row and counter).
+    //
+    // The slots are taken FIRST — two lines validating at once must not both
+    // see room for themselves — and given back when a later check refuses
+    // the line, since then nothing ran (a 10-stage line stopped by a skill
+    // gate spent the whole second's budget; second review 2026-12-25).
+    const cost = parsedCommand.pipeline?.stages.length ?? 1;
+    const rateLimitCheck = this.checkRateLimit(userId, cost);
+    if (!rateLimitCheck.valid) {
+      return rateLimitCheck;
+    }
+    const rest = await this.validateAfterRateLimit(userId, parsedCommand, serverId);
+    if (!rest.valid) this.refundRateLimit(userId, cost);
+    return rest;
+  }
+
+  /** validateCommand's checks after the rate limit. */
+  private async validateAfterRateLimit(
+    userId: string,
+    parsedCommand: ParsedCommand,
+    serverId?: string,
+  ): Promise<ValidationResult> {
     try {
-      // Validate userId format
-      if (!validateUserId(userId)) {
-        return { valid: false, error: "Invalid user ID format" };
-      }
-
-      // Check rate limiting: one slot per command the line runs, so a
-      // pipeline cannot run more commands per second than typing them one by
-      // one would (code review 2026-12-25 — one slot per line let a 16-stage
-      // line run 160 commands a second, each with its audit row and counter).
-      const rateLimitCheck = this.checkRateLimit(userId, parsedCommand.pipeline?.stages.length ?? 1);
-      if (!rateLimitCheck.valid) {
-        return rateLimitCheck;
-      }
-
       // Check if user exists and is active
       const user = await db.client.user.findUnique({
         where: { id: userId },
@@ -376,15 +392,16 @@ class CommandProcessor {
       (ts) => now - ts < this.RATE_LIMIT_WINDOW,
     );
 
-    if (
-      recentTimestamps.length + cost > this.MAX_COMMANDS_PER_WINDOW &&
-      recentTimestamps[0]
-    ) {
+    if (recentTimestamps.length + cost > this.MAX_COMMANDS_PER_WINDOW) {
+      // Room for `cost` more once the oldest (length + cost - MAX) slots have
+      // expired: the last of those is the one to wait for. recentTimestamps
+      // is in insertion order, so oldest first.
+      const freeing = recentTimestamps[recentTimestamps.length + cost - this.MAX_COMMANDS_PER_WINDOW - 1]!;
       return {
         valid: false,
         error: `Rate limit exceeded. Max ${this.MAX_COMMANDS_PER_WINDOW} commands per second.`,
         details: {
-          remainingTime: this.RATE_LIMIT_WINDOW - (now - recentTimestamps[0]),
+          remainingTime: this.RATE_LIMIT_WINDOW - (now - freeing),
         },
       };
     }
@@ -394,6 +411,15 @@ class CommandProcessor {
     this.rateLimitMap.set(userId, recentTimestamps);
 
     return { valid: true };
+  }
+
+  /**
+   * Give back `cost` slots a refused line took. The newest go: by count it is
+   * the same, and a line validating concurrently keeps the slots it took.
+   */
+  private refundRateLimit(userId: string, cost: number): void {
+    const timestamps = this.rateLimitMap.get(userId);
+    if (timestamps) timestamps.splice(Math.max(0, timestamps.length - cost), cost);
   }
 
   /**
@@ -468,7 +494,8 @@ class CommandProcessor {
       // One record per stage: the audit log and the counters see each command
       // a pipeline ran, as if typed one by one. History keeps the LINE (one
       // entry, shown as typed — `history` printed `cat log | grep x > f` as
-      // two unrelated commands and lost the file; code review 2026-12-25).
+      // two unrelated commands and lost the file; code review 2026-12-25),
+      // with its stages' commands for `stats` to count.
       const stages = parsedCommand.pipeline?.stages ?? [{ command: parsedCommand.command, args: parsedCommand.args }];
       const records: Command[] = stages.map((stage) => ({
         id: this.generateCommandId(),
@@ -480,7 +507,7 @@ class CommandProcessor {
         ...(serverId ? { serverId } : {}),
         ...(terminalId ? { terminalId } : {}),
       }));
-      this.addToHistory(userId, records[0]!);
+      this.addToHistory(userId, records.length > 1 ? { ...records[0]!, stages: records.map((r) => r.command) } : records[0]!);
 
       let result: CommandResult;
       const unknown = records.find((r) => !this.commandMap.has(r.command));
@@ -561,9 +588,10 @@ class CommandProcessor {
    * gets stderr and the notices.
    *
    * Deliberate differences from bash, all "a refusal changes nothing": a
-   * line a stage refused (background, minigame) or the time limit stopped
-   * writes nothing and creates nothing; and `>` truncates at the end, not
-   * before the run, so `cat f > f` leaves f as it was instead of emptying it.
+   * line a stage refused (background, minigame), or whose last command did
+   * not finish (the time limit cut it off, or it failed), writes nothing and
+   * creates nothing; and `>` truncates at the end, not before the run, so
+   * `cat f > f` leaves f as it was instead of emptying it.
    *
    * Legacy stages run captured (shell/captured.ts): background commands and
    * minigames refuse there, and the refusal replaces whatever the command
@@ -628,10 +656,13 @@ class CommandProcessor {
       if (err) screen.err.write(line);
       else if (!plan.stdout) screen.out.write(line);
     }
-    if (plan.stdout && target && outcome.timeoutNotice !== null) {
-      // Stopped by the time limit: the output is not the line's (the last
-      // stage may not have run at all), so the file is left as it was.
-      screen.err.write(`${plan.stdout.path}: not written — the line was stopped`);
+    if (plan.stdout && target && !refusedLine && !outcome.lastCompleted) {
+      // The last command did not finish (stopped before it or mid-output by
+      // the time limit, or it failed): what arrived is not the line's output,
+      // so the file is left as it was. A legacy command that returned past
+      // the limit HAS finished, and is written.
+      const why = outcome.timeoutNotice !== null ? "the line was stopped" : "the last command failed";
+      screen.err.write(`${plan.stdout.path}: not written — ${why}`);
     } else if (plan.stdout && target && !refusedLine) {
       if (outcome.stdoutCut) screen.err.write(pipeCutMessage(records[records.length - 1]!.command));
       // `>` writes even nothing (it empties the file); `>>` of nothing changes
@@ -806,29 +837,6 @@ class CommandProcessor {
   // ==================== PUBLIC QUERY METHODS ====================
 
   /**
-   * Get command history for a user
-   * @param userId - User ID
-   * @param limit - Maximum number of commands to return (default: 50)
-   * @param serverId - Optional: filter by server context
-   * @returns Array of historical commands
-   */
-  public async getCommandHistory(
-    userId: string,
-    limit: number = 50,
-    serverId?: string,
-  ): Promise<Command[]> {
-    const history = this.commandHistory.get(userId) || [];
-
-    // Filter by serverId if provided
-    const filtered = serverId
-      ? history.filter((cmd) => cmd.serverId === serverId)
-      : history;
-
-    // Return most recent commands up to limit
-    return filtered.slice(-limit).reverse();
-  }
-
-  /**
    * Get available commands for a user
    * @param userId - User ID
    * @param category - Optional: filter by category (system, network, hack, file, social, game)
@@ -913,88 +921,6 @@ class CommandProcessor {
     }
 
     return [];
-  }
-
-  /**
-   * Get command usage statistics for a user
-   * @param userId - User ID
-   * @returns Statistics object with command usage data
-   */
-  public async getCommandStats(userId: string): Promise<{
-    totalCommands: number;
-    commandsByCategory: Record<string, number>;
-    mostUsedCommands: Array<{ command: string; count: number }>;
-    recentActivity: Array<{ date: string; count: number }>;
-    successRate: number;
-  }> {
-    const history = this.commandHistory.get(userId) || [];
-
-    // Count total commands
-    const totalCommands = history.length;
-
-    // Count by category
-    const commandsByCategory: Record<string, number> = {
-      system: 0,
-      network: 0,
-      hack: 0,
-      file: 0,
-      social: 0,
-      game: 0,
-      help: 0,
-      math: 0,
-      process: 0,
-      faction: 0,
-      other: 0,
-    };
-
-    // Count command frequency
-    const commandCounts: Record<string, number> = {};
-
-    // Track daily activity (last 7 days)
-    const dailyActivity: Record<string, number> = {};
-
-    history.forEach((cmd) => {
-      // Count by category
-      const module = this.commandMap.get(cmd.command);
-      const category = this.getCategoryFromModule(module);
-
-      if (commandsByCategory[category] !== undefined) {
-        commandsByCategory[category]!++;
-      } else {
-        commandsByCategory["other"]!++;
-      }
-
-      // Count command frequency
-      commandCounts[cmd.command] = (commandCounts[cmd.command] || 0) + 1;
-
-      // Count daily activity
-      const dateKey = new Date(cmd.timestamp).toISOString().split("T")[0];
-      dailyActivity[dateKey!] = (dailyActivity[dateKey!] || 0) + 1;
-    });
-
-    // Get most used commands
-    const mostUsedCommands = Object.entries(commandCounts)
-      .map(([command, count]) => ({ command, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 10);
-
-    // Get recent activity (last 7 days)
-    const recentActivity = Object.entries(dailyActivity)
-      .map(([date, count]) => ({ date, count }))
-      .sort((a, b) => b.date.localeCompare(a.date))
-      .slice(0, 7);
-
-    // Calculate success rate (assuming we can infer from command execution)
-    // For now, return 100% as we don't track failures in history
-    const successRate = 100;
-
-    return {
-      totalCommands,
-      commandsByCategory,
-      mostUsedCommands,
-      recentActivity,
-      successRate,
-    };
   }
 }
 

@@ -26,6 +26,12 @@ export interface Command {
   serverId?: string;
   rawInput?: string;
   terminalId?: string;
+  /**
+   * A history entry for a pipeline (one entry per typed line): every stage's
+   * command, in order, so `stats` counts each command the line ran. Absent
+   * for a single command, which is just `command`.
+   */
+  stages?: string[];
 }
 
 export interface ParsedCommand {

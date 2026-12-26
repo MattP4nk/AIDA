@@ -271,10 +271,12 @@ Pipeline exit code = last stage's exit code.
 before. Concurrency pays only once output streams (step 8): every legacy command returns one
 finished blob, and `LineSink.write` is synchronous, so a queue could not push back on a writer.
 Each pipe is capped instead (`MAX_PIPE_LINES` 10 000, `MAX_PIPE_CHARS` 2 000 000), and a cut says so
-on the screen. One time limit (`STANDALONE_TIME_LIMIT_MS`) covers the whole line; a line it stops
-writes nothing to its file. Each stage spends a rate-limit slot (a line of more than 10 commands is
-refused), passes its own skill gate, and gets its own audit row and `commandsExecuted`; history keeps
-the line as typed. A stage that throws prints "`<name>`: command failed" and the line goes on. The
+on the screen. One time limit (`STANDALONE_TIME_LIMIT_MS`) covers the whole line; the `>` file is
+written only when the last command finished (`lastCompleted` — a legacy command returns everything
+even past the limit; a stream stage the limit cut off, a crash, or a stop before it writes nothing).
+Each stage spends a rate-limit slot (a line of more than 10 commands is refused; a line refused by a
+later check gets its slots back), passes its own skill gate, and gets its own audit row and
+`commandsExecuted`; history keeps the line as typed, and `stats` counts its stages. A stage that throws prints "`<name>`: command failed" and the line goes on. The
 last legacy stage's `suggestedCommand` / `soundEvent` (and `renderMode`, when output is on screen)
 reach the client.
 
@@ -293,7 +295,7 @@ lock, redaction, censorship; naming the file earns what `cat` earns). The `>`/`>
 before any stage runs — an existing file is checked writable, a missing one creatable
 (`fileService.checkCreatable`), and nothing is created or changed yet — so an unwritable target
 refuses the line first, as a shell does. Deliberate differences from bash, all "a refusal changes
-nothing": a line a stage refused or the time limit stopped writes and creates nothing, and `>`
+nothing": a line a stage refused, or whose last command did not finish, writes and creates nothing, and `>`
 truncates after the run, so `cat f > f` leaves f as it was. `>>` into an encrypted file is refused
 before the run (it needs the key); `>` replaces one, as `write` does.
 `>` writes each line with its newline (a file's exact text when it has one); `>>` starts on a new
