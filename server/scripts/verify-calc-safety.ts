@@ -140,7 +140,7 @@ console.log("\nC5 — variables are values, not text");
 }
 
 void (async () => {
-console.log("\nC6 — `set` stores as typed, `=` calculates, calc's name rule holds (reviews 11, 12)");
+console.log("\nC6 — `set` stores as typed, `=` calculates, calc's name rule holds (reviews 11, 12, 13, 14)");
 {
   const { MathCommandsModule } = await import("../src/services/commandModules/mathCommands");
   const m = new MathCommandsModule();
@@ -163,9 +163,17 @@ console.log("\nC6 — `set` stores as typed, `=` calculates, calc's name rule ho
   // Review 13: Number() dropped leading zeros and digits past 2^53; and any
   // value starting and ending with a quote lost both.
   const exact = [await set("pin", "0042"), await set("zip", "02134"), await set("id", "12345678901234567890"), await set("nan", "NaN"), await set("two", '"a"', "and", '"b"'), await set("neg", "-3.5")];
-  check("a number only when it reads back as typed: 0042, 02134, a 20-digit id, NaN stay text; -3.5 is a number; `\"a\" and \"b\"` keeps its quotes",
+  check("identifiers stay text: 0042, 02134, a 20-digit id, NaN; -3.5 is a number; `\"a\" and \"b\"` keeps its quotes",
     exact.every((o) => o.ok) && val("pin") === '"0042"' && val("zip") === '"02134"' && val("id") === '"12345678901234567890"' && val("nan") === '"NaN"' && val("two") === '""a" and "b""' && val("neg") === "-3.5" && val("neg + 1") === "-2.5",
     JSON.stringify(["pin", "zip", "id", "nan", "two", "neg"].map(val)));
+  // Review 14: "reads back exactly as typed" also made ordinary decimals
+  // text, and calc then refused them.
+  const decimals = [await set("rate", "0.50"), await set("one", "1.0"), await set("k", "1e3"), await set("half", ".5"), await set("plus", "+5"), await set("zero", "0"), await set("safe", "9007199254740991")];
+  check("ordinary numbers are numbers: 0.50, 1.0, 1e3, .5, +5, 0, 2^53-1 (calc can use them)",
+    decimals.every((o) => o.ok) && val("rate * 2") === "1" && val("one + 1") === "2" && val("k") === "1000" && val("half + half") === "1" && val("plus - 1") === "4" && val("zero + 1") === "1" && val("safe - 1") === "9007199254740990",
+    JSON.stringify(["rate * 2", "one + 1", "k", "half + half", "plus - 1", "zero + 1", "safe - 1"].map(val)));
+  const over = [await set("big", "9007199254740993"), await set("inf", "1e999")];
+  check("a whole number past 2^53 and an overflowing exponent stay text", over.every((o) => o.ok) && val("big") === '"9007199254740993"' && val("inf") === '"1e999"', JSON.stringify(["big", "inf"].map(val)));
   const del = await set("delete", "=", "5");
   check("`set delete = 5` assigns a variable named delete (not read as the delete command)", del.ok && engine.getVariable("delete")?.value === 5, del.text);
   const reserved = await set("true", "0");

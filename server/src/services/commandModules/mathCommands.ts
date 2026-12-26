@@ -5,6 +5,24 @@ import { ExpressionEngine } from "../../utils/expressionEngine";
 import { missionIntegration } from "./deps";
 import logger from "../../logger";
 
+/**
+ * Whether `set` stores a value as a number. Any decimal or exponent form is
+ * one (`1.0`, `0.50`, `.5`, `1e3`, `+5`), except the two that are really
+ * identifiers and that Number() would silently change: a leading zero
+ * (`0042`, `02134` — the zeros would go) and a whole number past 2^53 (a
+ * 20-digit id — its last digits would go). Review 13 asked for "reads back
+ * exactly as typed", which also made `0.50` and `1.0` text, so `calc rate * 2`
+ * refused them (review 14).
+ */
+function isPlainNumber(v: string): boolean {
+  if (!/^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(v)) return false;
+  if (/^[-+]?0\d/.test(v)) return false;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return false;
+  if (/^[-+]?\d+$/.test(v) && !Number.isSafeInteger(n)) return false;
+  return true;
+}
+
 export class MathCommandsModule implements CommandModule {
   public category = "math";
   public commands: Set<string> = new Set([
@@ -229,10 +247,7 @@ export class MathCommandsModule implements CommandModule {
         const r = engine.assign(varName, valueStr.slice(1));
         return r.success ? successResult(`Set ${r.result}`) : errorResult(r.error ?? "Could not set the variable");
       }
-      // A number only when it reads back exactly as typed: `0042`, `02134`
-      // and 20-digit ids are text (Number() dropped the zeros and the digits
-      // past 2^53 — review 13).
-      if (Number.isFinite(Number(valueStr)) && String(Number(valueStr)) === valueStr) {
+      if (isPlainNumber(valueStr)) {
         engine.setVariable(varName, Number(valueStr), "number");
         return successResult(`Set ${varName} = ${valueStr}`);
       }

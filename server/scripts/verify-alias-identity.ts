@@ -153,13 +153,25 @@ async function main() {
         aliases.roll = () => { rolls++; return 1; };
         const burst = await Promise.all(Array.from({ length: 10 }, () => aliases.attemptReveal(c.id, aliasName)));
         check("ten concurrent attempts get ONE roll; the rest are told to wait", rolls === 1 && burst.filter((x: any) => /went cold/.test(x.message)).length === 9, `${rolls} rolls`);
+        // Review 14: the wait was kept when anything after the claim threw —
+        // a DB error after a SUCCESSFUL roll locked the player out with
+        // nothing saved. Now only a failed roll keeps it.
+        (aliases as any).revealCooldowns.clear(); // the burst's wait, passed
         aliases.roll = () => 0;
-        (aliases as any).revealCooldowns.clear(); // the wait, passed
-        r = await aliases.attemptReveal(c.id, aliasName);
+        const realPrisma = (aliases as any).prisma;
+        (aliases as any).prisma = new Proxy(realPrisma, {
+          get: (t, k) => k === "playerAlias"
+            ? new Proxy(t.playerAlias, { get: (d, m) => m === "update" ? async () => { throw new Error("db down"); } : Reflect.get(d, m) })
+            : Reflect.get(t, k),
+        });
+        let threw = "";
+        try { await aliases.attemptReveal(c.id, aliasName); } catch (e) { threw = (e as Error).message; } finally { (aliases as any).prisma = realPrisma; }
+        check("a DB error after a successful roll releases the wait (the error still surfaces)", threw === "db down" && !(aliases as any).revealCooldowns.size, `threw "${threw}", ${(aliases as any).revealCooldowns.size} wait(s) held`);
+        r = await aliases.attemptReveal(c.id, aliasName); // no clear: the retry works at once
       } finally {
         aliases.roll = saved;
       }
-      check("CONTROL: once the wait is over, a skilled player reveals the alias", !!r?.success && r.realName === a.name, r?.message);
+      check("CONTROL: the retry after the error reveals the alias at once", !!r?.success && r.realName === a.name, r?.message);
       const sc = await connect(c.token); sockets.push(sc);
       const byCmd = await cmd(sc, "alias", "reveal", aliasName);
       check("`alias reveal <alias name>` finds the player (it took the real username)", /already know this is/.test(replyText(byCmd)), replyText(byCmd));
@@ -224,10 +236,44 @@ async function main() {
       for (let i = 0; i < 12; i++) { const ev = i % 2 ? "stop" : "start"; burst.push(ev); sa.emit(`typing:${ev}`, { recipientId: b.id }); }
       for (let i = 0; i < 15 && seen.length < burst.length; i++) await new Promise((r) => setTimeout(r, 100));
       sb.off("typing:start", onStart); sb.off("typing:stop", onStop);
-      // Waiting events coalesce per recipient (review 13), so B may get fewer
-      // — but the LAST state always arrives, after the others.
+      // Waiting events coalesce (review 13), so B may get fewer — or all of
+      // them, when each relay finishes before the next packet lands: both
+      // are right (review 14: asserting "fewer" was a timing bet). What must
+      // hold: B's events are the sent ones, in order, ending on the last.
       for (let i = 0; i < 10 && seen.at(-1) !== "stop"; i++) await new Promise((r) => setTimeout(r, 100));
-      check("a burst of start/stop: B's last event is stop, and FEWER events than were sent (waiting ones merged)", seen.length > 0 && seen.length < burst.length && seen.at(-1) === "stop", seen.join());
+      let at = 0;
+      for (const ev of seen) { while (at < burst.length && burst[at] !== ev) at++; at++; }
+      check("a burst of start/stop: B gets an in-order subsequence of it, ending on the final stop", seen.length > 0 && seen.length <= burst.length && at <= burst.length && seen.at(-1) === "stop", seen.join());
+
+      // Review 14: two keys naming one person (B types to A by the alias key
+      // and by A's id). A stop folded into an early slot reached A before a
+      // start queued behind it, leaving "typing" on.
+      const atA: string[] = [];
+      const aStart = () => atA.push("start"), aStop = () => atA.push("stop");
+      sa.on("typing:start", aStart); sa.on("typing:stop", aStop);
+      sb.emit("typing:start", { recipientId: KEY });
+      sb.emit("typing:stop", { recipientId: a.id });
+      sb.emit("typing:start", { recipientId: KEY });
+      sb.emit("typing:stop", { recipientId: a.id });
+      await new Promise((r) => setTimeout(r, 1200));
+      sa.off("typing:start", aStart); sa.off("typing:stop", aStop);
+      check("B typing to A by two keys: A's last event is B's last (stop)", atA.length > 0 && atA.at(-1) === "stop", atA.join());
+
+      // Review 14: the rate limit ran before coalescing, so a stop after a
+      // spent budget was dropped and B saw "typing" for good. LAST in this
+      // section: it spends A's typing budget for the window.
+      const shown = next(sb, "typing:start", 4000);
+      sa.emit("typing:start", { recipientId: b.id });
+      const shownEv = await shown;
+      for (let i = 0; i < 40; i++) sa.emit("typing:start", { recipientId: `nobody-${process.pid}-${i}` });
+      const cleared = next(sb, "typing:stop", 3000);
+      sa.emit("typing:stop", { recipientId: b.id });
+      const clearedEv = await cleared;
+      const spent = next(sb, "typing:start", 800);
+      sa.emit("typing:start", { recipientId: b.id });
+      const spentEv = await spent;
+      check("CONTROL: the budget really is spent (a further start to B is refused)", !!shownEv && !spentEv, JSON.stringify([shownEv, spentEv]));
+      check("…and the stop still reached B: a stop with something to clear is never refused", !!clearedEv, JSON.stringify(clearedEv));
 
       const atC = next(sc, "message:received");
       await cmd(sa, "msg", c.name, `hi ${tag}`);

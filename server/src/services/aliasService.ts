@@ -283,61 +283,66 @@ export default class AliasService {
     }
     // Claim the wait NOW, before any await: it was written only after a failed
     // roll, so ten concurrent attempts all passed the check above and rolled
-    // ten times (review 13). Released below when no roll happens; a success
-    // makes it moot (revealedBy answers first).
+    // ten times (review 13). It is KEPT only when a roll failed; every other
+    // way out releases it, a throw included — a DB error after a successful
+    // roll locked the player out for ten minutes with nothing saved (review
+    // 14). A success needs no wait: revealedBy answers first.
     const now = Date.now();
     for (const [k, until] of this.revealCooldowns) if (until <= now) this.revealCooldowns.delete(k);
     this.revealCooldowns.set(cooldownKey, now + REVEAL_COOLDOWN_MS);
+    let rollFailed = false;
+    try {
+      // Skill check: forensics + socialEng vs threshold. They are COLUMNS: this
+      // read the `skills` Json, which nothing fills (default {}), so every
+      // attempt scored 0/40 and no alias could ever be revealed (found
+      // 2026-12-26).
+      const observerProgress = await this.prisma.playerProgress.findFirst({
+        where: { userId: observerId },
+        select: { forensics: true, socialEng: true },
+      });
+      if (!observerProgress) {
+        return { success: false, message: "Cannot assess your skills." };
+      }
 
-    // Skill check: forensics + socialEng vs threshold. They are COLUMNS: this
-    // read the `skills` Json, which nothing fills (default {}), so every
-    // attempt scored 0/40 and no alias could ever be revealed (found
-    // 2026-12-26).
-    const observerProgress = await this.prisma.playerProgress.findFirst({
-      where: { userId: observerId },
-      select: { forensics: true, socialEng: true },
-    });
-    if (!observerProgress) {
-      this.revealCooldowns.delete(cooldownKey);
-      return { success: false, message: "Cannot assess your skills." };
-    }
+      const forensics = observerProgress.forensics;
+      const socialEng = observerProgress.socialEng;
+      const combinedSkill = forensics + socialEng;
+      const threshold = 40; // Combined skill needed to reveal
 
-    const forensics = observerProgress.forensics;
-    const socialEng = observerProgress.socialEng;
-    const combinedSkill = forensics + socialEng;
-    const threshold = 40; // Combined skill needed to reveal
+      if (combinedSkill < threshold) {
+        return {
+          success: false,
+          message: `Your investigation skills are insufficient. (forensics + socialEng: ${combinedSkill}/${threshold})`,
+        };
+      }
 
-    if (combinedSkill < threshold) {
-      this.revealCooldowns.delete(cooldownKey); // no roll was spent
+      // Random element: 60% base chance + skill bonus
+      const chance = Math.min(0.95, 0.6 + (combinedSkill - threshold) * 0.01);
+      if (this.roll() > chance) {
+        rollFailed = true;
+        return {
+          success: false,
+          message: `Your investigation didn't uncover anything this time. Try again in ${REVEAL_COOLDOWN_MS / 60000} minutes.`,
+        };
+      }
+
+      // Reveal successful
+      await this.prisma.playerAlias.update({
+        where: { id: alias.id },
+        data: { revealedBy: { push: observerId } },
+      });
+
+      this.logger.info(
+        { observerId, targetUserId: alias.userId, aliasName: alias.aliasName },
+        "Alias revealed",
+      );
       return {
-        success: false,
-        message: `Your investigation skills are insufficient. (forensics + socialEng: ${combinedSkill}/${threshold})`,
+        success: true,
+        message: `Investigation complete! "${alias.aliasName}" is actually ${alias.user.username}.`,
+        realName: alias.user.username,
       };
+    } finally {
+      if (!rollFailed) this.revealCooldowns.delete(cooldownKey);
     }
-
-    // Random element: 60% base chance + skill bonus
-    const chance = Math.min(0.95, 0.6 + (combinedSkill - threshold) * 0.01);
-    if (this.roll() > chance) {
-      return {
-        success: false,
-        message: `Your investigation didn't uncover anything this time. Try again in ${REVEAL_COOLDOWN_MS / 60000} minutes.`,
-      };
-    }
-
-    // Reveal successful
-    await this.prisma.playerAlias.update({
-      where: { id: alias.id },
-      data: { revealedBy: { push: observerId } },
-    });
-
-    this.logger.info(
-      { observerId, targetUserId: alias.userId, aliasName: alias.aliasName },
-      "Alias revealed",
-    );
-    return {
-      success: true,
-      message: `Investigation complete! "${alias.aliasName}" is actually ${alias.user.username}.`,
-      realName: alias.user.username,
-    };
   }
 }

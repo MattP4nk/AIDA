@@ -45,16 +45,26 @@ export interface ToolDefinition {
    */
   sensitive?: boolean;
   /**
-   * Its result carries text players wrote: forum posts, file contents and
-   * file NAMES (players write files on world servers, and overwriting or
-   * renaming one keeps its original `createdBy`, so a file's author cannot
-   * tell the two apart). A run
-   * that has read it can no longer call a WORLD_BUILDER_TOOLS tool: the
-   * director reads the forums and holds create_server, so a post saying
-   * "build a server at …" reached a loop that could do it (code review
-   * 2026-12-26, review 11; file contents, review 12; file names, review 13).
+   * Its result was AUDITED to carry no free text a player wrote. Without this
+   * mark a tool counts as returning player text, and a run that has called
+   * it can no longer call a WORLD_BUILDER_TOOLS tool: the director reads the
+   * forums and holds create_server, so a post saying "build a server at …"
+   * reached a loop that could do it (code review 2026-12-26, review 11).
+   *
+   * Fail-closed on purpose: the opposite flag (`returnsPlayerText`, opt in to
+   * the refusal) missed a source three reviews running — file contents
+   * (review 12), file names (review 13), and forum titles and file names in
+   * faction knowledge (review 14). A tool nobody audited now refuses building
+   * instead of allowing it.
+   *
+   * Free text: post titles and bodies, file names and contents (a name is up
+   * to 255 characters with spaces). NOT free text: usernames, aliases and
+   * forum handles, which are all 3-20 of [A-Za-z0-9_-] (validateUsername,
+   * ALIAS_NAME, the handle rule) — no spaces, no dots, so no sentence and no
+   * address — and names built from them ("<username>'s Terminal"). The
+   * Architect's own prompt carries those names already.
    */
-  returnsPlayerText?: boolean;
+  playerTextFree?: true;
 }
 
 /** Exported so harnesses can execute a tool directly and observe its scoping
@@ -64,6 +74,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_networks",
     description: "List all networks with their zone, description, and server count",
     params: "none",
+    playerTextFree: true,
     execute: async (prisma) => {
       const networks = await prisma.network.findMany({
         include: { _count: { select: { servers: true } } },
@@ -79,6 +90,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_servers",
     description: "List servers, optionally filtered by networkId, factionId, or type",
     params: "{ networkId?: string, factionId?: string, type?: string, limit?: number }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (params.networkId) where.networkId = params.networkId;
@@ -101,9 +113,9 @@ export const TOOLS: ToolDefinition[] = [
   },
   {
     name: "get_server_details",
-    description: "Get full details for a specific server including files, links, and network info",
+    description: "Get full details for a specific server: its settings, file counts, links, and network",
     params: "{ serverId?: string, ipAddress?: string }",
-    returnsPlayerText: true,
+    playerTextFree: true,
     execute: async (prisma, params) => {
       // One server, named — and never a player's home, whose files are that
       // player's own; nor a hidden file (a puzzle's answer). With neither id
@@ -126,20 +138,34 @@ export const TOOLS: ToolDefinition[] = [
           securityLevel: true, firewallLevel: true, encryptionLevel: true, discoveryLevel: true,
           isOnline: true, isPublic: true, accessMethod: true, factionId: true, resourceType: true, resourceOutput: true, isContested: true,
           network: { select: { id: true, name: true, zone: true } },
-          // Names, not contents — and the names are player text too (a
-          // player can `touch` a 255-character name with spaces), so this
-          // tool is returnsPlayerText (review 13).
-          fileSystem: { where: { isHidden: false }, select: { name: true, type: true, size: true }, take: 50 },
+          // No names: a file name is player text (a player can `touch` a
+          // 255-character name with spaces, and overwriting a world file
+          // keeps its `createdBy`, so player names cannot be filtered out).
+          // Review 13 flagged the tool instead, which stopped every builder
+          // that inspected a server before building beside it (review 14).
+          // Counts only, below.
           linksOut: { include: { target: { select: { id: true, name: true, ipAddress: true } } } },
           linksIn: { include: { source: { select: { id: true, name: true, ipAddress: true } } } },
         },
       });
       if (!server) return { error: "Server not found" };
+      const counts = await prisma.fileSystemNode.groupBy({
+        by: ["type"],
+        where: { serverId: server.id, isHidden: false },
+        _count: { _all: true },
+        _sum: { size: true },
+      });
+      const { linksOut, linksIn, ...row } = server;
       return {
-        ...server,
+        ...row,
+        files: {
+          files: counts.find((c) => c.type === "file")?._count._all ?? 0,
+          directories: counts.find((c) => c.type === "directory")?._count._all ?? 0,
+          totalSize: counts.reduce((sum, c) => sum + (c._sum.size ?? 0), 0),
+        },
         links: [
-          ...server.linksOut.map(l => ({ direction: "out", server: l.target })),
-          ...server.linksIn.map(l => ({ direction: "in", server: l.source })),
+          ...linksOut.map(l => ({ direction: "out", server: l.target })),
+          ...linksIn.map(l => ({ direction: "in", server: l.source })),
         ],
       };
     },
@@ -148,6 +174,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_factions",
     description: "List all factions with member count, leader, and territory info",
     params: "{ includeHidden?: boolean }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (!params.includeHidden) where.isHidden = false;
@@ -171,6 +198,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_forums",
     description: "List all forums with post counts",
     params: "none",
+    playerTextFree: true,
     execute: async (prisma) => {
       const forums = await prisma.forum.findMany({
         include: { _count: { select: { posts: true } }, faction: { select: { name: true } } },
@@ -186,7 +214,6 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_forum_posts",
     description: "Get recent posts from a specific forum",
     params: "{ forumId: string, limit?: number }",
-    returnsPlayerText: true,
     execute: async (prisma, params) => {
       // Not what moderation hid (unsafe, or held for review): the director
       // reads this and can broadcast (code review 2026-12-26, review 11).
@@ -203,6 +230,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_recent_events",
     description: "Get recent story events from the ledger",
     params: "{ limit?: number, type?: string, category?: string }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (params.type) where.type = params.type;
@@ -220,6 +248,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_players",
     description: "List active players with level, faction, and online status",
     params: "{ limit?: number, onlineOnly?: boolean }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = { role: { not: "npc" } };
       if (params.onlineOnly) where.isOnline = true;
@@ -239,7 +268,6 @@ export const TOOLS: ToolDefinition[] = [
     name: "search_files",
     description: "Search file content across all servers for a keyword or pattern",
     params: "{ query: string, serverId?: string, limit?: number }",
-    returnsPlayerText: true,
     execute: async (prisma, params) => {
       // S5a: exclude player home servers.
       //
@@ -280,6 +308,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_current_epoch",
     description: "Get the current active narrative epoch and its events",
     params: "none",
+    playerTextFree: true,
     execute: async (prisma) => {
       return prisma.narrativeEpoch.findFirst({
         where: { status: "active" },
@@ -291,6 +320,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_ip_ranges",
     description: "Get IP range conventions for each network zone",
     params: "none",
+    playerTextFree: true,
     execute: async () => ({
       ranges: [
         { range: "10.0.0.x", zone: "public", type: "Internet Exchange backbone" },
@@ -326,6 +356,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_active_bounties",
     description: "Get active bounties — who has a price on their head and why",
     params: "{ limit?: number }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       return prisma.bounty.findMany({
         where: { status: "active" },
@@ -341,6 +372,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_active_wars",
     description: "Get ongoing faction wars — who is fighting whom",
     params: "none",
+    playerTextFree: true,
     execute: async (prisma) => {
       return prisma.factionWar.findMany({
         where: { status: "active" },
@@ -357,6 +389,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_story_arcs",
     description: "Get active story arcs — ongoing narrative threads players are experiencing",
     params: "{ status?: string }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (params.status) where.status = params.status;
@@ -378,6 +411,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_censorship_rules",
     description: "Get faction censorship rules — what topics are monitored, banned, or flagged by each faction",
     params: "{ factionId?: string }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (params.factionId) where.factionId = params.factionId;
@@ -395,6 +429,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_key_fragments",
     description: "Get the status of AIDA key fragments — the endgame artifacts (sword, key, collar)",
     params: "none",
+    playerTextFree: true,
     execute: async (prisma) => {
       return prisma.keyFragment.findMany({
         select: {
@@ -409,6 +444,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_ai_personas",
     description: "Get AI persona details — their names, types, factions, and personality prompts",
     params: "{ type?: string }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (params.type) where.type = params.type;
@@ -432,6 +468,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_shop_items",
     description: "Get available shop items — tools, software, and upgrades players can buy",
     params: "{ category?: string }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (params.category) where.category = params.category;
@@ -508,6 +545,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_recent_hack_activity",
     description: "Get recent hack attempts across all players — who is hacking what",
     params: "{ limit?: number, serverId?: string }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
       if (params.serverId) where.targetServerId = params.serverId;
@@ -527,6 +565,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_active_backdoors",
     description: "Get active backdoors across the game — who has persistent access where",
     params: "{ serverId?: string, userId?: string }",
+    playerTextFree: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = { isActive: true };
       if (params.serverId) where.serverId = params.serverId;
@@ -546,6 +585,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "get_server_access_keys",
     description: "Get access keys that have been discovered — which players have keys to which servers",
     params: "{ serverId?: string }",
+    playerTextFree: true,
     sensitive: true,
     execute: async (prisma, params) => {
       const where: Record<string, any> = {};
@@ -572,6 +612,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "create_server",
     description: "Build a new server in the game world when your content needs one that doesn't exist. It goes live immediately and is linked to the network its IP belongs to (172.16.x corporate/CyberCorp, 192.168.x government/Garrison, 169.254.x underground/dotHackers, 198.51.100.x Phantom, 203.0.113.x DarkNet, 172.16.99.x Black Sites). Player-home (10.x) and training (10.10.10.x) addresses are refused.",
     params: '{ name: string, ipAddress: string, type: "underground"|"corporate"|"government", role: "router"|"workstation"|"database"|"email"|"firewall"|"dns", securityLevel: number (1-10), description?: string }',
+    playerTextFree: true,
     // Builds a LIVE server. Only the agents that shape the world may: the
     // Architect, AIDA and the faction leaders (maintainer, 2026-12-26) —
     // WORLD_BUILDER_TOOLS. Content generation and investigation chains,
@@ -618,6 +659,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "create_network",
     description: "Create a new network (as a draft for admin review). Use when you need a network that doesn't exist.",
     params: '{ name: string, zone: string, description: string }',
+    playerTextFree: true,
     execute: async (_prisma, params) => {
       const { getService } = await import("../di/container");
       const draftService = getService<ContentDraftService>(CONTENT_DRAFT_SERVICE);
@@ -640,6 +682,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "create_file",
     description: "Create a file on an existing server (as a draft for admin review). Use to plant clues, evidence, logs, or documents.",
     params: '{ serverId: string, path: string, name: string, content: string, isHidden?: boolean }',
+    playerTextFree: true,
     execute: async (_prisma, params) => {
       const { getService } = await import("../di/container");
       const draftService = getService<ContentDraftService>(CONTENT_DRAFT_SERVICE);
@@ -672,6 +715,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "create_link",
     description: "Create a network link between two servers (as a draft). Needed to make a new server reachable from an existing one.",
     params: '{ sourceId: string, targetId: string, linkType?: "lan"|"wan"|"vpn"|"backbone"|"hidden", latency?: number }',
+    playerTextFree: true,
     execute: async (_prisma, params) => {
       const { getService } = await import("../di/container");
       const draftService = getService<ContentDraftService>(CONTENT_DRAFT_SERVICE);
@@ -696,6 +740,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "create_forum_post",
     description: "Create a forum post (as a draft). Use to plant rumors, intel, or faction communications on forums.",
     params: '{ forumId: string, authorHandle: string, title: string, content: string }',
+    playerTextFree: true,
     execute: async (_prisma, params) => {
       const { getService } = await import("../di/container");
       const draftService = getService<ContentDraftService>(CONTENT_DRAFT_SERVICE);
@@ -932,7 +977,7 @@ export async function runAgentLoop(
 
       try {
         const toolResult = await tool.execute(prisma, params);
-        if (tool.returnsPlayerText) readPlayerText = true;
+        if (!tool.playerTextFree) readPlayerText = true;
         const resultStr = JSON.stringify(toolResult, null, 2);
         // Truncate very large results
         const truncated = resultStr.length > 4000
